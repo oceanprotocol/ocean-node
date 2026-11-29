@@ -694,7 +694,7 @@ describe('Should resolve the instance id', () => {
 
 describe('Should validate IS_ENTERPRISE configuration', () => {
   const DB_ENV_VARS = [ENVIRONMENT_VARIABLES.DB_TYPE, ENVIRONMENT_VARIABLES.DB_URL]
-  const DB_ENV_VALUES = ['typesense', 'http://localhost:8108/?apiKey=xyz']
+  const DB_ENV_VALUES = ['sqlite', 'http://localhost:8108/?apiKey=xyz']
 
   // IS_ENTERPRISE is always overridden, so a value inherited from the test process can not
   // leak in: undefined is stored as the string 'undefined', which the config builder treats
