@@ -119,6 +119,43 @@ Two request shapes, both optional:
 > (Typesense `8108` / Elasticsearch `9200`). The schema already forbids privileged ports
 > (`< 1024`) and the default `[30000, 32767]` is clear of all node ports; the OS-freeness check is
 > only a last line of defence, so pick a range that cannot collide with the node's own services.
+>
+> **Multiple daemons must use disjoint ranges.** Host-port reservations live in one process-wide
+> pool, so when a node runs several service-enabled docker daemons (multiple
+> `DOCKER_COMPUTE_ENVIRONMENTS` entries) their `hostPortRange`s **must not overlap** — otherwise a
+> reservation on one daemon would block the same port on another and corrupt the per-daemon
+> `usedHostPorts` snapshot below. This is **enforced at startup**: the node **refuses to boot** if
+> two service-enabled daemons have overlapping ranges (two daemons that both omit `hostPortRange`
+> share the default `[30000, 32767]` and so overlap — give each an explicit disjoint range).
+
+**Discovering the range and the ports already in use.** Before pinning a host port, a client needs
+to know (1) which range it may pin inside, and (2) which ports are already taken. Both are
+surfaced on each environment returned by `getComputeEnvironments`, in a per-daemon
+`serviceOnDemand` block:
+
+```jsonc
+"serviceOnDemand": {
+  "nodeHost": "node1.example.com",   // where forwarded ports are reachable
+  "hostPortRange": [30000, 32767],   // the inclusive range a pin must fall inside
+  "usedHostPorts": [30000, 30500],   // host ports in range already reserved or bound
+  "maxPortsPerService": 64           // cap on ports per start/restart command
+}
+```
+
+To pick a host port to pin, choose any value inside `hostPortRange` that is **not** in
+`usedHostPorts`. Because **ports belong to the host the Docker engine runs on, not to a single
+environment**, every environment on the same daemon carries an **identical** `serviceOnDemand`
+block and a **daemon-wide** `usedHostPorts` union — so an environment reports a port as used even
+when the service holding it runs in a *different* environment of the same daemon. A node that
+exposes several daemons (several `DOCKER_COMPUTE_ENVIRONMENTS` entries) reports a separate block
+per daemon, each with its own range and used set. Environments on a daemon that has no
+Service-on-Demand config omit the block entirely.
+
+`usedHostPorts` is a **best-effort snapshot**: a port can be claimed between reading it and
+starting a service, so a pin you believed free can still lose the race. That is harmless — the
+authoritative, charge-safe reservation stays in the start handler (a lost race returns a no-charge
+`400`, or a `Starting` job that becomes `Error`). Treat the block as a hint that makes conflicts
+rare, not a guarantee.
 
 `serviceRestart` accepts `ports` too — independent of REUSE/RESPEC, exactly like `metadata`
 (a port change does **not** require `image`). Send `ports` to change the service's ports; omit it
@@ -255,14 +292,26 @@ serve over HTTPS:
 
 ## Readiness and startup progress
 
-`Running` only means the container started. For workloads it recognizes, the node also reports
-whether the service can serve requests and how far its startup downloads have got, on the job
-returned by `SERVICE_GET_STATUS`:
+`Running` only means the container started. The node also reports whether the service can serve
+requests and how far its startup downloads have got, on the job returned by `SERVICE_GET_STATUS`:
 
-- `readiness` — `waiting`, `ready` or `failing`, from a request the node makes to the workload
+- `readiness` — `waiting`, `ready`, `failing` or `unknown`, from a request the node makes to the workload
   itself: vLLM `GET /v1/models` on 8000, llama.cpp `GET /health` on 8080, ComfyUI
-  `GET /system_stats` on 8188. A profile applies only when the service publishes that port, so an
-  app that runs an engine behind its own port reports no readiness and `Running` stays the signal.
+  `GET /system_stats` on 8188. A profile applies only when the service publishes that port. Any
+  other service — an image the node does not recognize, or an app that runs an engine behind its
+  own port — gets the `generic` probe on its first exposed port: `GET /health`, then
+  `/system_stats`, then `/`. No answer or a 5xx (a proxy's 502 for an app that is not up) is not
+  ready; a 2xx or 3xx is ready; a 4xx moves on to the next path, and once all are asked any 4xx
+  other than `401`/`403` means ready. A service behind an auth gate should leave one of those paths
+  open and proxied to the app: a gate that answers `401`/`403` on all of them says nothing about
+  the app behind it, and the service reports `unknown`. So does an engine profile whose own request
+  is refused with `401`/`403`: no other path shows whether the engine has loaded its model.
+  An answer to the generic probe only shows the port is open, so while the service's download
+  manifest (below) lists unfinished items it stays `waiting` (`lastError: model download in
+  progress`). It becomes `ready` once everything listed is complete, or once the download has made
+  no progress for 10 minutes — a failed file the app runs without.
+  `readiness.engine` names the profile that decided. Only a service that publishes
+  no port reports no readiness.
   A service still `waiting` 15 minutes after its container started is logged once as a node warning
   with the last probe error — usually a node that cannot reach its containers.
 - `imagePull` — byte progress of the image pull.
@@ -284,11 +333,13 @@ writes it near the end, so the cache alone can read near zero for most of a down
 received also count anything else the container fetches, so with a known total they are held below
 it: only the files in the cache complete a download.
 
-A service with no engine profile (an app that runs its engine behind its own port) still reports
-`modelDownload` from its manifest, with no `readiness`. With nothing to say when such a service is
+A service that publishes no port still reports `modelDownload` from its manifest, with no
+`readiness`. With nothing to say when such a service is
 ready, the node checks it only within 30 minutes of the container starting unless a manifest has
 appeared, and stops once everything listed is complete. All of it is best-effort and owner-only: a
-missing or wrong manifest only changes what that service's own progress report says.
+missing or wrong manifest only changes what that service's own progress report says. A
+generically probed service that became `ready` with its download unfinished is sampled the same
+way from then on.
 
 ## Service outputs
 
