@@ -115,6 +115,9 @@ describe('compute output archives', () => {
     expect(response.headers['Content-Type']).to.equal('application/zip')
     expect(response.headers['Content-Disposition']).to.include('job-1-outputs.zip')
     expect(response.headers['Content-Length']).to.equal(String(bytes.length))
+    // A full read advertises range support but carries no Content-Range (stays HTTP 200).
+    expect(response.headers['Accept-Ranges']).to.equal('bytes')
+    expect(response.headers['Content-Range']).to.equal(undefined)
     expect(await buffer(response.stream)).to.deep.equal(bytes)
     expect(job.status).to.equal(C2DStatusNumber.JobSettle)
   })
@@ -125,6 +128,11 @@ describe('compute output archives', () => {
     const response = await engine.getComputeJobResult(VIEWER, job.jobId, 0, 11)
     expect(await buffer(response.stream)).to.deep.equal(bytes.subarray(11))
     expect(response.headers['Content-Length']).to.equal(String(bytes.length - 11))
+    // A partial read emits a Content-Range so the HTTP route can answer 206.
+    expect(response.headers['Accept-Ranges']).to.equal('bytes')
+    expect(response.headers['Content-Range']).to.equal(
+      `bytes 11-${bytes.length - 1}/${bytes.length}`
+    )
     const end = await engine.getComputeJobResult(OWNER, job.jobId, 0, bytes.length)
     expect(await buffer(end.stream)).to.have.length(0)
   })

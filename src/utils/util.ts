@@ -265,6 +265,46 @@ export function isDefined(something: any): boolean {
   return something !== undefined && something !== null
 }
 
+/**
+ * Parses the start offset from an HTTP `Range` request header.
+ *
+ * Accepts a single open-ended range `bytes=<start>-` (what resuming clients send) or a
+ * bounded `bytes=<start>-<end>`; the end is intentionally ignored because the node serves
+ * partial reads from a start offset to EOF (the same start-only model the C2D engine uses).
+ * Returns the start as a non-negative safe integer, or `null` when the header is absent,
+ * malformed, or a multi-range (comma-separated) request — in which case the caller should
+ * serve the full body (HTTP 200).
+ */
+export function parseRangeStart(rangeHeader: unknown): number | null {
+  if (typeof rangeHeader !== 'string') return null
+  const match = /^\s*bytes=(\d+)-(\d*)\s*$/.exec(rangeHeader)
+  if (!match) return null
+  const start = Number(match[1])
+  if (!Number.isSafeInteger(start) || start < 0) return null
+  return start
+}
+
+/**
+ * Resolves the download start offset from a request's `Range` header and `?offset=` query.
+ * A valid open-ended `Range: bytes=<start>-` wins; otherwise an explicit `?offset=` is
+ * validated and a bad value is returned as `error` so the route can answer 400 instead of
+ * silently serving the full body. No Range and no `?offset=` ⇒ `{}` (full download). A
+ * malformed Range header (and no `?offset=`) also falls back to a full download, per RFC 7233.
+ */
+export function resolveDownloadOffset(
+  rangeHeader: unknown,
+  offsetQuery: unknown
+): { offset?: number; error?: string } {
+  const rangeStart = parseRangeStart(rangeHeader)
+  if (rangeStart !== null) return { offset: rangeStart }
+  if (offsetQuery === undefined) return {}
+  const n = Number(offsetQuery)
+  if (!Number.isSafeInteger(n) || n < 0) {
+    return { error: 'Invalid parameter: "offset" must be a non-negative integer' }
+  }
+  return { offset: n }
+}
+
 export function deleteKeysFromObject(source: any, keys: string[]): any {
   keys.forEach((keyName) => {
     if (keyName in source) {

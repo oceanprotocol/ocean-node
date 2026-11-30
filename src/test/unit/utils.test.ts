@@ -3,7 +3,9 @@ import {
   sleep,
   getEventFromTx,
   sanitizeServiceFiles,
-  sanitizeLogValue
+  sanitizeLogValue,
+  parseRangeStart,
+  resolveDownloadOffset
 } from '../../utils/util.js'
 import { URLUtils } from '../../utils/url.js'
 import { validateConsumerParameters } from '../../utils/validators.js'
@@ -326,6 +328,68 @@ describe('Utilities Functions', () => {
       expect(sanitizeLogValue(undefined)).to.equal('')
       expect(sanitizeLogValue({ a: 1 })).to.equal('')
       expect(sanitizeLogValue(['a', 'b'])).to.equal('')
+    })
+  })
+
+  describe('parseRangeStart function', () => {
+    it('parses an open-ended range', () => {
+      expect(parseRangeStart('bytes=100-')).to.equal(100)
+    })
+
+    it('parses a bounded range, ignoring the end', () => {
+      expect(parseRangeStart('bytes=100-200')).to.equal(100)
+    })
+
+    it('treats a zero start as a valid offset', () => {
+      expect(parseRangeStart('bytes=0-')).to.equal(0)
+    })
+
+    it('tolerates surrounding whitespace', () => {
+      expect(parseRangeStart('  bytes=5-  ')).to.equal(5)
+    })
+
+    it('returns null for an absent or non-string header', () => {
+      expect(parseRangeStart(undefined)).to.equal(null)
+      expect(parseRangeStart(null)).to.equal(null)
+      expect(parseRangeStart(123 as unknown)).to.equal(null)
+    })
+
+    it('returns null for malformed, non-bytes, or multi-range values', () => {
+      expect(parseRangeStart('bytes=-100')).to.equal(null) // suffix range unsupported
+      expect(parseRangeStart('items=0-10')).to.equal(null)
+      expect(parseRangeStart('bytes=100-200,300-400')).to.equal(null)
+      expect(parseRangeStart('bytes=abc-')).to.equal(null)
+      expect(parseRangeStart('')).to.equal(null)
+    })
+  })
+
+  describe('resolveDownloadOffset function', () => {
+    it('prefers a valid Range header over ?offset', () => {
+      expect(resolveDownloadOffset('bytes=100-', '5')).to.deep.equal({ offset: 100 })
+    })
+
+    it('falls back to ?offset when there is no Range header', () => {
+      expect(resolveDownloadOffset(undefined, '42')).to.deep.equal({ offset: 42 })
+    })
+
+    it('returns an empty result (full download) when neither is present', () => {
+      expect(resolveDownloadOffset(undefined, undefined)).to.deep.equal({})
+    })
+
+    it('falls back to a full download for a malformed Range with no ?offset', () => {
+      expect(resolveDownloadOffset('bytes=-100', undefined)).to.deep.equal({})
+    })
+
+    it('reports an error for a malformed ?offset so the route can answer 400', () => {
+      for (const bad of ['abc', '-1', '1.5', 'NaN', ['1', '2'] as unknown]) {
+        const result = resolveDownloadOffset(undefined, bad)
+        expect(result.offset).to.equal(undefined)
+        expect(result.error).to.be.a('string')
+      }
+    })
+
+    it('treats ?offset=0 as a valid full download', () => {
+      expect(resolveDownloadOffset(undefined, '0')).to.deep.equal({ offset: 0 })
     })
   })
 })

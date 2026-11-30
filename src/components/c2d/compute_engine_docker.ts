@@ -130,6 +130,7 @@ import { resolveServiceImage } from './serviceResourceMatching.js'
 import {
   SERVICE_OUTPUTS_PATH,
   ServiceResultError,
+  ComputeResultError,
   emptyOutputsDirTar,
   tarToZip,
   type ServiceResult
@@ -2281,19 +2282,31 @@ export class C2DEngineDocker extends C2DEngine {
           const file = path.join(this.getStoragePath(), jobId, 'data/outputs', i.filename)
           const { size } = statSync(file)
           if (!Number.isSafeInteger(offset) || offset < 0 || offset > size) {
-            throw new Error(
-              `Invalid result offset ${offset} for ${i.filename} (${size} bytes)`
+            // A range past the end of the result is a client error (416), not a server fault.
+            // `size` travels with it so the handler can emit `Content-Range: bytes */size`.
+            throw new ComputeResultError(
+              416,
+              `Invalid result offset ${offset} for ${i.filename} (${size} bytes)`,
+              size
             )
+          }
+          const headers: Record<string, string> = {
+            'Content-Type': i.filename.endsWith('.zip')
+              ? 'application/zip'
+              : 'application/x-tar',
+            'Content-Disposition': `attachment; filename="${jobId}-${i.filename}"`,
+            'Content-Length': String(size - offset),
+            // Advertise range support so clients know they may resume this result.
+            'Accept-Ranges': 'bytes'
+          }
+          // A real partial read carries a Content-Range; the HTTP route keys the 206
+          // status off this header's presence.
+          if (offset > 0) {
+            headers['Content-Range'] = `bytes ${offset}-${size - 1}/${size}`
           }
           return {
             stream: createReadStream(file, offset > 0 ? { start: offset } : undefined),
-            headers: {
-              'Content-Type': i.filename.endsWith('.zip')
-                ? 'application/zip'
-                : 'application/x-tar',
-              'Content-Disposition': `attachment; filename="${jobId}-${i.filename}"`,
-              'Content-Length': String(size - offset)
-            }
+            headers
           }
         }
       }

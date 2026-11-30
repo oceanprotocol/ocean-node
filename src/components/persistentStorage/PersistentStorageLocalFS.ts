@@ -286,7 +286,8 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   async getReadableStream(
     bucketId: string,
     fileName: string,
-    consumerAddress?: string
+    consumerAddress?: string,
+    offset: number = 0
   ): Promise<NodeJS.ReadableStream> {
     await this.ensureBucketExists(bucketId)
     if (!consumerAddress) {
@@ -298,7 +299,8 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     await this.ensureFileExists(bucketId, fileName)
 
     const targetPath = path.join(this.bucketPath(bucketId), fileName)
-    return fs.createReadStream(targetPath)
+    // Only pass `start` for a real partial read; a 0 start is the default full stream.
+    return fs.createReadStream(targetPath, offset > 0 ? { start: offset } : undefined)
   }
 }
 /* eslint-enable security/detect-non-literal-fs-filename */

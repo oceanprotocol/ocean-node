@@ -8,6 +8,7 @@ import {
   ValidateParams
 } from '../../httpRoutes/validateCommands.js'
 import { isAddress } from 'ethers'
+import { ComputeResultError } from '../../c2d/serviceOutputsZip.js'
 
 export class ComputeGetResultHandler extends CommandHandler {
   validate(command: ComputeGetResultCommand): ValidateParams {
@@ -20,6 +21,14 @@ export class ComputeGetResultHandler extends CommandHandler {
       }
       if (isNaN(command.index) || command.index < 0) {
         return buildInvalidRequestMessage('Invalid result index')
+      }
+      if (
+        command.offset !== undefined &&
+        (!Number.isSafeInteger(command.offset) || command.offset < 0)
+      ) {
+        return buildInvalidRequestMessage(
+          'Invalid parameter: "offset" must be a non-negative integer'
+        )
       }
     }
     return validation
@@ -77,10 +86,27 @@ export class ComputeGetResultHandler extends CommandHandler {
       // need to pass the headers properly
       if (respStream?.headers) {
         response.status.headers = respStream?.headers
+        // A partial result carries a Content-Range: answer 206 here (not only in the HTTP
+        // route) so P2P and /directCommand callers see the partial status too.
+        if (respStream.headers['Content-Range']) {
+          response.status.httpStatus = 206
+        }
       }
       return response
     } catch (error) {
       CORE_LOGGER.error(`getComputeResult ${task.jobId}: ${error.message}`)
+      // A range past the end of the result is a client error (416), typed by the engine so
+      // it isn't confused with a genuine 500; it carries the size for a Content-Range header.
+      if (error instanceof ComputeResultError) {
+        const headers =
+          error.httpStatus === 416 && typeof error.size === 'number'
+            ? { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes */${error.size}` }
+            : undefined
+        return {
+          stream: null,
+          status: { httpStatus: error.httpStatus, error: error.message, headers }
+        }
+      }
       return {
         stream: null,
         status: {
