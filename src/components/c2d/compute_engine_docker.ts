@@ -2281,7 +2281,15 @@ export class C2DEngineDocker extends C2DEngine {
         if (i.type === 'output') {
           const file = path.join(this.getStoragePath(), jobId, 'data/outputs', i.filename)
           const { size } = statSync(file)
-          if (!Number.isSafeInteger(offset) || offset < 0 || offset > size) {
+          // `offset >= size` (for offset > 0) is unsatisfiable per RFC 7233; rejecting it here
+          // also prevents a malformed `bytes <offset>-<size-1>/<size>` when offset === size.
+          // offset 0 on a 0-byte file stays a valid full (empty) read, matching the persistent
+          // storage endpoint.
+          if (
+            !Number.isSafeInteger(offset) ||
+            offset < 0 ||
+            (offset > 0 && offset >= size)
+          ) {
             // A range past the end of the result is a client error (416), not a server fault.
             // `size` travels with it so the handler can emit `Content-Range: bytes */size`.
             throw new ComputeResultError(

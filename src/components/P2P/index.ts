@@ -1803,7 +1803,12 @@ export class OceanP2P extends EventEmitter {
             // closing our write side alone would leave the peer's bytes sitting in a buffer
             // nobody drains until the muxer resets the stream anyway. This just does it now,
             // deliberately, with an error the logs can attribute.
-            if (response.status?.httpStatus !== 200) {
+            // 206 (partial content, e.g. a resumed compute-result or bucket-file download)
+            // carries a body that must be forwarded to the caller exactly like a 200; only
+            // genuine non-success statuses are finished here with their body left unread.
+            const forwardable =
+              response.status?.httpStatus === 200 || response.status?.httpStatus === 206
+            if (!forwardable) {
               try {
                 stream.abort(
                   new Error(

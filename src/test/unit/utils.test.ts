@@ -391,5 +391,11 @@ describe('Utilities Functions', () => {
     it('treats ?offset=0 as a valid full download', () => {
       expect(resolveDownloadOffset(undefined, '0')).to.deep.equal({ offset: 0 })
     })
+
+    it('reports an error for an empty or whitespace-only ?offset', () => {
+      expect(resolveDownloadOffset(undefined, '').error).to.be.a('string')
+      expect(resolveDownloadOffset(undefined, '   ').error).to.be.a('string')
+      expect(resolveDownloadOffset(undefined, '').offset).to.equal(undefined)
+    })
   })
 })

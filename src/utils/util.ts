@@ -298,6 +298,11 @@ export function resolveDownloadOffset(
   const rangeStart = parseRangeStart(rangeHeader)
   if (rangeStart !== null) return { offset: rangeStart }
   if (offsetQuery === undefined) return {}
+  // An explicit but empty/whitespace-only `?offset=` is malformed, not offset 0: reject it
+  // rather than let `Number('')`/`Number('  ')` coerce silently to 0 (a full download).
+  if (typeof offsetQuery === 'string' && offsetQuery.trim() === '') {
+    return { error: 'Invalid parameter: "offset" must be a non-negative integer' }
+  }
   const n = Number(offsetQuery)
   if (!Number.isSafeInteger(n) || n < 0) {
     return { error: 'Invalid parameter: "offset" must be a non-negative integer' }
