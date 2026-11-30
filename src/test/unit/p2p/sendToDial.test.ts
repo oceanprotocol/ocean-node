@@ -314,3 +314,54 @@ describe('sendTo reacts to a failure by its category', () => {
     expect(recorded.streamOptions.length).to.equal(2)
   })
 })
+
+describe('sendTo and a 206 (partial content) response', () => {
+  beforeEach(() => {
+    resetP2PCounters()
+    resetPeerResolutionCache()
+    recorded = {
+      dialTargets: [],
+      merged: [],
+      dialOptions: [],
+      streamOptions: [],
+      dhtLookups: 0
+    }
+  })
+
+  const partial = (): Promise<P2PCommandResponse> =>
+    Promise.resolve({
+      status: { httpStatus: 206, headers: { 'Content-Range': 'bytes 5-9/10' } },
+      stream: Readable.from(['partial'])
+    })
+
+  it('withholds the body of an unexpected 206 from a caller that did not opt in', async () => {
+    // A remote peer answering an ordinary command with 206 must not leak a live stream into a
+    // caller (Auth, Indexer, findDDO) that only reads the body on 200.
+    const node = sender({ peerStoreAddrs: [STORE_ADDR], handle: partial })
+    const result = await OceanP2P.prototype.sendTo.call(node, PEER, command)
+
+    expect(result.status.httpStatus).to.equal(206)
+    expect(result.stream, 'an un-opted-in 206 is aborted, not handed back').to.equal(
+      undefined
+    )
+  })
+
+  it('forwards the 206 body to a caller that opted in (the /directCommand relay)', async () => {
+    const node = sender({ peerStoreAddrs: [STORE_ADDR], handle: partial })
+    const result = await OceanP2P.prototype.sendTo.call(
+      node,
+      PEER,
+      command,
+      undefined,
+      undefined,
+      undefined,
+      true
+    )
+
+    expect(result.status.httpStatus).to.equal(206)
+    expect(result.stream, 'opted-in caller receives the partial body').to.not.equal(
+      undefined
+    )
+    await drain(result)
+  })
+})

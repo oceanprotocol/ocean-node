@@ -147,7 +147,16 @@ directCommandRoute.post(
 
         const response = await req.oceanNode
           .getP2PNode()
-          .sendTo(req.body.node as string, JSON.stringify(req.body), multiAddrs)
+          // acceptPartialContent: this relay streams whatever body comes back (below), so a 206
+          // from a resumed download must be forwarded, not aborted by sendTo.
+          .sendTo(
+            req.body.node as string,
+            JSON.stringify(req.body),
+            multiAddrs,
+            undefined,
+            undefined,
+            true
+          )
 
         res.status(response.status.httpStatus)
         if (response.status.headers) {
