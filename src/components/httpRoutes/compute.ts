@@ -335,7 +335,11 @@ computeRoutes.get(`${SERVICES_API_BASE_PATH}/computeResult`, async (req, res) =>
           res.removeHeader('Content-Range')
           res.status(500).send('Internal Server Error')
         } else {
-          res.end()
+          // Headers (and some body) already went out. For a chunked response (no
+          // Content-Length) res.end() would emit the terminating zero-length chunk, which
+          // the client reads as a *complete* body — silently handing back a truncated file.
+          // Destroy the socket instead so the client sees a premature close and can resume.
+          res.destroy(err)
         }
       })
       res.on('close', () => {
@@ -378,7 +382,25 @@ computeRoutes.get(`${SERVICES_API_BASE_PATH}/computeStreamableLogs`, async (req,
     if (response.stream) {
       res.status(response.status.httpStatus)
       res.set(response.status.headers)
-      response.stream.pipe(res)
+      const sourceStream = response.stream as Readable
+      // pipe() does not forward source errors: guard a mid-flight read error so it can't
+      // crash the process, and tear the source down on client disconnect to avoid leaking
+      // the handle. Logs stream chunked (no Content-Length), so a plain res.end() on error
+      // would look like a clean, complete body to the client — destroy the socket instead.
+      sourceStream.on('error', (err) => {
+        HTTP_LOGGER.error(`computeStreamableLogs stream error: ${errorSummary(err)}`)
+        if (!res.headersSent) {
+          res.status(500).send('Internal Server Error')
+        } else {
+          res.destroy(err)
+        }
+      })
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          sourceStream.destroy()
+        }
+      })
+      sourceStream.pipe(res)
     } else {
       const body =
         response.status.error ??
