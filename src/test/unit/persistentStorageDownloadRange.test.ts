@@ -8,7 +8,10 @@ import { Wallet } from 'ethers'
 import type { OceanNode } from '../../OceanNode.js'
 import { PersistentStorageLocalFS } from '../../components/persistentStorage/PersistentStorageLocalFS.js'
 import { PersistentStorageDownloadFileHandler } from '../../components/core/handler/persistentStorage.js'
-import type { BucketRegistry, BucketRow } from '../../components/database/BucketRegistry.js'
+import type {
+  BucketRegistry,
+  BucketRow
+} from '../../components/database/BucketRegistry.js'
 import { PROTOCOL_COMMANDS } from '../../utils/constants.js'
 
 // Minimal in-memory bucket registry; this suite exercises range/offset reads, not
