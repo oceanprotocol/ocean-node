@@ -181,8 +181,11 @@ describe('service utils', () => {
       // Use a range far larger than the request count — the allocator probes randomly with
       // a bounded retry budget, so an exact-fit range would flake (and CI may already hold
       // some ports); ample headroom isolates the uniqueness guarantee from exhaustion.
-      const rangeStart = 41000
-      const rangeEnd = 41999 // 1000 ports
+      // Ports are kept BELOW the Linux ephemeral range (32768–60999) so they never collide
+      // with an outbound connection's source port — a real collision seen on the DB runners,
+      // whose clients open many localhost TCP connections.
+      const rangeStart = 30000
+      const rangeEnd = 30999 // 1000 ports
       const count = 25
 
       const ports = await Promise.all(
@@ -286,73 +289,77 @@ describe('service utils', () => {
     })
   })
 
+  // These tests bind real OS ports (reserveSpecificHostPort/isHostPortFree run an OS freeness
+  // check). The ports are kept BELOW the Linux ephemeral range (32768–60999) so a specific port
+  // can never collide with an outbound connection's source port — a real collision observed on
+  // the DB runners, whose clients open many localhost TCP connections.
   describe('reserveSpecificHostPort', () => {
     it('rejects an out-of-range port', () =>
-      assertRejects(reserveSpecificHostPort(100, 41000, 41999), /range/))
+      assertRejects(reserveSpecificHostPort(100, 30000, 30999), /range/))
 
     it('rejects a port already reserved in-memory', async () => {
-      await reserveSpecificHostPort(41500, 41000, 41999)
+      await reserveSpecificHostPort(30500, 30000, 30999)
       try {
-        await assertRejects(reserveSpecificHostPort(41500, 41000, 41999), /not free/)
+        await assertRejects(reserveSpecificHostPort(30500, 30000, 30999), /not free/)
       } finally {
-        releaseHostPort(41500)
+        releaseHostPort(30500)
       }
     })
 
     it('ownedBusyOk skips the OS check ONLY for a port already reserved in-memory', async () => {
       const srv = net.createServer()
-      await new Promise<void>((resolve) => srv.listen(41777, '0.0.0.0', () => resolve()))
+      await new Promise<void>((resolve) => srv.listen(30777, '0.0.0.0', () => resolve()))
       try {
         // Not owned (absent from allocatedPorts) + OS-busy → rejected even with ownedBusyOk. A
         // Stopped/Error service's port is NOT seeded (seedAllocatedPorts seeds running jobs only),
         // so "owned" inferred from job.endpoints must not blindly bypass the freeness check for a
         // port that may have been reassigned after a node restart (regression for fix #4).
         await assertRejects(
-          reserveSpecificHostPort(41777, 41000, 41999, { ownedBusyOk: true }),
+          reserveSpecificHostPort(30777, 30000, 30999, { ownedBusyOk: true }),
           /not free/
         )
         // Genuinely owned: the port IS in allocatedPorts (as a running service's own port is) and
         // its container still binds it at the OS level → ownedBusyOk keeps it reserved, skipping
         // both the in-memory and OS checks.
-        reserveHostPort(41777)
-        await reserveSpecificHostPort(41777, 41000, 41999, { ownedBusyOk: true })
+        reserveHostPort(30777)
+        await reserveSpecificHostPort(30777, 30000, 30999, { ownedBusyOk: true })
       } finally {
         await new Promise((resolve) => srv.close(() => resolve(null)))
-        releaseHostPort(41777)
+        releaseHostPort(30777)
       }
     })
 
     it('ownedBusyOk succeeds when the port is already reserved in-memory', async () => {
       // Production state: a running service's own host ports are already in allocatedPorts, so a
       // restart re-pinning its own port must still succeed via ownedBusyOk (regression test).
-      await reserveSpecificHostPort(41888, 41000, 41999)
+      await reserveSpecificHostPort(30888, 30000, 30999)
       try {
-        await reserveSpecificHostPort(41888, 41000, 41999, { ownedBusyOk: true })
+        await reserveSpecificHostPort(30888, 30000, 30999, { ownedBusyOk: true })
       } finally {
-        releaseHostPort(41888)
+        releaseHostPort(30888)
       }
     })
 
     it('two concurrent reservations of the same port: exactly one wins', async () => {
       const results = await Promise.allSettled([
-        reserveSpecificHostPort(41999, 41000, 41999),
-        reserveSpecificHostPort(41999, 41000, 41999)
+        reserveSpecificHostPort(30999, 30000, 30999),
+        reserveSpecificHostPort(30999, 30000, 30999)
       ])
       const fulfilled = results.filter((r) => r.status === 'fulfilled')
       try {
         expect(fulfilled).to.have.length(1)
       } finally {
-        releaseHostPort(41999)
+        releaseHostPort(30999)
       }
     })
   })
 
   describe('isHostPortFree', () => {
     it('false when reserved, true after release', async () => {
-      await reserveSpecificHostPort(41600, 41000, 41999)
-      expect(await isHostPortFree(41600)).to.equal(false)
-      releaseHostPort(41600)
-      expect(await isHostPortFree(41600)).to.equal(true)
+      await reserveSpecificHostPort(30600, 30000, 30999)
+      expect(await isHostPortFree(30600)).to.equal(false)
+      releaseHostPort(30600)
+      expect(await isHostPortFree(30600)).to.equal(true)
     })
   })
 
