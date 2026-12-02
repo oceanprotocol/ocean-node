@@ -8,7 +8,54 @@ import { Wallet } from 'ethers'
 import type { OceanNode } from '../../OceanNode.js'
 import { PersistentStorageLocalFS } from '../../components/persistentStorage/PersistentStorageLocalFS.js'
 import { PersistentStorageDownloadFileHandler } from '../../components/core/handler/persistentStorage.js'
+import type { BucketRegistry, BucketRow } from '../../components/database/BucketRegistry.js'
 import { PROTOCOL_COMMANDS } from '../../utils/constants.js'
+
+// Minimal in-memory bucket registry; this suite exercises range/offset reads, not
+// DB-backed bucket metadata or sharing.
+class InMemoryBucketRegistry implements BucketRegistry {
+  private rows = new Map<string, BucketRow>()
+
+  async upsertBucket(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    createdAt: number,
+    label: string | null
+  ): Promise<void> {
+    const existing = this.rows.get(bucketId)
+    if (existing) {
+      existing.accessListJson = accessListJson
+      return
+    }
+    this.rows.set(bucketId, { bucketId, owner, accessListJson, createdAt, label })
+  }
+
+  async getBucket(bucketId: string): Promise<BucketRow | null> {
+    return this.rows.get(bucketId) ?? null
+  }
+
+  async listBucketsByOwner(owner: string): Promise<BucketRow[]> {
+    return [...this.rows.values()]
+      .filter((r) => r.owner === owner)
+      .sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  async deleteBucket(bucketId: string): Promise<boolean> {
+    return this.rows.delete(bucketId)
+  }
+
+  async updateBucketLabel(
+    bucketId: string,
+    owner: string,
+    label: string | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row || row.owner !== owner) return false
+    row.label = label
+    return true
+  }
+}
 
 describe('PersistentStorageDownloadFileHandler Range/offset support', () => {
   const owner = Wallet.createRandom().address
@@ -50,7 +97,7 @@ describe('PersistentStorageDownloadFileHandler Range/offset support', () => {
       }),
       getPersistentStorage: () => backend
     } as unknown as OceanNode
-    backend = new PersistentStorageLocalFS(fakeNode)
+    backend = new PersistentStorageLocalFS(fakeNode, new InMemoryBucketRegistry())
     ;({ bucketId } = await backend.createNewBucket([], owner))
     await backend.uploadFile(bucketId, fileName, Readable.from([content]), owner)
 
