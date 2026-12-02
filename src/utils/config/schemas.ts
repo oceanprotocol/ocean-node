@@ -731,7 +731,8 @@ export const ServiceTemplateSchema = z
     recommendedResources: RecommendedResourcesSchema.optional(),
     workflows: z.array(ServiceTemplateWorkflowSchema).optional()
   })
-  .strict()
+  // Not .strict(): the catalogue ships on its own schedule, so a key added for a newer node
+  // (e.g. secureTls) must be dropped here, not make this node skip the whole template.
   .superRefine((tmpl, ctx) => {
     // Validate each regex in userConfigurableEnvVars.validation compiles
     ;(tmpl.userConfigurableEnvVars ?? []).forEach((uvar, i) => {
