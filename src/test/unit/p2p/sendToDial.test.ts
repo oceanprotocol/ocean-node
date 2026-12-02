@@ -41,6 +41,8 @@ interface Recorded {
   dialOptions: any[]
   streamOptions: any[]
   dhtLookups: number
+  /** The libp2p streams `newStream` actually handed to `sendTo`, to observe their teardown. */
+  clientStreams: Stream[]
 }
 
 let recorded: Recorded
@@ -146,6 +148,7 @@ function sender(options: SenderOptions): OceanP2P {
             if (streamFailure) {
               return Promise.reject(streamFailure)
             }
+            recorded.clientStreams.push(client as unknown as Stream)
             return Promise.resolve(client)
           },
           close: (): Promise<void> => Promise.resolve()
@@ -164,6 +167,26 @@ async function drain(result: { stream?: AsyncIterable<any> }): Promise<void> {
   }
 }
 
+/**
+ * Reads a response body stream to the end and returns its bytes as a string. Mirrors the way
+ * the `/directCommand` relay maps chunks (string / Buffer / Uint8Array / Uint8ArrayList) so the
+ * assertion checks the bytes the relay would actually forward, not just that something iterated.
+ */
+async function collect(stream: AsyncIterable<any>): Promise<string> {
+  const chunks: Buffer[] = []
+  for await (const chunk of stream) {
+    if (chunk == null) continue
+    if (typeof chunk === 'string') {
+      chunks.push(Buffer.from(chunk))
+    } else if (typeof chunk === 'object' && 'subarray' in chunk) {
+      chunks.push(Buffer.from(chunk.subarray()))
+    } else {
+      chunks.push(Buffer.from(chunk))
+    }
+  }
+  return Buffer.concat(chunks).toString()
+}
+
 describe('sendTo hands address discovery to the dial queue', () => {
   beforeEach(() => {
     resetP2PCounters()
@@ -173,7 +196,8 @@ describe('sendTo hands address discovery to the dial queue', () => {
       merged: [],
       dialOptions: [],
       streamOptions: [],
-      dhtLookups: 0
+      dhtLookups: 0,
+      clientStreams: []
     }
   })
 
@@ -242,7 +266,8 @@ describe('sendTo reacts to a failure by its category', () => {
       merged: [],
       dialOptions: [],
       streamOptions: [],
-      dhtLookups: 0
+      dhtLookups: 0,
+      clientStreams: []
     }
   })
 
@@ -312,5 +337,74 @@ describe('sendTo reacts to a failure by its category', () => {
 
     expect(result.status.httpStatus).to.equal(200)
     expect(recorded.streamOptions.length).to.equal(2)
+  })
+})
+
+describe('sendTo and a 206 (partial content) response', () => {
+  beforeEach(() => {
+    resetP2PCounters()
+    resetPeerResolutionCache()
+    recorded = {
+      dialTargets: [],
+      merged: [],
+      dialOptions: [],
+      streamOptions: [],
+      dhtLookups: 0,
+      clientStreams: []
+    }
+  })
+
+  // A body distinctive enough that an assertion on it proves these bytes crossed the transport,
+  // rather than an empty or arbitrary stream satisfying a bare "a stream is present" check.
+  const PARTIAL_BODY = 'partial-body-bytes-5-to-9'
+  const partial = (): Promise<P2PCommandResponse> =>
+    Promise.resolve({
+      status: { httpStatus: 206, headers: { 'Content-Range': 'bytes 5-9/10' } },
+      stream: Readable.from([PARTIAL_BODY])
+    })
+
+  it('withholds the body of an unexpected 206 from a caller that did not opt in, and aborts the stream', async () => {
+    // A remote peer answering an ordinary command with 206 must not leak a live stream into a
+    // caller (Auth, Indexer, findDDO) that only reads the body on 200.
+    const node = sender({ peerStoreAddrs: [STORE_ADDR], handle: partial })
+    const result = await OceanP2P.prototype.sendTo.call(node, PEER, command)
+
+    expect(result.status.httpStatus).to.equal(206)
+    expect(result.stream, 'an un-opted-in 206 is aborted, not handed back').to.equal(
+      undefined
+    )
+    // A missing `result.stream` alone does not prove the transport was released - the leak this
+    // guards against is exactly a stream left half-open. Assert the underlying libp2p stream was
+    // actually aborted, so no muxer slot / frame-reader closure survives for a peer to exhaust.
+    expect(recorded.clientStreams.length, 'exactly one stream was opened').to.equal(1)
+    expect(
+      recorded.clientStreams[0].status,
+      'the unread 206 stream must be aborted, not left half-open'
+    ).to.equal('aborted')
+  })
+
+  it('forwards the 206 body to a caller that opted in (the /directCommand relay)', async () => {
+    const node = sender({ peerStoreAddrs: [STORE_ADDR], handle: partial })
+    const result = await OceanP2P.prototype.sendTo.call(
+      node,
+      PEER,
+      command,
+      undefined,
+      undefined,
+      undefined,
+      true
+    )
+
+    expect(result.status.httpStatus).to.equal(206)
+    expect(result.stream, 'opted-in caller receives the partial body').to.not.equal(
+      undefined
+    )
+    // Read the body to the end and assert the exact bytes: an empty stream would satisfy the
+    // "stream is present" check above, so this is what proves the partial payload really flows
+    // through to the caller that opted in.
+    const received = await collect(result.stream as AsyncIterable<any>)
+    expect(received, 'the opted-in caller receives the exact partial bytes').to.equal(
+      PARTIAL_BODY
+    )
   })
 })

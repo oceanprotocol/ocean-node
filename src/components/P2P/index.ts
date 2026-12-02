@@ -1471,7 +1471,12 @@ export class OceanP2P extends EventEmitter {
     message: string,
     multiAddrs?: string[],
     requestBody?: P2PRequestBodyStream,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    // Opt-in: forward the body of a 206 (partial content) response instead of aborting it.
+    // Only a caller that will actually consume the returned stream (the /directCommand relay)
+    // may set this; every other caller leaves it false so an unexpected 206 from a remote peer
+    // is finished here, preserving the "non-200 ⇒ no stream handed back" contract below.
+    acceptPartialContent: boolean = false
   ): Promise<{ status: any; stream?: AsyncIterable<any> }> {
     // The concurrency guard wraps the whole exchange, and the setup deadline is created inside
     // it. That ordering is the point: a send that queues here has not started its clock, so a
@@ -1803,7 +1808,15 @@ export class OceanP2P extends EventEmitter {
             // closing our write side alone would leave the peer's bytes sitting in a buffer
             // nobody drains until the muxer resets the stream anyway. This just does it now,
             // deliberately, with an error the logs can attribute.
-            if (response.status?.httpStatus !== 200) {
+            // 200 always forwards its body. 206 (partial content, e.g. a resumed compute-result
+            // or bucket-file download) carries a body too, but only a caller that opted in via
+            // `acceptPartialContent` — and will therefore consume the stream — receives it; for
+            // everyone else an (unexpected) 206 is finished here like any other non-200, so a
+            // remote peer can't leak a stream into a caller that never reads it.
+            const forwardable =
+              response.status?.httpStatus === 200 ||
+              (response.status?.httpStatus === 206 && acceptPartialContent)
+            if (!forwardable) {
               try {
                 stream.abort(
                   new Error(

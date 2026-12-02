@@ -115,18 +115,32 @@ describe('compute output archives', () => {
     expect(response.headers['Content-Type']).to.equal('application/zip')
     expect(response.headers['Content-Disposition']).to.include('job-1-outputs.zip')
     expect(response.headers['Content-Length']).to.equal(String(bytes.length))
+    // A full read advertises range support but carries no Content-Range (stays HTTP 200).
+    expect(response.headers['Accept-Ranges']).to.equal('bytes')
+    expect(response.headers['Content-Range']).to.equal(undefined)
     expect(await buffer(response.stream)).to.deep.equal(bytes)
     expect(job.status).to.equal(C2DStatusNumber.JobSettle)
   })
 
-  it('resumes the same stored ZIP for an additional viewer, including EOF', async () => {
+  it('resumes the same stored ZIP for an additional viewer, rejecting an EOF offset', async () => {
     await engine.processJob(job)
     const bytes = fs.readFileSync(path.join(outputFolder, 'outputs.zip'))
     const response = await engine.getComputeJobResult(VIEWER, job.jobId, 0, 11)
     expect(await buffer(response.stream)).to.deep.equal(bytes.subarray(11))
     expect(response.headers['Content-Length']).to.equal(String(bytes.length - 11))
-    const end = await engine.getComputeJobResult(OWNER, job.jobId, 0, bytes.length)
-    expect(await buffer(end.stream)).to.have.length(0)
+    // A partial read emits a Content-Range so the HTTP route can answer 206.
+    expect(response.headers['Accept-Ranges']).to.equal('bytes')
+    expect(response.headers['Content-Range']).to.equal(
+      `bytes 11-${bytes.length - 1}/${bytes.length}`
+    )
+    // An offset at EOF (offset === size) is unsatisfiable: 416, not a malformed Content-Range.
+    try {
+      await engine.getComputeJobResult(OWNER, job.jobId, 0, bytes.length)
+      expect.fail('EOF offset accepted')
+    } catch (error) {
+      expect(error.httpStatus).to.equal(416)
+      expect(error.message).to.include('Invalid result offset')
+    }
   })
 
   it('keeps legacy TAR bytes and metadata readable, preferring ZIP when both exist', async () => {

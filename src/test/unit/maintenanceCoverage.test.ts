@@ -318,6 +318,88 @@ describe('Maintenance mode - QA coverage gaps', () => {
       expect(parsed.code).to.equal(MAINTENANCE_MODE_CODE)
       expect(parsed.error).to.be.a('string')
     })
+
+    it('forwards a 206 partial binary body byte-for-byte (non-UTF-8, non-octet-stream Content-Type)', async () => {
+      // Regression: the relay used to decode each chunk as UTF-8 unless the Content-Type
+      // header (looked up lowercase) was exactly application/octet-stream. A resumed
+      // download comes back as 206 with the upstream Content-Type forwarded verbatim
+      // (original casing, arbitrary media type), so binary bytes were silently corrupted.
+      // The relay must now forward raw bytes regardless of Content-Type. This payload is
+      // crafted to defeat BOTH old failure modes at once: capitalised `Content-Type` and a
+      // non-octet-stream type, carrying bytes that are invalid UTF-8.
+      const payload = Buffer.from([
+        0x50,
+        0x4b,
+        0x03,
+        0x04, // ZIP magic "PK\x03\x04"
+        0xff,
+        0xfe,
+        0x00,
+        0x80,
+        0x81,
+        0xfd // invalid-UTF-8 bytes: a UTF-8 round-trip would replace these with U+FFFD
+      ])
+      const remoteResp = {
+        status: {
+          httpStatus: 206,
+          headers: {
+            'Content-Type': 'application/zip',
+            'Content-Range': 'bytes 10-19/20'
+          }
+        },
+        stream: Readable.from([payload])
+      }
+      const fakeOceanNode: any = {
+        hasP2PInterface: () => true,
+        getP2PNode: () => ({
+          isTargetPeerSelf: () => false,
+          sendTo: () => Promise.resolve(remoteResp)
+        })
+      }
+      const req: any = {
+        body: { command: PROTOCOL_COMMANDS.COMPUTE_GET_RESULT, node: 'RemotePeerId' },
+        oceanNode: fakeOceanNode,
+        headers: {},
+        caller: '127.0.0.1'
+      }
+      // Collect raw bytes: the shared fakeRes() does d.toString(), which would itself
+      // corrupt the binary payload and mask a regression.
+      const received: Buffer[] = []
+      const res: any = {
+        statusCode: 0,
+        headers: {} as any,
+        status(c: number) {
+          this.statusCode = c
+          return this
+        },
+        header(h: any) {
+          Object.assign(this.headers, h)
+          return this
+        },
+        write(d: any) {
+          received.push(Buffer.from(d))
+          return true
+        },
+        send() {
+          return this
+        },
+        on: () => res,
+        end() {
+          return this
+        },
+        destroy() {
+          return this
+        }
+      }
+
+      await routeHandler(directCommandRoute, 'post', '/directCommand')(req, res)
+
+      expect(res.statusCode).to.equal(206)
+      expect(res.headers['Content-Range']).to.equal('bytes 10-19/20')
+      const body = Buffer.concat(received)
+      expect(body.length).to.equal(payload.length)
+      expect(Buffer.compare(body, payload)).to.equal(0)
+    })
   })
 
   describe('real REST routes (handler NOT stubbed)', () => {
