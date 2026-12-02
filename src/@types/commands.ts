@@ -452,6 +452,9 @@ export interface PersistentStorageDownloadFileCommand extends Command {
   nonce: string
   bucketId: string
   fileName: string
+  // Optional start offset for partial/resume downloads. When > 0 the node streams the file
+  // from this byte and answers 206 (HTTP) / partial headers (P2P). Omitted or 0 ⇒ full body.
+  offset?: number
 }
 
 // ── Service On Demand ─────────────────────────────────────────────────

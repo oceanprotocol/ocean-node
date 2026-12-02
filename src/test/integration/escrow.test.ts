@@ -12,7 +12,8 @@ import { streamToString } from '../../utils/util.js'
 import {
   DEVELOPMENT_CHAIN_ID,
   getOceanArtifactsAdresses,
-  getOceanArtifactsAdressesByChainId
+  getOceanArtifactsAdressesByChainId,
+  getEscrowAddressForChain
 } from '../../utils/address.js'
 import {
   ENVIRONMENT_VARIABLES,
@@ -111,7 +112,12 @@ describe('Indexer stores Escrow contract events', () => {
     if (!artifactsAddresses) {
       artifactsAddresses = getOceanArtifactsAdresses().development
     }
-    escrowAddress = artifactsAddresses?.Escrow
+    // Transact through the same escrow the indexer tracks: enterprise nodes
+    // (isEnterprise) resolve to EnterpriseEscrow, otherwise plain Escrow. Hardcoding
+    // Escrow here would mismatch an enterprise indexer and leave events unindexed.
+    escrowAddress =
+      getEscrowAddressForChain(DEVELOPMENT_CHAIN_ID, config.isEnterprise) ??
+      artifactsAddresses?.Escrow
     paymentToken = artifactsAddresses?.Ocean
 
     provider = new JsonRpcProvider('http://127.0.0.1:8545')

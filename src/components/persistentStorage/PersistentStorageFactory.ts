@@ -153,11 +153,17 @@ export abstract class PersistentStorageFactory {
   /**
    * Returns a readable stream of a bucket file's contents. ACL is enforced only
    * when `consumerAddress` is provided. Backs the NodePersistentStorage class.
+   *
+   * `offset` (default 0) starts the stream at that byte for partial/resume reads. The
+   * download handler validates it against the file size (416 past EOF) before calling;
+   * LocalFS does not re-check, so a future backend (e.g. S3) must map `offset` to its own
+   * range request and reject an out-of-range value itself.
    */
   public abstract getReadableStream(
     bucketId: string,
     fileName: string,
-    consumerAddress?: string
+    consumerAddress?: string,
+    offset?: number
   ): Promise<NodeJS.ReadableStream>
 
   // common functions

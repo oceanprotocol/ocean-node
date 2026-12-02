@@ -116,8 +116,10 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
   async getReadableStream(
     _bucketId: string,
     _fileName: string,
-    _consumerAddress?: string
+    _consumerAddress?: string,
+    _offset?: number
   ): Promise<NodeJS.ReadableStream> {
+    // When S3 is implemented, `_offset` maps to a `GetObjectCommand` `Range: bytes=<offset>-`.
     throw new Error('PersistentStorageS3 is not implemented yet')
   }
 }

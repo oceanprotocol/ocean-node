@@ -469,12 +469,19 @@ export class PersistentStorageDownloadFileHandler extends CommandHandler {
     try {
       const storage = requirePersistentStorage(this)
       const ownerNormalized = getAddress(isAuthRequestValid.consumerAddress)
-      // getReadableStream enforces the bucket ACL (throws PersistentStorageAccessDeniedError).
-      const stream = await storage.getReadableStream(
-        task.bucketId,
-        task.fileName,
-        ownerNormalized
-      )
+
+      // Optional resume offset. Validate before touching storage so a bad value can't
+      // reach fs.createReadStream.
+      const offset = task.offset ?? 0
+      if (task.offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) {
+        return {
+          stream: null,
+          status: {
+            httpStatus: 400,
+            error: 'Invalid parameter: "offset" must be a non-negative integer'
+          }
+        }
+      }
 
       // RFC 6266: an ASCII fallback plus a UTF-8 filename* so clients render the
       // real name instead of literal %XX escapes. The fallback must be a safe
@@ -488,10 +495,64 @@ export class PersistentStorageDownloadFileHandler extends CommandHandler {
         'Content-Type': 'application/octet-stream',
         // Authenticated per-user download: never let a shared cache retain the bytes.
         'Cache-Control': 'no-store',
+        // Advertise range support so clients know they may resume.
+        'Accept-Ranges': 'bytes',
         'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(
           task.fileName
         )}`
       }
+
+      if (offset > 0) {
+        // Partial read: the total size is required to validate the range and emit a correct
+        // Content-Range. getFileInfo also enforces the ACL and file existence.
+        const info = await storage.getFileInfo(
+          task.bucketId,
+          task.fileName,
+          ownerNormalized
+        )
+        const size = info?.size
+        if (typeof size !== 'number') {
+          return {
+            stream: null,
+            status: {
+              httpStatus: 500,
+              error: 'Unable to determine file size for range request'
+            }
+          }
+        }
+        if (offset >= size) {
+          // RFC 7233: a first-byte-pos at or past the end is unsatisfiable.
+          return {
+            stream: null,
+            status: {
+              httpStatus: 416,
+              error: `Requested range not satisfiable (offset ${offset}, size ${size})`,
+              headers: { ...headers, 'Content-Range': `bytes */${size}` }
+            }
+          }
+        }
+        // getReadableStream enforces the bucket ACL (throws PersistentStorageAccessDeniedError).
+        const stream = await storage.getReadableStream(
+          task.bucketId,
+          task.fileName,
+          ownerNormalized,
+          offset
+        )
+        headers['Content-Range'] = `bytes ${offset}-${size - 1}/${size}`
+        headers['Content-Length'] = String(size - offset)
+        return {
+          stream,
+          status: { httpStatus: 206, error: null, headers }
+        }
+      }
+
+      // Full download (offset 0 / no Range).
+      // getReadableStream enforces the bucket ACL (throws PersistentStorageAccessDeniedError).
+      const stream = await storage.getReadableStream(
+        task.bucketId,
+        task.fileName,
+        ownerNormalized
+      )
       // Best-effort Content-Length; skip if stat is unavailable.
       try {
         const info = await storage.getFileInfo(

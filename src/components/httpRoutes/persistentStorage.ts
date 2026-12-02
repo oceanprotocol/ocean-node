@@ -3,7 +3,11 @@ import { Readable } from 'stream'
 
 import { SERVICES_API_BASE_PATH, PROTOCOL_COMMANDS } from '../../utils/constants.js'
 import { HTTP_LOGGER } from '../../utils/logging/common.js'
-import { streamToObject, streamToString } from '../../utils/util.js'
+import {
+  resolveDownloadOffset,
+  streamToObject,
+  streamToString
+} from '../../utils/util.js'
 
 import {
   PersistentStorageCreateBucketHandler,
@@ -167,6 +171,16 @@ persistentStorageRoutes.get(
   `${SERVICES_API_BASE_PATH}/persistentStorage/buckets/:bucketId/files/:fileName`,
   async (req, res) => {
     try {
+      // Resume support: a valid `Range: bytes=<offset>-` header (sent by resuming clients)
+      // wins; an explicit but malformed `?offset=` is a 400 (not a silent full download).
+      const { offset, error: offsetError } = resolveDownloadOffset(
+        req.headers.range,
+        req.query.offset
+      )
+      if (offsetError) {
+        res.status(400).send(offsetError)
+        return
+      }
       const response = await new PersistentStorageDownloadFileHandler(
         req.oceanNode
       ).handle({
@@ -176,10 +190,15 @@ persistentStorageRoutes.get(
         nonce: req.query.nonce as string,
         bucketId: req.params.bucketId,
         fileName: req.params.fileName,
+        offset,
         authorization: req.headers?.authorization,
         caller: req.caller
       } as any)
       if (!response.stream) {
+        // e.g. 416 Range Not Satisfiable carries a Content-Range header.
+        if (response.status.headers) {
+          res.set(response.status.headers)
+        }
         res.status(response.status.httpStatus).send(response.status.error)
         return
       }
@@ -193,6 +212,8 @@ persistentStorageRoutes.get(
       sourceStream.on('error', (err) => {
         HTTP_LOGGER.error(`PersistentStorage download stream error: ${err}`)
         if (!res.headersSent) {
+          // Drop the partial-download header we set before piping: this is now a 500.
+          res.removeHeader('Content-Range')
           res.status(500).send('Internal Server Error')
         } else {
           res.end()

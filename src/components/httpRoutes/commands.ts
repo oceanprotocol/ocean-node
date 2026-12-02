@@ -1,5 +1,4 @@
 import express, { Request, Response } from 'express'
-import { toString as uint8ArrayToString } from 'uint8arrays/to-string'
 
 import { HTTP_LOGGER } from '../../utils/logging/common.js'
 import { errorSummary } from '../../utils/logging/redact.js'
@@ -32,11 +31,7 @@ function mapChunkToBuffer(chunk: any): Buffer | Uint8Array {
   return Buffer.from(JSON.stringify(chunk))
 }
 
-async function streamToResponse(
-  res: Response,
-  stream: any,
-  isBinaryContent: boolean
-): Promise<void> {
+async function streamToResponse(res: Response, stream: any): Promise<void> {
   if (!stream) {
     HTTP_LOGGER.error('streamToResponse called with null/undefined stream')
     throw new Error('Stream is null or undefined')
@@ -48,12 +43,14 @@ async function streamToResponse(
         continue
       }
 
-      const data = mapChunkToBuffer(chunk)
-      if (isBinaryContent) {
-        res.write(data)
-      } else {
-        res.write(uint8ArrayToString(data))
-      }
+      // Always forward the payload as raw bytes. Decoding each chunk to a UTF-8 string
+      // corrupts any non-UTF-8 body (ZIP/TAR/images/encrypted downloads), and the previous
+      // Content-Type sniff that gated it was doubly unreliable: it matched only
+      // application/octet-stream and did a case-sensitive lowercase header lookup, while
+      // the download/result handlers forward the upstream Content-Type verbatim (original
+      // casing, arbitrary media type). Writing a Buffer is correct for text too — Express
+      // puts the same bytes on the wire either way.
+      res.write(mapChunkToBuffer(chunk))
     }
   } catch (err) {
     HTTP_LOGGER.error(`Stream error: ${errorSummary(err)}`)
@@ -108,13 +105,8 @@ directCommandRoute.post(
           res.header(response.status.headers)
         }
 
-        const isBinaryContent =
-          response.status.headers?.['content-type']
-            ?.toLowerCase()
-            .includes('application/octet-stream') || false
-
         if (response.stream) {
-          await streamToResponse(res, response.stream as Readable, isBinaryContent)
+          await streamToResponse(res, response.stream as Readable)
         } else if (response.status.code) {
           // The remote path (P2P sendTo) aborts and drops the response stream for a non-200,
           // so a maintenance 503 arrives here as status-only (no stream). Serialize `code`
@@ -147,20 +139,24 @@ directCommandRoute.post(
 
         const response = await req.oceanNode
           .getP2PNode()
-          .sendTo(req.body.node as string, JSON.stringify(req.body), multiAddrs)
+          // acceptPartialContent: this relay streams whatever body comes back (below), so a 206
+          // from a resumed download must be forwarded, not aborted by sendTo.
+          .sendTo(
+            req.body.node as string,
+            JSON.stringify(req.body),
+            multiAddrs,
+            undefined,
+            undefined,
+            true
+          )
 
         res.status(response.status.httpStatus)
         if (response.status.headers) {
           res.header(response.status.headers)
         }
 
-        const isBinaryContent =
-          response.status.headers?.['content-type']
-            ?.toLowerCase()
-            .includes('application/octet-stream') || false
-
         if (response.stream) {
-          await streamToResponse(res, response.stream as Readable, isBinaryContent)
+          await streamToResponse(res, response.stream as Readable)
         } else if (response.status.code) {
           // The remote path (P2P sendTo) aborts and drops the response stream for a non-200,
           // so a maintenance 503 arrives here as status-only (no stream). Serialize `code`

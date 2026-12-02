@@ -17,6 +17,19 @@ export class ServiceResultError extends Error {
   }
 }
 
+// A compute-result request the engine refuses, with the HTTP status the handler returns.
+// `size` (when set, e.g. a 416 range error) lets the handler emit a Content-Range header.
+export class ComputeResultError extends Error {
+  constructor(
+    public readonly httpStatus: number,
+    message: string,
+    public readonly size?: number
+  ) {
+    super(message)
+    this.name = 'ComputeResultError'
+  }
+}
+
 export interface ServiceResult {
   stream: Readable
   headers: Record<string, string>
