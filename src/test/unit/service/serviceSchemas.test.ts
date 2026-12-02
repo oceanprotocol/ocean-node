@@ -392,11 +392,11 @@ describe('ServiceTemplateSchema', () => {
   it('drops unknown keys instead of rejecting the template (newer catalogue, older node)', () => {
     const parsed = ServiceTemplateSchema.safeParse({
       ...baseTemplate,
-      secureTls: [8888],
+      futureCatalogueField: [8888],
       type: 'curated'
     })
     expect(parsed.success).to.equal(true)
-    expect(parsed.data).to.not.have.any.keys('secureTls', 'type')
+    expect(parsed.data).to.not.have.any.keys('futureCatalogueField', 'type')
   })
 
   it('a bundle without its parent service id is rejected', () => {
