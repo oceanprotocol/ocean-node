@@ -112,17 +112,16 @@ describe('ServiceTemplateSchema', () => {
       expect(parse([{ ...cpu, min: 2 }]).success).to.equal(false)
       expect(parse([{ ...gpuSingle, min: 1 }]).success).to.equal(false)
     })
-    it('retired requiredResources key → invalid', () => {
-      expect(
-        ServiceTemplateSchema.safeParse({
-          ...baseTemplate,
-          requiredResources: [{ id: 'cpu', min: 1 }]
-        }).success
-      ).to.equal(false)
-      expect(
-        ServiceTemplateSchema.safeParse({ ...baseTemplate, requiredResources: [cpu] })
-          .success
-      ).to.equal(false)
+    it('retired requiredResources key → dropped, not read as recommendedResources', () => {
+      const parsed = ServiceTemplateSchema.safeParse({
+        ...baseTemplate,
+        requiredResources: [cpu]
+      })
+      expect(parsed.success).to.equal(true)
+      expect(parsed.data).to.not.have.any.keys(
+        'requiredResources',
+        'recommendedResources'
+      )
     })
     it('GPU in device count (old shape: unit "count", no layouts) → invalid', () => {
       expect(
@@ -381,16 +380,23 @@ describe('ServiceTemplateSchema', () => {
     ).to.equal(false)
   })
 
-  it('rejects "service" on a plain service, an unknown kind, and the removed "type" key', () => {
+  it('rejects "service" on a plain service and an unknown kind', () => {
     expect(
       ServiceTemplateSchema.safeParse({ ...baseTemplate, service: 'vllm' }).success
     ).to.equal(false)
     expect(
       ServiceTemplateSchema.safeParse({ ...baseTemplate, kind: 'nope' }).success
     ).to.equal(false)
-    expect(
-      ServiceTemplateSchema.safeParse({ ...baseTemplate, type: 'curated' }).success
-    ).to.equal(false)
+  })
+
+  it('drops unknown keys instead of rejecting the template (newer catalogue, older node)', () => {
+    const parsed = ServiceTemplateSchema.safeParse({
+      ...baseTemplate,
+      secureTls: [8888],
+      type: 'curated'
+    })
+    expect(parsed.success).to.equal(true)
+    expect(parsed.data).to.not.have.any.keys('secureTls', 'type')
   })
 
   it('a bundle without its parent service id is rejected', () => {
