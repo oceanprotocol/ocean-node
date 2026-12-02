@@ -19,6 +19,7 @@ import { PROTOCOL_COMMANDS } from '../../utils/constants.js'
 class InMemoryBucketRegistry implements BucketRegistry {
   private rows = new Map<string, BucketRow>()
 
+  // eslint-disable-next-line require-await
   async upsertBucket(
     bucketId: string,
     owner: string,
@@ -34,20 +35,24 @@ class InMemoryBucketRegistry implements BucketRegistry {
     this.rows.set(bucketId, { bucketId, owner, accessListJson, createdAt, label })
   }
 
+  // eslint-disable-next-line require-await
   async getBucket(bucketId: string): Promise<BucketRow | null> {
     return this.rows.get(bucketId) ?? null
   }
 
+  // eslint-disable-next-line require-await
   async listBucketsByOwner(owner: string): Promise<BucketRow[]> {
     return [...this.rows.values()]
       .filter((r) => r.owner === owner)
       .sort((a, b) => a.createdAt - b.createdAt)
   }
 
+  // eslint-disable-next-line require-await
   async deleteBucket(bucketId: string): Promise<boolean> {
     return this.rows.delete(bucketId)
   }
 
+  // eslint-disable-next-line require-await
   async updateBucketLabel(
     bucketId: string,
     owner: string,
