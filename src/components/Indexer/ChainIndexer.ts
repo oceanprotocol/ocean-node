@@ -57,6 +57,13 @@ export class ChainIndexer {
   // Aborted by stop() so any await wrapped in raceStop() rejects promptly instead of blocking the
   // shutdown handshake on an unbounded RPC/DB call. Re-created in start() for each run.
   private abortController: AbortController = new AbortController()
+  // True once this run has emitted CRAWLING_STARTED (the chain reached live data: networkHeight >
+  // startBlock). Promoted from a crawl-loop local so it can be read from outside — the DHT indexing
+  // announce advertises a chain only once it has genuinely started crawling, and the re-advertise
+  // cron keys off this same flag (via OceanIndexer.getStartedChains) so a chain that is registered
+  // but stalled, e.g. on a bad RPC, is never advertised. Reset to false at the top of each crawl
+  // run, so a chain-indexer restart re-emits and re-advertises.
+  private crawlingStarted: boolean = false
 
   constructor(
     blockchain: Blockchain,
@@ -70,6 +77,16 @@ export class ChainIndexer {
     this.rpcDetails = rpcDetails
     this.db = database
     this.config = _config
+  }
+
+  /**
+   * Whether this chain indexer has reached live data in its current run — i.e. it has emitted
+   * CRAWLING_STARTED (networkHeight > startBlock). A chain that is registered but still stalled
+   * (e.g. an unreachable RPC) reports false. Used by OceanIndexer.getStartedChains so the DHT
+   * indexing re-advertise cron announces only chains the node is genuinely indexing.
+   */
+  public hasStartedCrawling(): boolean {
+    return this.crawlingStarted
   }
 
   /**
@@ -235,7 +252,8 @@ export class ChainIndexer {
     let chunkSize = this.rpcDetails.chunkSize || 1
     let successfulRetrievalCount = 0
     let lockProcessing = false
-    let startedCrawling = false
+    // Reset per run so a chain-indexer restart re-emits CRAWLING_STARTED and re-advertises.
+    this.crawlingStarted = false
 
     while (!this.stopSignal) {
       if (!lockProcessing) {
@@ -267,9 +285,9 @@ export class ChainIndexer {
           )
 
           if (networkHeight > startBlock) {
-            // Emit one-shot event when crawling actually starts
-            if (!startedCrawling) {
-              startedCrawling = true
+            // Emit one-shot event (once per crawl run) when crawling actually starts
+            if (!this.crawlingStarted) {
+              this.crawlingStarted = true
               this.eventEmitter.emit(INDEXER_CRAWLING_EVENTS.CRAWLING_STARTED, {
                 chainId: this.blockchain.getSupportedChain(),
                 startBlock,

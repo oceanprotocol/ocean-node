@@ -109,6 +109,10 @@ export interface ValidateDDOCommand extends Command {
 
 export interface StatusCommand extends Command {
   detailed?: boolean
+  // OJ-03 (plan §14.1): optional client-chosen random challenge. When present, the node answers
+  // with `signedChallenge` (its libp2p-identity-key signature over the domain-separated digest),
+  // proving it controls the key the peerId commits to. Backward compatible: omitted ⇒ no change.
+  clientChallenge?: string
 }
 export interface DetailedStatusCommand extends StatusCommand {}
 export interface EchoCommand extends Command {}
@@ -484,6 +488,7 @@ export interface ServiceStartCommand extends Command {
   // Preferred port spec: container→host pairs with optional pinned host port. When present it
   // supersedes `exposedPorts` (a warning is logged if both are sent).
   ports?: ServicePortRequest[]
+  secureTls?: number[] // container ports served over HTTPS
   resources?: ComputeResourceRequest[]
   duration: number // seconds; capped by serviceOnDemand.maxDurationSeconds
   userData?: string // ECIES-encrypted (to the node's public key) JSON object → the container's env-var map
@@ -586,6 +591,7 @@ export interface ServiceRestartCommand extends Command {
   userData?: string // ECIES-encrypted (to the node's public key) JSON → container env-var map
   dockerCmd?: string[] // exact container command (Docker exec-form CMD override; no shell)
   dockerEntrypoint?: string[] // container ENTRYPOINT override
+  secureTls?: number[] // not a container param; replaces the stored list when present
   // NOT a container param — independent of the REUSE/RESPEC discriminator above and never
   // triggers RESPEC mode. When present it REPLACES the stored metadata; when omitted the
   // original metadata is kept untouched.
