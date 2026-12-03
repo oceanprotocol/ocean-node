@@ -196,8 +196,6 @@ To move the state of such a node, run this in the folder of its `docker-compose.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/oceanprotocol/ocean-node/main/scripts/ocean-node-migrate-db.sh | bash
-# TODO: remove once merged. Until then, the script is only on this branch:
-curl -fsSL https://raw.githubusercontent.com/oceanprotocol/ocean-node/feat/db-migration/scripts/ocean-node-migrate-db.sh | bash
 ```
 
 The script:

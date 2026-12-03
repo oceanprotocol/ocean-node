@@ -167,13 +167,6 @@ export const DISALLOWED_TOKEN_SCOPE_COMMANDS: string[] = [
   PROTOCOL_COMMANDS.VALIDATE_AUTH_TOKEN
 ]
 
-// The two read-only admin commands that MAY carry an auth token (and be scoped). Every other
-// admin command is signature-only (§16.2).
-export const TOKEN_READONLY_ADMIN_COMMANDS: string[] = [
-  PROTOCOL_COMMANDS.FETCH_CONFIG,
-  PROTOCOL_COMMANDS.GET_LOGS
-]
-
 // HIGH (§18.1): commands for which a bearer auth token is NEVER accepted at consumption, even an
 // UNRESTRICTED token (no scope claim). DECRYPT_DDO must keep its per-resource ON-02 signature
 // binding; the mutating-admin commands must require a fresh single-use nonce-bound signature.

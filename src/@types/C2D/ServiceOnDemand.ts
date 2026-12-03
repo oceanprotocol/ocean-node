@@ -145,7 +145,7 @@ export const MAX_SERVICE_PORTS = 64
 // port within, the range they auto-allocate from, AND the range advertised by
 // getComputeEnvironments must all agree — otherwise the discovery block would advertise a range
 // the handler does not actually enforce. `[30000, 32767]` is the IANA ephemeral/dynamic range
-// and is clear of the ports the node itself binds (HTTP 8000, P2P 9000-9005, DB 8108/9200).
+// and is clear of the ports the node itself binds (HTTP 8000, P2P 9000-9005, DB 5432/9200).
 export const DEFAULT_SERVICE_HOST_PORT_RANGE: [number, number] = [30000, 32767]
 
 export interface ServiceOnDemandConfig {

@@ -116,7 +116,7 @@ Two request shapes, both optional:
 
 > **Operator note.** `hostPortRange` must not overlap any port the node itself binds — the HTTP
 > API (`HTTP_API_PORT`, default `8000`), the P2P ports (`9000-9005`), or the metadata DB
-> (Typesense `8108` / Elasticsearch `9200`). The schema already forbids privileged ports
+> (PostgreSQL `5432` / Elasticsearch `9200`). The schema already forbids privileged ports
 > (`< 1024`) and the default `[30000, 32767]` is clear of all node ports; the OS-freeness check is
 > only a last line of defence, so pick a range that cannot collide with the node's own services.
 >
