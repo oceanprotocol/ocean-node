@@ -220,8 +220,10 @@ in `src/utils/conversions.ts`.
 
 - **On first successful crawl per chain** (not merely on chains present in `RPCS`), so a
   discovery hit implies the node reached live data for that chain.
-- **Re-advertised every 4 h** by the `p2pAnnounceIndexing` cron, so provider records (which
-  expire in ~48 h) do not lapse.
+- **Re-advertised every 4 h** by the `p2pAnnounceIndexing` cron (mirroring the C2D announce).
+  Independently of this cron, kad-dht re-announces this node's own provider records from the
+  persistent p2p-store on its own schedule — and it re-provides even *expired* self records — so
+  a record does not simply lapse after its ~48 h validity window. See the revocation note below.
 - A node **without the Indexer advertises nothing** for indexing.
 
 ### Discovering and querying nodes (client flow)
@@ -230,8 +232,12 @@ in `src/utils/conversions.ts`.
    rule above, and compute `cid = cidFromRawString(content)`.
 2. `findProviders(cid)` → a set of `{ peerId, multiaddrs }`.
 3. Dial a provider and send `status` to **confirm** it still indexes that chain (the `indexer[]`
-   array lists `{ chainId, network, block }`) — DHT provider records are not revoked when a node
-   stops indexing, so they can linger up to ~48 h; the `status` round-trip is the source of truth.
+   array lists `{ chainId, network, block }`). This confirmation is required, not optional: a node
+   does **not** drop its indexing record when it stops indexing a chain, and kad-dht's reprovider
+   keeps re-announcing this node's own records from the persistent p2p-store **indefinitely**
+   (it re-provides even expired self records), so a stale "I index chain X" hit can persist until
+   the record is explicitly cancelled (`contentRouting.cancelReprovide`) or the p2p-store is
+   cleared. Treat discovery as a coarse prefilter; the `status` round-trip is the source of truth.
 4. Then `query` / `getDDO` on a confirmed node to fetch indexed data.
 
 Over HTTP, step 2 maps to `GET /getProvidersForString/?input=<content>` (see
