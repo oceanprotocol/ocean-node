@@ -8,6 +8,7 @@ import { LOG_LEVELS_STR } from '../logging/Logger.js'
 import { scheduleCron } from './scheduleCron.js'
 import { p2pAnnounceDDOS } from './p2pAnnounceDDOS.js'
 import { p2pAnnounceC2D } from './p2pAnnounceC2D.js'
+import { p2pAnnounceIndexing } from './p2pAnnounceIndexing.js'
 import { scheduleNodeMetricsJobs } from './nodeMetricsJobs.js'
 import { sleep } from '../util.js'
 
@@ -72,6 +73,16 @@ export async function scheduleCronJobs(node: OceanNode) {
   runAnnounceJob('p2pAnnounceC2D', p2pAnnounceC2D)
   setInterval(
     () => runAnnounceJob('p2pAnnounceC2D', p2pAnnounceC2D),
+    REPUBLISH_INTERVAL_HOURS
+  )
+
+  // Re-advertise the indexing capability for every indexed chain on the same cadence as the C2D
+  // announce: once on startup (a backstop for the per-chain CRAWLING_STARTED announce in case no
+  // DHT peers were reachable yet) and then every REPUBLISH_INTERVAL_HOURS so provider records do
+  // not expire. A no-op on a node without the Indexer.
+  runAnnounceJob('p2pAnnounceIndexing', p2pAnnounceIndexing)
+  setInterval(
+    () => runAnnounceJob('p2pAnnounceIndexing', p2pAnnounceIndexing),
     REPUBLISH_INTERVAL_HOURS
   )
 }

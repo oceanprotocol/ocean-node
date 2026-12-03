@@ -38,7 +38,7 @@ import {
   removePublicAddressesMapper
 } from '@libp2p/kad-dht'
 
-import { EVENTS, cidFromRawString } from '../../utils/index.js'
+import { EVENTS, INDEXER_CRAWLING_EVENTS, cidFromRawString } from '../../utils/index.js'
 import { Transform, Readable } from 'stream'
 import { Database } from '../database'
 import {
@@ -50,7 +50,11 @@ import {
 import { KeyManager } from '../KeyManager/index.js'
 import ipaddr from 'ipaddr.js'
 import { LOG_LEVELS_STR } from '../../utils/logging/Logger.js'
-import { INDEXER_DDO_EVENT_EMITTER } from '../Indexer/index.js'
+import {
+  INDEXER_DDO_EVENT_EMITTER,
+  INDEXER_CRAWLING_EVENT_EMITTER
+} from '../Indexer/index.js'
+import { indexingCapabilityContent } from './indexingCapability.js'
 import { P2P_LOGGER } from '../../utils/logging/common.js'
 import { CoreHandlersRegistry } from '../core/handler/coreHandlersRegistry.js'
 import { Multiaddr, multiaddr } from '@multiformats/multiaddr'
@@ -305,6 +309,43 @@ export class OceanP2P extends EventEmitter {
         logProvideFailure(P2P_LOGGER, err, `Failed to advertise ${did}`)
       })
     })
+    // Advertise the indexing capability for a chain the first time it actually starts crawling
+    // (once per chain-indexer start; a restart re-emits and re-advertises), so the DHT
+    // announcement implies the node reached live data for that chain, not merely that the chain is
+    // configured in RPCS. The re-advertise is handled by the p2pAnnounceIndexing cron; this is the
+    // immediate announce on first crawl.
+    INDEXER_CRAWLING_EVENT_EMITTER.addListener(
+      INDEXER_CRAWLING_EVENTS.CRAWLING_STARTED,
+      (event) => {
+        const { chainId } = event ?? {}
+        let content: string
+        try {
+          content = indexingCapabilityContent({ chainId })
+        } catch (err) {
+          // A malformed chainId is a programming error in the emitter, not a network failure;
+          // log and skip rather than letting it reach the fire-and-forget rejection path below.
+          P2P_LOGGER.error(
+            `Not advertising indexing capability: ${err instanceof Error ? err.message : String(err)}`
+          )
+          return
+        }
+        P2P_LOGGER.debug(
+          `Advertising indexing capability for chain ${chainId} (${INDEXER_CRAWLING_EVENTS.CRAWLING_STARTED})`
+        )
+        // Fire-and-forget: the rejection must be handled right here, because an unhandled
+        // rejection is fatal to the process (the node installs an `unhandledRejection` handler
+        // that exits). Routed through `provideLimit` — unlike the single-DID advertise above,
+        // which bypasses the limiter to avoid batch-queueing a fresh publication — because this
+        // is a bounded handful of capability provides, the same as the C2D announce path.
+        provideLimit(() => this.advertiseString(content)).catch((err) => {
+          logProvideFailure(
+            P2P_LOGGER,
+            err,
+            `Failed to advertise indexing capability for chain ${chainId}`
+          )
+        })
+      }
+    )
   }
 
   handlePeerConnect(details: any) {
