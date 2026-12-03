@@ -168,8 +168,10 @@ describe('The re-advertise runs once per process, not on a timer', () => {
     // the startup pass happened
     expect(ddoSearches).to.equal(1)
     expect(environmentFetches).to.equal(1)
-    // exactly one repeating job remains, and it is not this one
-    expect(intervals.length).to.equal(1)
+    // two repeating jobs remain - the C2D announce and the indexing announce, both on the
+    // 4 h interval - and neither is the DDO re-advertise. (The indexing announce is a no-op
+    // here: this node fake has no indexer, so ticking it changes nothing observable.)
+    expect(intervals.length).to.equal(2)
     for (const tick of intervals) {
       tick()
     }
