@@ -60,7 +60,7 @@ const SQLITE_FILES = [...STATE_FILES, FILES.index]
 // the index version stays behind, so the node indexes the chains again
 const WHERE: Record<string, string> = { config: `WHERE "key" != 'version'` }
 // rows of one table read or written at the same time
-const BATCH = 50
+const BATCH = 200
 const MAX_NONCE = Number.MAX_SAFE_INTEGER
 const CONNECT_TRIES = 24
 const CONNECT_WAIT_MS = 5000
