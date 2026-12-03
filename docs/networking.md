@@ -183,6 +183,66 @@ curl https://cp1.oncompute.ai/getP2pPeer?peerId=<your-peer-id>
 
 If the response is empty or missing your public address, the node is not reachable from the outside.
 
+## Indexing capability discovery (DHT)
+
+A node with the Indexer enabled advertises, for **each chain it actually indexes**, a well-known
+capability on the libp2p DHT. This lets a client (ocean.js / ocean-cli) discover **which nodes
+index a given chain** without already knowing a peer, then query a discovered node for indexed
+data. The advertised payload is a discovery primitive — the capability + chainId only — not
+content.
+
+This mirrors the compute-capability announce (`{"c2d":{...}}`). A chain either is or is not
+indexed, so there is no bucketing: one capability string per indexed chain.
+
+### Capability string (the contract)
+
+The node derives a content id from a **canonical, byte-exact** string and `provide`s it on the
+DHT. A client must build the *identical* string to compute the same content id — if the two ever
+disagree, discovery silently returns zero providers. The string is:
+
+```
+{"indexing":{"chainId":<chainId>}}
+```
+
+- `chainId` is the EVM chain id as a **base-10 integer**, with no quotes and no leading zeros
+  (e.g. `{"indexing":{"chainId":137}}`).
+- Build it **field by field**, not by `JSON.stringify` of an object, so key ordering can never
+  drift the bytes.
+- The wrapper key `"indexing"` namespaces and implicitly versions the scheme: a future breaking
+  format change becomes a new wrapper key (e.g. `"indexing_v2"`).
+- A golden-vector test pins these bytes
+  (`src/test/unit/p2p/indexingCapability.test.ts`); mirror it row-for-row on the client side.
+
+The content id is `sha256(string)` wrapped as a **CIDv1 raw** — identical to `cidFromRawString`
+in `src/utils/conversions.ts`.
+
+### When a node advertises
+
+- **On first successful crawl per chain** (not merely on chains present in `RPCS`), so a
+  discovery hit implies the node reached live data for that chain.
+- **Re-advertised every 4 h** by the `p2pAnnounceIndexing` cron (mirroring the C2D announce).
+  Independently of this cron, kad-dht re-announces this node's own provider records from the
+  persistent p2p-store on its own schedule — and it re-provides even *expired* self records — so
+  a record does not simply lapse after its ~48 h validity window. See the revocation note below.
+- A node **without the Indexer advertises nothing** for indexing.
+
+### Discovering and querying nodes (client flow)
+
+1. Build `content = {"indexing":{"chainId":<chainId>}}` with an independently written copy of the
+   rule above, and compute `cid = cidFromRawString(content)`.
+2. `findProviders(cid)` → a set of `{ peerId, multiaddrs }`.
+3. Dial a provider and send `status` to **confirm** it still indexes that chain (the `indexer[]`
+   array lists `{ chainId, network, block }`). This confirmation is required, not optional: a node
+   does **not** drop its indexing record when it stops indexing a chain, and kad-dht's reprovider
+   keeps re-announcing this node's own records from the persistent p2p-store **indefinitely**
+   (it re-provides even expired self records), so a stale "I index chain X" hit can persist until
+   the record is explicitly cancelled (`contentRouting.cancelReprovide`) or the p2p-store is
+   cleared. Treat discovery as a coarse prefilter; the `status` round-trip is the source of truth.
+4. Then `query` / `getDDO` on a confirmed node to fetch indexed data.
+
+Over HTTP, step 2 maps to `GET /getProvidersForString/?input=<content>` (see
+[API.md](API.md)).
+
 ## All P2P Environment Variables
 
 See [env.md](env.md#p2p) for the full list of P2P configuration options.

@@ -253,6 +253,21 @@ export class OceanIndexer {
     return this.networks
   }
 
+  /**
+   * The chain ids the node is genuinely indexing right now: a ChainIndexer is registered for them
+   * (added on start, removed on stop) AND it has reached live data (emitted CRAWLING_STARTED). This
+   * is deliberately NOT the configured `supportedChains` / `RPCS` set, nor the bare registered set:
+   * a chain that is configured but never came up, or is registered but still stalled on an
+   * unreachable RPC, must not be advertised as indexed. Used by the DHT indexing re-advertise cron
+   * so it announces exactly the chains the on-first-crawl listener already announced. Returns a
+   * fresh array; mutating it does not affect the indexer map.
+   */
+  public getStartedChains(): number[] {
+    return [...this.indexers.entries()]
+      .filter(([, indexer]) => indexer.hasStartedCrawling())
+      .map(([chainId]) => chainId)
+  }
+
   public getDatabase(): Database {
     return this.db
   }
