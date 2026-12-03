@@ -250,7 +250,7 @@ Two front doors, one dispatcher:
 - **P2P inbound** (`src/components/P2P/handleProtocolCommands.ts`): a libp2p protocol handler
   reads a length-prefixed command frame off the stream, applies connection/request rate
   limits, and dispatches through the same `CoreHandlersRegistry`.
-- **RESTful routes** (`src/components/httpRoutes/*`, e.g. `provider.ts`, `aquarius.ts`,
+- **RESTful routes** (`src/components/httpRoutes/*`, e.g. `provider.ts`, `ddo.ts`,
   `compute.ts`, `auth.ts`, `escrow.ts`, `accessList.ts`, `persistentStorage.ts`) are
   ergonomic wrappers that build the equivalent `Command` and invoke the corresponding
   handler. Route mounting lives in `src/components/httpRoutes/index.ts`

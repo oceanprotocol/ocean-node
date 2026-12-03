@@ -185,7 +185,7 @@ P2P enforces two-tier rate limiting:
 ### API Route Categories
 
 - **Provider routes** (`/api/services/`): decrypt, encrypt, download, initialize, nonce - data access & payment
-- **Aquarius routes** (`/api/aquarius/`): DDO retrieval, metadata querying, validation, state tracking
+- **DDO routes** (`/api/ddo/`, `/api/query`): DDO retrieval, metadata querying, validation, state tracking
 - **Compute routes** (`/api/services/compute`): start/stop jobs, get environments, fetch results/logs
 - **P2P routes** (`/p2pRoutes`): get peer list, network stats
 - **Admin routes** (`/admin/`): fetch/push config, reindex, stop node (requires ALLOWED_ADMINS)

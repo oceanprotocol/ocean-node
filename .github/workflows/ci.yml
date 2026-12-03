@@ -338,13 +338,11 @@ jobs:
           persist-credentials: false
           repository: 'oceanprotocol/ocean-cli'
           path: 'ocean-cli'
-          ref: 'rc_3.0.0'
       - name: Checkout Ocean-js
         uses: actions/checkout@v7
         with:
           persist-credentials: false
           repository: 'oceanprotocol/ocean.js'
-          ref: 'rc_11.0.0'
           path: 'ocean.js'
       - name: Build ocean-js
         working-directory: ${{ github.workspace }}/ocean.js

@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Ocean Node is the all-in-one backend for the Ocean Protocol stack. A single Node process
 replaces three legacy components: **Provider** (data access / encryption / compute),
 **Aquarius** (metadata cache) and the **subgraph** (on-chain event indexing). It is a
-TypeScript ESM project (Node 24) that exposes an HTTP API and a libp2p P2P interface, both
+TypeScript ESM project (Node 26) that exposes an HTTP API and a libp2p P2P interface, both
 of which dispatch to the same set of command handlers.
 
 ---
@@ -350,7 +350,7 @@ Handler source is grouped under `src/components/core/`:
 
 ## 5. Docker & deployment
 
-Multi-stage `Dockerfile` (builder + slim runner) on `node:24`. The runner ships only
+Multi-stage `Dockerfile` (builder + slim runner) on `node:26`. The runner ships only
 `dist/`, `node_modules`, `hfpatch/` (the `sitecustomize.py` the node copies
 into services — see `docs/services.md`) and `config.json` (`.dockerignore` excludes all of
 `docs/`) — no service templates. It exposes P2P ports `9000-9003,9005` and
