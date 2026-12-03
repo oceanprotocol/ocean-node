@@ -16,7 +16,13 @@ import { NodeSDK } from '@opentelemetry/sdk-node'
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http'
 import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-http'
 import { PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics'
-import { resourceFromAttributes } from '@opentelemetry/resources'
+import {
+  resourceFromAttributes,
+  envDetector,
+  hostDetector,
+  osDetector,
+  processDetector
+} from '@opentelemetry/resources'
 import { HttpInstrumentation } from '@opentelemetry/instrumentation-http'
 import { ExpressInstrumentation } from '@opentelemetry/instrumentation-express'
 import { RuntimeNodeInstrumentation } from '@opentelemetry/instrumentation-runtime-node'
@@ -56,11 +62,19 @@ export function initTelemetry(
 
     sdk = new NodeSDK({
       resource,
+      // sdk-node 0.301 added `serviceInstanceIdDetector` to the default resource detectors; its
+      // random-UUID `service.instance.id` is merged OVER the resource passed here (detected
+      // attributes win on key conflicts), which would clobber the peerId we set below as
+      // `service.instance.id`. Pin the detector set to the 0.301 defaults minus that one so the
+      // peerId stays the exported instance id — dashboards/queries filter on it.
+      resourceDetectors: [processDetector, hostDetector, osDetector, envDetector],
       traceExporter: new OTLPTraceExporter(),
-      metricReader: new PeriodicExportingMetricReader({
-        exporter: new OTLPMetricExporter(),
-        exportIntervalMillis: config.exportIntervalMs
-      }),
+      metricReaders: [
+        new PeriodicExportingMetricReader({
+          exporter: new OTLPMetricExporter(),
+          exportIntervalMillis: config.exportIntervalMs
+        })
+      ],
       instrumentations: [
         new HttpInstrumentation({
           ignoreIncomingRequestHook: (req) => req.url === '/health'
