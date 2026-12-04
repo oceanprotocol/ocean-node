@@ -9,7 +9,6 @@ type Query = estypes.QueryDslQueryContainer
 const DYNAMIC_TEXT = new Set([
   'indexedMetadata.nft.owner',
   'indexedMetadata.stats.prices.type',
-  'indexedMetadata.stats.prices.price',
   'indexedMetadata.stats.symbol',
   'credentialSubject.dataspace'
 ])
@@ -22,9 +21,16 @@ const ADDRESS_PATHS = new Set([
   'services.datatokenAddress',
   'credentialSubject.services.datatokenAddress',
   'indexedMetadata.nft.owner',
+  'datatokenAddress',
   'consumer',
   'payer'
 ])
+
+// a match in these text fields counts more in the score
+const TEXT_BOOSTS: Record<string, number> = {
+  'metadata.name': 10,
+  'credentialSubject.metadata.name': 10
+}
 
 // The DDO mappings make these objects `nested`: a query on a field below one of them runs
 // in a `nested` query, or it never matches. The v5 trusted algorithms are not nested.
@@ -38,7 +44,7 @@ const MATCH_ALL: Query = { match_all: {} }
 const MATCH_NONE: Query = { match_none: {} }
 
 // the field that holds the exact value of a path
-function exact(path: string): string {
+export function exact(path: string): string {
   return DYNAMIC_TEXT.has(path) ? `${path}.keyword` : path
 }
 
@@ -89,25 +95,28 @@ export function esCondition(c: Condition): Query {
   if ('exists' in c) {
     return onAnyPath(c.paths, (path) => inScopes(path, { exists: { field: path } }))
   }
-  // each word, as a word or the start of a word, in one of the fields
+  // each word, as a word or the start of a word, in one of the fields; scored
+  const fields = c.paths.map((path) =>
+    TEXT_BOOSTS[path] ? `${path}^${TEXT_BOOSTS[path]}` : path
+  )
   return {
     bool: {
-      filter: c.words.map((word) => ({
-        multi_match: {
-          query: word,
-          fields: c.paths,
-          type: 'phrase_prefix',
-          lenient: true
-        }
+      must: c.words.map((word) => ({
+        multi_match: { query: word, fields, type: 'phrase_prefix', lenient: true }
       }))
     }
   }
 }
 
+const hasWords = (c: Condition): boolean =>
+  'words' in c || ('either' in c && c.either.some(hasWords))
+
+// the text search goes in `must`, so it gives the score; the rest only filters
 export function esQuery(conditions: Condition[]): Query {
-  return conditions.length > 0
-    ? { bool: { filter: conditions.map(esCondition) } }
-    : MATCH_ALL
+  if (conditions.length === 0) return MATCH_ALL
+  const must = conditions.filter(hasWords).map(esCondition)
+  const filter = conditions.filter((c) => !hasWords(c)).map(esCondition)
+  return { bool: { must, filter } }
 }
 
 // `tieBreaker` is a keyword field with one value for each document, for a stable page

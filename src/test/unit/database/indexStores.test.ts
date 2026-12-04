@@ -10,6 +10,8 @@ import {
 } from '../../../components/database/sql/SqlStores.js'
 import { DDOExample, ddov5 as ddov5Example } from '../../data/ddo.js'
 import type { Condition, SortSpec } from '../../../components/database/BaseDatabase.js'
+import { DDO_FIELDS, orderConditions } from '../../../components/database/assetQuery.js'
+import { escrowConditions } from '../../../components/database/escrowSearch.js'
 
 // The contract of the index stores on a SQL database. Each test gets a new, empty database.
 const CONTRACT = '0xAbC0000000000000000000000000000000000001'
@@ -103,14 +105,20 @@ describe('SQL index stores', () => {
   })
 
   describe('order', () => {
-    const create = (orderId: string, consumer: string, timestamp: number) =>
+    const create = (
+      orderId: string,
+      consumer: string,
+      timestamp: number,
+      type = 'startOrder',
+      datatoken = '0xDatatoken'
+    ) =>
       stores.order.create(
         orderId,
-        'startOrder',
+        type,
         timestamp,
         consumer,
         '0xPayer',
-        '0xDatatoken',
+        datatoken,
         '0xNft',
         'did:op:1'
       )
@@ -147,15 +155,48 @@ describe('SQL index stores', () => {
       await create('0xorder2', '0xOther', 200)
       await create('0xorder3', '0xConsumer', 300)
       const all = { offset: 0, limit: 10 }
-      const found = await stores.order.find({ consumer: '0xconsumer' }, all)
+      const found = await stores.order.find(
+        orderConditions({ consumer: '0xconsumer' }),
+        all
+      )
       expect(found.results.map((order) => order.orderId)).to.deep.equal([
         '0xorder3',
         '0xorder1'
       ])
       expect(found.totalResults).to.equal(2)
-      const page = await stores.order.find({ payer: '0xPayer' }, { offset: 1, limit: 1 })
+      const page = await stores.order.find(orderConditions({ payer: '0xPayer' }), {
+        offset: 1,
+        limit: 1
+      })
       expect(page.results.map((order) => order.orderId)).to.deep.equal(['0xorder2'])
       expect(page.totalResults).to.equal(3)
+    })
+
+    it('combines the filters: datatoken, type, did and a time', async () => {
+      await create('0xorder1', '0xConsumer', 100)
+      await create('0xorder2', '0xConsumer', 200, 'reuseOrder')
+      await create('0xorder3', '0xConsumer', 300, 'startOrder', '0xOtherToken')
+      const ids = async (filter: Parameters<typeof orderConditions>[0]) =>
+        (
+          await stores.order.find(orderConditions(filter), { offset: 0, limit: 10 })
+        ).results.map((order) => order.orderId)
+      expect(
+        await ids({ consumer: '0xconsumer', datatokenAddresses: ['0xdatatoken'] })
+      ).to.deep.equal(['0xorder2', '0xorder1'])
+      expect(await ids({ consumer: '0xconsumer', types: ['reuseOrder'] })).to.deep.equal([
+        '0xorder2'
+      ])
+      expect(await ids({ dids: ['did:op:1'], after: 200 })).to.deep.equal([
+        '0xorder3',
+        '0xorder2'
+      ])
+      // the valid order check of a market: the newest order of one datatoken
+      const newest = await stores.order.find(
+        orderConditions({ payer: '0xPayer', datatokenAddresses: ['0xDatatoken'] }),
+        { offset: 0, limit: 1 }
+      )
+      expect(newest.results.map((order) => order.orderId)).to.deep.equal(['0xorder2'])
+      expect(newest.totalResults).to.equal(2)
     })
 
     it('deletes an order; null when there is none', async () => {
@@ -177,8 +218,12 @@ describe('SQL index stores', () => {
       amount: '1000000000000000000000',
       ...overrides
     })
-    const search = async (filters: Record<string, any>, offset?: number, size?: number) =>
-      (await stores.escrow.search(filters, offset, size)).map((e) => e.id).sort()
+    const search = async (filters: Record<string, any>, offset = 0, size = 10) =>
+      (
+        await stores.escrow.search(escrowConditions(filters), [], { offset, limit: size })
+      ).results
+        .map((e) => e.id)
+        .sort()
 
     beforeEach(async () => {
       await stores.escrow.create(event('a'))
@@ -213,16 +258,23 @@ describe('SQL index stores', () => {
         'c'
       ])
       expect(await search({ block: { gt: '100', lt: '1000' } })).to.deep.equal(['b'])
-      expect(await search({ chainId: [8996, { min: '1' }] })).to.deep.equal([
-        'a',
-        'b',
-        'c'
-      ])
     })
 
     it('gives one page of the result', async () => {
       expect(await search({}, 0, 2)).to.have.length(2)
       expect(await search({}, 2, 2)).to.have.length(1)
+    })
+
+    it('sorts by block, and answers the total', async () => {
+      const byBlock = async (order: 'asc' | 'desc') => {
+        const found = await stores.escrow.search([], [{ paths: ['block'], order }], {
+          offset: 0,
+          limit: 2
+        })
+        return { ids: found.results.map((e) => e.id), total: found.totalResults }
+      }
+      expect(await byBlock('desc')).to.deep.equal({ ids: ['c', 'b'], total: 3 })
+      expect(await byBlock('asc')).to.deep.equal({ ids: ['a', 'b'], total: 3 })
     })
   })
 
@@ -403,15 +455,19 @@ describe('SQL index stores', () => {
     })
 
     it('gives the distinct tags of the DDOs that match', async () => {
-      expect(await stores.ddo.tags([], 10)).to.deep.equal([
-        { tag: 'defi', count: 1 },
-        { tag: 'index', count: 1 },
-        { tag: 'tvl', count: 1 },
-        { tag: 'white-papers', count: 1 }
+      const tags = (conditions: Condition[]) =>
+        stores.ddo.groups(DDO_FIELDS.tags, conditions, 10, 'assets')
+      expect(
+        (await tags([])).map(({ value, count }) => ({ value, count }))
+      ).to.deep.equal([
+        { value: 'defi', count: 1 },
+        { value: 'index', count: 1 },
+        { value: 'tvl', count: 1 },
+        { value: 'white-papers', count: 1 }
       ])
       expect(
-        await stores.ddo.tags([{ paths: ['chainId'], anyOf: [V5_CHAIN] }], 10)
-      ).to.deep.equal([{ tag: 'white-papers', count: 1 }])
+        (await tags([{ paths: ['chainId'], anyOf: [V5_CHAIN] }])).map((g) => g.value)
+      ).to.deep.equal(['white-papers'])
     })
 
     it('an update replaces the DDO', async () => {

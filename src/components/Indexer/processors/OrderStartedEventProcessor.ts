@@ -38,14 +38,22 @@ export class OrderStartedEventProcessor extends BaseEventProcessor {
         )
         return
       }
-      const existingOrder = await orderDatabase.retrieve(event.transactionHash)
-      if (existingOrder) {
-        INDEXER_LOGGER.debug(
-          `OrderStarted already processed for tx ${event.transactionHash}, skipping duplicate`
-        )
-        return ddo
-      }
       const ddoInstance = DDOManager.getDDOClass(ddo)
+      // a replayed order is not stored twice; it only repairs a wrong count
+      const replayed = await orderDatabase.retrieve(event.transactionHash)
+      if (!replayed) {
+        await orderDatabase.create(
+          event.transactionHash,
+          'startOrder',
+          timestamp,
+          consumer,
+          payer,
+          event.address,
+          nftAddress,
+          did
+        )
+      }
+      const orders = await this.orderCount(event.address)
       if (!ddoInstance.getAssetFields().indexedMetadata) {
         ddoInstance.updateFields({ indexedMetadata: {} })
       }
@@ -54,42 +62,33 @@ export class OrderStartedEventProcessor extends BaseEventProcessor {
         ddoInstance.updateFields({ indexedMetadata: { stats: [] } })
       }
 
+      const { stats } = ddoInstance.getAssetFields().indexedMetadata
+      const stat = stats.find(
+        (s) => s.datatokenAddress.toLowerCase() === event.address?.toLowerCase()
+      )
+      if (replayed && stat?.orders === orders) return ddo
+
       if (
-        ddoInstance.getAssetFields().indexedMetadata.stats.length !== 0 &&
+        stat &&
         ddoInstance
           .getDDOFields()
           .services[serviceIndex].datatokenAddress?.toLowerCase() ===
           event.address?.toLowerCase()
       ) {
-        for (const stat of ddoInstance.getAssetFields().indexedMetadata.stats) {
-          if (stat.datatokenAddress.toLowerCase() === event.address?.toLowerCase()) {
-            stat.orders += 1
-            break
-          }
-        }
-      } else if (ddoInstance.getAssetFields().indexedMetadata.stats.length === 0) {
+        stat.orders = orders
+      } else if (stats.length === 0) {
         const existingStats = ddoInstance.getAssetFields().indexedMetadata.stats
         existingStats.push({
           datatokenAddress: event.address,
           name: await datatokenContract.name(),
           symbol: await datatokenContract.symbol(),
           serviceId: ddoInstance.getDDOFields().services[serviceIndex].id,
-          orders: 1,
+          orders,
           prices: await getPricesByDt(datatokenContract, signer)
         })
 
         ddoInstance.updateFields({ indexedMetadata: { stats: existingStats } })
       }
-      await orderDatabase.create(
-        event.transactionHash,
-        'startOrder',
-        timestamp,
-        consumer,
-        payer,
-        ddoInstance.getDDOFields().services[serviceIndex].datatokenAddress,
-        nftAddress,
-        did
-      )
       INDEXER_LOGGER.debug(`Found did ${did} for order starting on network ${chainId}`)
       const savedDDO = await this.createOrUpdateDDO(ddoInstance, EVENTS.ORDER_STARTED)
       return savedDDO

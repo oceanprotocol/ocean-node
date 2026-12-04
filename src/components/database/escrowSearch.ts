@@ -1,5 +1,17 @@
-import { RangeFilter } from '../../@types/commands.js'
-import { Condition, DEFAULT_PAGE_SIZE } from './BaseDatabase.js'
+import { Command, GetEscrowEventsCommand, RangeFilter } from '../../@types/commands.js'
+import { MAX_ESCROW_CLIENT_SCAN } from '../../utils/constants.js'
+import { DATABASE_LOGGER } from '../../utils/logging/common.js'
+import type {
+  AbstractEscrowDatabase,
+  Condition,
+  Found,
+  Page,
+  SortSpec
+} from './BaseDatabase.js'
+import { DEFAULT_PAGE_SIZE, MAX_RESULT_WINDOW } from './BaseDatabase.js'
+
+// the filters of an escrow search: the fields of the getEscrowEvents command
+export type EscrowFilter = Omit<GetEscrowEventsCommand, keyof Command | 'offset' | 'size'>
 
 // Fields stored as native numeric types (ES long).
 // Range filters on these are pushed down to the store's query DSL.
@@ -152,19 +164,14 @@ export function passesClientRanges(
 
 const MAX_PAGE_SIZE = 250
 
-// the page of an escrow search; the size has a limit so that one request cannot read all
-export function escrowPage(
-  offset?: number,
-  size?: number
-): { from: number; limit: number } {
-  return {
-    from: offset && offset > 0 ? offset : 0,
-    limit: Math.min(size && size > 0 ? size : DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE)
-  }
+// the page of an escrow search: 250 rows at most, in the first MAX_RESULT_WINDOW rows
+export function escrowPage(offset?: number, size?: number): Page {
+  const from = Math.min(offset && offset > 0 ? offset : 0, MAX_RESULT_WINDOW)
+  const limit = Math.min(size && size > 0 ? size : DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE)
+  return { offset: from, limit: Math.min(limit, MAX_RESULT_WINDOW - from) }
 }
 
-// The same filters map as conditions (for the SQL stores): equality, or a range for a
-// RangeFilter object. An array value is several conditions on the same field.
+// a filters map as store conditions: equality, or a range for a RangeFilter object
 export function escrowConditions(filters: Record<string, any>): Condition[] {
   const conditions: Condition[] = []
   const add = (field: string, value: any) => {
@@ -180,36 +187,65 @@ export function escrowConditions(filters: Record<string, any>): Condition[] {
     if (hasValue(value.lt)) range.lt = value.lt
     if (Object.keys(range).length) conditions.push({ paths: [field], range })
   }
-  for (const [field, value] of Object.entries(filters || {})) {
-    if (Array.isArray(value)) value.forEach((v) => add(field, v))
-    else add(field, value)
-  }
+  for (const [field, value] of Object.entries(filters || {})) add(field, value)
   return conditions
 }
 
-// Build an Elasticsearch query body from the same filters map: `term` for equality,
-// `range` for RangeFilter objects.
-export function buildElasticQuery(filters: Record<string, any>): Record<string, any> {
-  const must: Record<string, any>[] = []
-  // An array value means several constraints on the SAME field, all ANDed (e.g. an equality
-  // term plus a range on `chainId`); each element becomes its own clause in `must`.
-  const emit = (field: string, value: any) => {
-    if (value === undefined || value === null || value === '') return
-    if (isRangeFilter(value)) {
-      const range: Record<string, any> = {}
-      if (hasValue(value.min)) range.gte = value.min
-      if (hasValue(value.max)) range.lte = value.max
-      if (hasValue(value.gt)) range.gt = value.gt
-      if (hasValue(value.lt)) range.lt = value.lt
-      if (Object.keys(range).length) must.push({ range: { [field]: range } })
-    } else {
-      must.push({ term: { [field]: value } })
-    }
+const lower = (value: unknown) =>
+  typeof value === 'string' ? value.toLowerCase() : undefined
+
+// the equality filters as store conditions; the addresses are stored in lower case
+function equalityConditions(filter: EscrowFilter): Condition[] {
+  return escrowConditions({
+    chainId: filter.chainId,
+    eventType: filter.eventType,
+    payer: lower(filter.payer),
+    payee: lower(filter.payee),
+    token: lower(filter.token),
+    provider: lower(filter.provider),
+    contract: typeof filter.contract === 'string' ? filter.contract : undefined,
+    jobId: filter.jobId,
+    txHash: filter.txId,
+    reclaimable: typeof filter.reclaimable === 'boolean' ? filter.reclaimable : undefined
+  })
+}
+
+// uint256 ranges (stored as text) run here, on MAX_ESCROW_CLIENT_SCAN store rows at most
+async function scanClientRanges(
+  store: AbstractEscrowDatabase,
+  conditions: Condition[],
+  sort: SortSpec[],
+  clientRanges: Record<string, RangeFilter>
+): Promise<Record<string, any>[]> {
+  const { results, totalResults } = await store.search(conditions, sort, {
+    offset: 0,
+    limit: MAX_ESCROW_CLIENT_SCAN
+  })
+  if (totalResults > MAX_ESCROW_CLIENT_SCAN) {
+    DATABASE_LOGGER.warn(
+      `Escrow events: the range scan stopped at ${MAX_ESCROW_CLIENT_SCAN} rows, so the ` +
+        `results and the total can be incomplete. Narrow the filter (e.g. chainId, ` +
+        `eventType or a block range).`
+    )
   }
-  for (const [field, value] of Object.entries(filters || {})) {
-    if (value === undefined || value === null || value === '') continue
-    if (Array.isArray(value)) value.forEach((v) => emit(field, v))
-    else emit(field, value)
+  return results.filter((record) => passesClientRanges(record, clientRanges))
+}
+
+// one page of the escrow events that match the filter, and their number
+export async function searchEscrowEvents(
+  store: AbstractEscrowDatabase,
+  filter: EscrowFilter,
+  sort: SortSpec[],
+  page: Page
+): Promise<Found> {
+  const { nativeRanges, clientRanges } = splitRanges(filter.ranges)
+  const conditions = [...equalityConditions(filter), ...escrowConditions(nativeRanges)]
+  if (Object.keys(clientRanges).length === 0) {
+    return await store.search(conditions, sort, page)
   }
-  return must.length ? { bool: { must } } : { match_all: {} }
+  const matched = await scanClientRanges(store, conditions, sort, clientRanges)
+  return {
+    results: matched.slice(page.offset, page.offset + page.limit),
+    totalResults: matched.length
+  }
 }

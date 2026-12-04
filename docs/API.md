@@ -111,20 +111,21 @@ Give one of the three.
 
 #### Description
 
-Searches the DDOs, the orders of an account, or the tags of the DDOs. The query is the same on
-all databases: a type, typed filters, a sort key and a page (see
-[database.md](database.md#ddo-search) for each filter). An Elasticsearch query body gives
-HTTP 400.
+Searches the DDOs, the orders, the tags, owners and chain stats of the DDOs, or the escrow
+events. The query is the same on all databases: a type, typed filters, a sort key and a page
+(see [database.md](database.md#ddo-search) for each filter). An Elasticsearch query body
+gives HTTP 400.
 
 #### Parameters
 
-| name   | type   | required | description                                                                                                           |
-| ------ | ------ | -------- | --------------------------------------------------------------------------------------------------------------------- |
-| type   | string |          | `assets` (the default), `orders` or `tags`                                                                            |
-| filter | object |          | the asset filters; with `orders`: `{ "consumer": … }` or `{ "payer": … }`                                             |
-| sort   | object |          | `assets` only: `{ "by": "created" \| "orders" \| "price" \| "tokenSymbol" \| "relevance", "order": "asc" \| "desc" }` |
-| page   | number |          | page number, from 1                                                                                                   |
-| size   | number |          | documents for each page, 1000 when absent; with `tags`: the number of tags                                            |
+| name   | type   | required | description                                                                                                                                                       |
+| ------ | ------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| type   | string |          | `assets` (the default), `orders`, `tags`, `owners`, `stats` or `escrowEvents`                                                                                     |
+| filter | object |          | the asset filters; with `orders`: the order filters; with `escrowEvents`: the escrow event filters                                                                |
+| sort   | object |          | `assets`: `{ "by": "created" \| "orders" \| "price" \| "tokenSymbol" \| "relevance", "order": "asc" \| "desc" }`; `escrowEvents`: `{ "by": "block", "order": … }` |
+| by     | string |          | `tags` and `owners` only: the rank, `assets` or `orders`                                                                                                          |
+| page   | number |          | page number, from 1                                                                                                                                               |
+| size   | number |          | documents for each page, 1000 when absent; with `tags` and `owners`: the number of entries                                                                        |
 
 #### Request
 
@@ -164,8 +165,18 @@ all matches.
 }
 ```
 
-With `type: "tags"`, `results` holds `{ "tag", "count" }` objects. A query that is not valid
-gives HTTP 400 with the reason as text, for example `Invalid query: filter.types: …`.
+A query that is not valid gives HTTP 400 with the reason as text, for example
+`Invalid query: filter.types: …`.
+
+#### Other types
+
+The filters and the answer of each type are in [database.md](database.md#ddo-search). For
+example:
+
+- `{ "type": "orders", "filter": { "payer": "0x1234…", "after": 1735689600 }, "size": 10 }`
+- `{ "type": "owners", "filter": { "chainIds": [8996] }, "by": "orders", "size": 10 }`
+- `{ "type": "stats", "filter": { "types": ["dataset"] } }`
+- `{ "type": "escrowEvents", "filter": { "chainId": 8996, "payer": "0xbe54…" }, "size": 50 }`
 
 ---
 
@@ -1185,9 +1196,9 @@ empty array is always allowed). Free compute has no escrow lock/claim, so the fi
 
 #### Description
 
-Searches the DDOs, the orders of an account, or the tags of the DDOs, with the same query as
-`POST /api/query` (see [database.md](database.md#ddo-search)). An
-Elasticsearch query body gives HTTP 400.
+Searches the DDOs, the orders, the tags, owners and chain stats of the DDOs, or the escrow
+events, with the same query as `POST /api/query` (see [database.md](database.md#ddo-search)).
+An Elasticsearch query body gives HTTP 400.
 
 #### Parameters
 
@@ -1813,7 +1824,7 @@ Both `status` and `detailedStatus` expose a `maintenance` object. `enabled` is a
 
 #### Description
 
-Returns indexed Escrow contract events. The indexer matches Escrow logs by topic hash, verifies they came from the chain's `Escrow` contract (`Deposit`/`Withdraw`/`Lock` are generic signatures), and stores one row per event in the append-only `escrow` collection keyed by `${txHash}-${logIndex}`. All filters are optional.
+Returns indexed Escrow contract events. The indexer matches Escrow logs by topic hash, verifies they came from the chain's `Escrow` contract (`Deposit`/`Withdraw`/`Lock` are generic signatures), and stores one row per event in the append-only `escrow` collection keyed by `${txHash}-${logIndex}`. All filters are optional. The answer is an array, the oldest block first. For the number of all matches and other sort orders, use `type: "escrowEvents"` of [POST /api/query](#query-ddo).
 
 #### Parameters
 
@@ -1848,10 +1859,10 @@ Any field above is an exact-match filter. Numeric fields also support range filt
 
 Range-filterable fields:
 
-| field                                                                                                                                                              | pushed to store?                                                                                                                                                          |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `block`, `chainId`                                                                                                                                                 | yes (native numeric)                                                                                                                                                      |
-| `amount`, `subsidyAmount`, `bonusAmount`, `oldAmount`, `newAmount`, `maxLockedAmount`, `maxLockSeconds`, `maxLockCounts`, `expiry`, `newExpiry`, `expiryTimestamp` | no — filtered node-side with BigInt comparison over paginated store results (bounded scan; a highly selective amount range over a very large result set may be truncated) |
+| field                                                                                                                                                              | pushed to store?                                                                                                                                                                       |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `block`, `chainId`                                                                                                                                                 | yes (native numeric)                                                                                                                                                                   |
+| `amount`, `subsidyAmount`, `bonusAmount`, `oldAmount`, `newAmount`, `maxLockedAmount`, `maxLockSeconds`, `maxLockCounts`, `expiry`, `newExpiry`, `expiryTimestamp` | no — the node compares them as big integers. It reads 2000 store rows at most; when it stops at 2000, the answer can be incomplete. Then add `chainId`, `eventType` or a `block` range |
 
 A range on any field not in this list (e.g. an address field) is rejected with `400`.
 

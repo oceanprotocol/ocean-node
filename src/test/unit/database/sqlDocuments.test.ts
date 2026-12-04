@@ -359,19 +359,28 @@ describe('SQL documents', () => {
       expect(countOnly).to.deep.equal({ results: [], totalResults: 3 })
     })
 
-    it('counts the distinct values of a field in the documents that match', async () => {
-      const tags = await documents.valueCounts(['metadata.tags'], [], 10)
+    it('counts the documents and sums the orders for each value of a field', async () => {
+      const orders = ['indexedMetadata.stats.orders']
+      const tags = await documents.valueCounts(['metadata.tags'], [], 10, orders, 'count')
       expect(tags).to.deep.equal([
-        { value: 'weather', count: 2 },
-        { value: 'climate', count: 1 },
-        { value: 'ml', count: 1 }
+        { value: 'weather', count: 2, sum: 17 },
+        { value: 'climate', count: 1, sum: 5 },
+        { value: 'ml', count: 1, sum: 12 }
+      ])
+      const bySum = await documents.valueCounts(['metadata.tags'], [], 10, orders, 'sum')
+      expect(bySum.map((group) => group.value)).to.deep.equal([
+        'weather',
+        'ml',
+        'climate'
       ])
       const ofDatasets = await documents.valueCounts(
         ['metadata.tags'],
         [{ paths: ['metadata.type'], anyOf: ['dataset'] }],
-        1
+        1,
+        orders,
+        'count'
       )
-      expect(ofDatasets).to.deep.equal([{ value: 'climate', count: 1 }])
+      expect(ofDatasets).to.deep.equal([{ value: 'climate', count: 1, sum: 5 }])
     })
   })
 })

@@ -954,9 +954,6 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
 export const CONNECTION_HISTORY_DELETE_THRESHOLD = 300
 // 1 minute
 export const CONNECTIONS_RATE_INTERVAL = 60 * 1000
-// page size for the client-side escrow range scan
-export const ESCROW_SCAN_PAGE_SIZE = 250
-
 // Upper bound on how many escrow rows the handler will scan from the store when a client-side
 // (BigInt) range filter is active. Keeps deep pagination bounded; beyond this the result is
 // whatever matched within the scanned window.

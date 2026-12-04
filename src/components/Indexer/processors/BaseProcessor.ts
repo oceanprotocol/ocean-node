@@ -29,6 +29,7 @@ import { fetchTransactionReceipt } from '../../core/utils/validateOrders.js'
 import { withRetrial, isProviderError } from '../utils.js'
 import { OceanNodeConfig } from '../../../@types/OceanNode.js'
 import { Database } from '../../../components/database/index.js'
+import { orderConditions } from '../../database/assetQuery.js'
 
 /**
  * Byte cap for the DDO response body `decryptDDO` reads.
@@ -91,6 +92,27 @@ export abstract class BaseEventProcessor {
 
   async getDatabase(): Promise<Database> {
     return await OceanNode.getInstance().getDatabase()
+  }
+
+  // the number of orders of a datatoken in the order store
+  protected async orderCount(datatokenAddress: string): Promise<number> {
+    const { order } = await this.getDatabase()
+    const { totalResults } = await order.find(
+      orderConditions({ datatokenAddresses: [datatokenAddress] }),
+      { offset: 0, limit: 0 }
+    )
+    return totalResults
+  }
+
+  // new stats take their counts from the order store; the first entry of a datatoken holds it
+  protected async setOrderCounts(ddo: VersionedDDO): Promise<void> {
+    const counted = new Set<string>()
+    for (const stat of ddo.getAssetFields().indexedMetadata?.stats ?? []) {
+      const datatoken = stat.datatokenAddress.toLowerCase()
+      if (counted.has(datatoken)) continue
+      counted.add(datatoken)
+      stat.orders = await this.orderCount(stat.datatokenAddress)
+    }
   }
 
   protected isValidDtAddressFromServices(services: any[]): boolean {

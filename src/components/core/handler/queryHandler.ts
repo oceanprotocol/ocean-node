@@ -9,23 +9,74 @@ import {
 import { CORE_LOGGER } from '../../../utils/logging/common.js'
 import { safeStringify } from '../../../utils/logging/redact.js'
 import type { Database } from '../../database/index.js'
-import { DdoStateKey, Found, QueryError } from '../../database/BaseDatabase.js'
 import {
+  DdoStateKey,
+  Found,
+  Group,
+  MAX_RESULT_WINDOW,
+  QueryError
+} from '../../database/BaseDatabase.js'
+import {
+  DDO_FIELDS,
   QueryRequest,
   assetConditions,
+  orderConditions,
   pageOf,
   parseQueryRequest,
   sortOf
 } from '../../database/assetQuery.js'
+import { searchEscrowEvents } from '../../database/escrowSearch.js'
+
+// the groups as the entries of an answer, each value under the name of its field
+function entries(
+  groups: Group[],
+  name: string,
+  valueOf: (value: string) => unknown = String
+): Found<any> {
+  const results = groups.map(({ value, count, orders }) => ({
+    [name]: valueOf(value),
+    count,
+    orders
+  }))
+  return { results, totalResults: results.length }
+}
 
 // The answer is { results, totalResults } for each type of query.
-async function runQuery(database: Database, request: QueryRequest): Promise<Found<any>> {
+export async function runQuery(
+  database: Database,
+  request: QueryRequest
+): Promise<Found<any>> {
   switch (request.type) {
     case 'orders':
-      return await database.order.find(request.filter, pageOf(request))
-    case 'tags': {
-      const tags = await database.ddo.tags(assetConditions(request.filter), request.size)
-      return { results: tags, totalResults: tags.length }
+      return await database.order.find(orderConditions(request.filter), pageOf(request))
+    case 'tags':
+    case 'owners': {
+      const tags = request.type === 'tags'
+      const groups = await database.ddo.groups(
+        tags ? DDO_FIELDS.tags : DDO_FIELDS.owner,
+        assetConditions(request.filter),
+        request.size,
+        request.by
+      )
+      return entries(groups, tags ? 'tag' : 'owner')
+    }
+    case 'stats': {
+      const groups = await database.ddo.groups(
+        DDO_FIELDS.chainId,
+        assetConditions(request.filter),
+        MAX_RESULT_WINDOW,
+        'assets'
+      )
+      return entries(groups, 'chainId', Number)
+    }
+    case 'escrowEvents': {
+      const { by, order } = request.sort
+      return await searchEscrowEvents(
+        database.escrow,
+        request.filter,
+        [{ paths: [by], order }],
+        pageOf(request)
+      )
     }
     default:
       return await database.ddo.find(

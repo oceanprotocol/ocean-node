@@ -153,22 +153,34 @@ export class SqlDocuments {
     return { results: rows.map(toDocument), totalResults }
   }
 
-  // the distinct values of a field (in lower case) in the documents that meet all
-  // conditions, with the number of documents for each, the most frequent first
+  // each distinct value (lower case) of the matches: documents, and the sum of `sumPaths`
   async valueCounts(
     paths: string[],
     conditions: Condition[],
-    limit: number
-  ): Promise<{ value: string; count: number }[]> {
+    limit: number,
+    sumPaths: string[],
+    rankBy: 'count' | 'sum'
+  ): Promise<{ value: string; count: number; sum: number }[]> {
     const where = this.where(conditions)
-    const rows = await this.db.all<{ value: string; count: number }>(
-      `SELECT f."str" AS "value", COUNT(DISTINCT f."id") AS "count" FROM ${this.fields} f
-       WHERE f."path" IN (${placeholders(paths.length)})
-         AND f."id" IN (SELECT d."id" FROM ${this.table} d WHERE ${where.sql})
-       GROUP BY f."str" ORDER BY "count" DESC, "value" ASC LIMIT ?`,
-      [...paths, ...where.params, limit]
+    const rank = rankBy === 'sum' ? '"sum"' : '"count"'
+    const rows = await this.db.all<{ value: string; count: number; sum: number }>(
+      `WITH m AS (SELECT d."id" FROM ${this.table} d WHERE ${where.sql})
+       SELECT g."value", COUNT(*) AS "count", COALESCE(SUM(s."total"), 0) AS "sum"
+       FROM (SELECT DISTINCT f."id", f."str" AS "value" FROM ${this.fields} f
+             WHERE f."path" IN (${placeholders(paths.length)})
+               AND f."id" IN (SELECT "id" FROM m)) g
+       LEFT JOIN (SELECT f."id", SUM(f."num") AS "total" FROM ${this.fields} f
+                  WHERE f."path" IN (${placeholders(sumPaths.length)})
+                    AND f."id" IN (SELECT "id" FROM m) GROUP BY f."id") s
+         ON s."id" = g."id"
+       GROUP BY g."value" ORDER BY ${rank} DESC, g."value" ASC LIMIT ?`,
+      [...where.params, ...paths, ...sumPaths, limit]
     )
-    return rows.map((row) => ({ value: row.value, count: Number(row.count) }))
+    return rows.map((row) => ({
+      value: row.value,
+      count: Number(row.count),
+      sum: Number(row.sum)
+    }))
   }
 
   // returns the number of deleted documents
