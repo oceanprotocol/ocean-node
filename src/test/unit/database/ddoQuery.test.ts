@@ -508,8 +508,8 @@ const CASES: Case[] = [
     name: 'publishers with most sales, the owner in lower case',
     body: { type: 'owners', filter: onChain() },
     answer: [
-      { owner: OWNER_B.toLowerCase(), count: 1, orders: 12 },
-      { owner: OWNER_A.toLowerCase(), count: 2, orders: 7 }
+      { owner: OWNER_B.toLowerCase(), assets: 1, orders: 12 },
+      { owner: OWNER_A.toLowerCase(), assets: 2, orders: 7 }
     ]
   },
   {

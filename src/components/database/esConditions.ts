@@ -29,7 +29,8 @@ const ADDRESS_PATHS = new Set([
 // a match in these text fields counts more in the score
 const TEXT_BOOSTS: Record<string, number> = {
   'metadata.name': 10,
-  'credentialSubject.metadata.name': 10
+  'credentialSubject.metadata.name': 10,
+  'indexedMetadata.stats.symbol': 5
 }
 
 // The DDO mappings make these objects `nested`: a query on a field below one of them runs

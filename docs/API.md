@@ -1824,7 +1824,7 @@ Both `status` and `detailedStatus` expose a `maintenance` object. `enabled` is a
 
 #### Description
 
-Returns indexed Escrow contract events. The indexer matches Escrow logs by topic hash, verifies they came from the chain's `Escrow` contract (`Deposit`/`Withdraw`/`Lock` are generic signatures), and stores one row per event in the append-only `escrow` collection keyed by `${txHash}-${logIndex}`. All filters are optional. The answer is an array, the oldest block first. For the number of all matches and other sort orders, use `type: "escrowEvents"` of [POST /api/query](#query-ddo).
+Returns indexed Escrow contract events. The indexer matches Escrow logs by topic hash, verifies they came from the chain's `Escrow` contract (`Deposit`/`Withdraw`/`Lock` are generic signatures), and stores one row per event in the append-only `escrow` collection keyed by `${txHash}-${logIndex}`. All filters are optional. The answer is an array, the newest block first. The node reads the first 10000 matches at most: an `offset` of 10000 or more gives an empty array, and a page that crosses row 10000 stops there. A database error gives HTTP 500. For the number of all matches and other sort orders, use `type: "escrowEvents"` of [POST /api/query](#query-ddo).
 
 #### Parameters
 
@@ -1859,10 +1859,10 @@ Any field above is an exact-match filter. Numeric fields also support range filt
 
 Range-filterable fields:
 
-| field                                                                                                                                                              | pushed to store?                                                                                                                                                                       |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `block`, `chainId`                                                                                                                                                 | yes (native numeric)                                                                                                                                                                   |
-| `amount`, `subsidyAmount`, `bonusAmount`, `oldAmount`, `newAmount`, `maxLockedAmount`, `maxLockSeconds`, `maxLockCounts`, `expiry`, `newExpiry`, `expiryTimestamp` | no — the node compares them as big integers. It reads 2000 store rows at most; when it stops at 2000, the answer can be incomplete. Then add `chainId`, `eventType` or a `block` range |
+| field                                                                                                                                                              | pushed to store?                                                                                                                                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `block`, `chainId`                                                                                                                                                 | yes (native numeric)                                                                                                                                                                                                                                               |
+| `amount`, `subsidyAmount`, `bonusAmount`, `oldAmount`, `newAmount`, `maxLockedAmount`, `maxLockSeconds`, `maxLockCounts`, `expiry`, `newExpiry`, `expiryTimestamp` | no — the node compares them as big integers. It reads the 2000 newest rows that match the other filters; when more rows match, the answer (and the `totalResults` of `type: "escrowEvents"`) can be incomplete. Then add `chainId`, `eventType` or a `block` range |
 
 A range on any field not in this list (e.g. an address field) is rejected with `400`.
 

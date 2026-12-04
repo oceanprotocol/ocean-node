@@ -27,15 +27,16 @@ import {
 } from '../../database/assetQuery.js'
 import { searchEscrowEvents } from '../../database/escrowSearch.js'
 
-// the groups as the entries of an answer, each value under the name of its field
+// the groups as the entries of an answer: the value under `name`, the assets under `countName`
 function entries(
   groups: Group[],
   name: string,
+  countName: string,
   valueOf: (value: string) => unknown = String
 ): Found<any> {
   const results = groups.map(({ value, count, orders }) => ({
     [name]: valueOf(value),
-    count,
+    [countName]: count,
     orders
   }))
   return { results, totalResults: results.length }
@@ -58,7 +59,8 @@ export async function runQuery(
         request.size,
         request.by
       )
-      return entries(groups, tags ? 'tag' : 'owner')
+      // tags keep `count`, as in 6.0.0
+      return entries(groups, tags ? 'tag' : 'owner', tags ? 'count' : 'assets')
     }
     case 'stats': {
       const groups = await database.ddo.groups(
@@ -67,7 +69,7 @@ export async function runQuery(
         MAX_RESULT_WINDOW,
         'assets'
       )
-      return entries(groups, 'chainId', Number)
+      return entries(groups, 'chainId', 'count', Number)
     }
     case 'escrowEvents': {
       const { by, order } = request.sort

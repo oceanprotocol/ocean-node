@@ -152,13 +152,16 @@ hold. Each filter covers the field of a DDO v4 and of a DDO v5 (`credentialSubje
 `type: "tags"` answers the distinct tags of the assets that match the filter. Each entry has
 the number of assets and the sum of their orders:
 `{ "results": [{ "tag": "weather", "count": 2, "orders": 7 }], "totalResults": 1 }`.
-`type: "owners"` answers the owners in the same form, with `owner` in place of `tag`. `by`
-sets the rank: `assets` (the default of `tags`) or `orders` (the default of `owners`).
+`type: "owners"` answers the owners in the same form, with `owner` in place of `tag` and
+`assets` in place of `count`. `by` sets the rank: `assets` (the default of `tags`) or
+`orders` (the default of `owners`).
 `type: "stats"` answers the number of assets and the sum of their orders for each chain:
 `{ "results": [{ "chainId": 8996, "count": 4, "orders": 19 }], "totalResults": 1 }`.
 
 `type: "orders"` searches the orders, the newest first. The filter must have `consumer`,
-`payer`, `dids` or `datatokenAddresses`, so a query cannot list all orders.
+`payer`, `dids` or `datatokenAddresses`, so a query cannot list all orders. An order has no
+chain id: a DID is on one chain, and so is a datatoken or NFT address in practice. A filter
+with only `consumer` or `payer` gives the orders of all chains.
 
 | Filter                               | Matches                                                  |
 | ------------------------------------ | -------------------------------------------------------- |
@@ -170,7 +173,8 @@ sets the rank: `assets` (the default of `tags`) or `orders` (the default of `own
 
 `type: "escrowEvents"` searches the escrow events, with the filters of
 [getEscrowEvents](API.md#get-escrow-events). When `sort` is not set, the newest block comes
-first.
+first. With a range on an amount field, the node reads the first 2000 rows in the sort
+order, and `totalResults` counts only the matches in these rows.
 
 An address (owner, datatoken, NFT, consumer, payer) matches in any letter case. The databases
 differ in these points:
@@ -178,8 +182,8 @@ differ in these points:
 - `text`: on SQLite and PostgreSQL a word matches when a value contains it; on Elasticsearch
   it matches a word of a value, or the start of one.
 - `relevance` sorts by the text score on Elasticsearch, then the newest first. A word in the
-  name gives 10 times the score of a word in another field. SQLite and PostgreSQL have no
-  score and give the newest first.
+  name gives 10 times the score of a word in another field, and a word in the token symbol
+  5 times. SQLite and PostgreSQL have no score and give the newest first.
 - The tags and owners of a `tags` or `owners` answer are in lower case on all databases, and
   a tag filter ignores the letter case. The other comparisons of SQLite and PostgreSQL also
   ignore the letter case; on Elasticsearch a type and an id must match exactly.
@@ -212,13 +216,14 @@ version: at the first start the node indexes all chains again, and makes these i
 again.
 
 The price of a DDO is text, and Elasticsearch now keeps it as a number, so that it sorts and
-compares as one. The tags now ignore the letter case on Elasticsearch. A node of 6.0.0 or
-older that uses Elasticsearch must also delete its DDO indices before the first start:
-`op_ddo_v4.1.0`, `op_ddo_v4.3.0`, `op_ddo_v4.5.0`, `op_ddo_v4.7.0`, `op_ddo_v5.0.0` and
-`op_ddo_short`. At its first start this release indexes all chains again, and the order
-count of each DDO comes back from the order store. If the node does not index the chains
-again, run `reindexChain` for each chain. When a DDO index of an older release stays, the
-node logs an error at its start: a price sort then fails, and a price range is wrong.
+compares as one. The tags now ignore the letter case on Elasticsearch. Before the first
+start of this release, a node that uses Elasticsearch must also delete the DDO indices of
+the older release: `op_ddo_v4.1.0`, `op_ddo_v4.3.0`, `op_ddo_v4.5.0`, `op_ddo_v4.7.0`,
+`op_ddo_v5.0.0` and `op_ddo_short`. At its first start this release indexes all chains
+again, and the order count of each DDO comes back from the order store. If the node does not
+index the chains again, run `reindexChain` for each chain. When a DDO index of an older
+release stays, the node logs an error at its start: a price sort then fails, and a price
+range is wrong.
 
 The DDO search of the older releases took an Elasticsearch query body. It now takes the
 query of the "DDO search" section on all databases, and answers `{ results, totalResults }`:

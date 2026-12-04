@@ -50,7 +50,7 @@ export class EscrowEventsHandler extends CommandHandler {
       const { results } = await searchEscrowEvents(
         database.escrow,
         task,
-        [{ paths: ['block'], order: 'asc' }],
+        [{ paths: ['block'], order: 'desc' }],
         escrowPage(task.offset, task.size)
       )
 

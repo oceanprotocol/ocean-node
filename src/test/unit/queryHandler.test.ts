@@ -117,7 +117,7 @@ describe('Query handler', () => {
     expect(bad.status.httpStatus).to.equal(400)
   })
 
-  it('the escrow events command answers an array, the oldest block first', async () => {
+  it('the escrow events command answers an array, the newest block first', async () => {
     const response = await new EscrowEventsHandler(node).handle({
       command: PROTOCOL_COMMANDS.GET_ESCROW_EVENTS,
       chainId: 8996,
@@ -129,7 +129,7 @@ describe('Query handler', () => {
     expect(answer).to.deep.equal(LOCKS)
     expect(escrowSearch.firstCall.args).to.deep.equal([
       [{ paths: ['chainId'], anyOf: [8996] }],
-      [{ paths: ['block'], order: 'asc' }],
+      [{ paths: ['block'], order: 'desc' }],
       { offset: 250, limit: 250 }
     ])
   })
@@ -225,7 +225,7 @@ describe('Elasticsearch DDO store: one search over all DDO indices', () => {
     expect(error).to.be.instanceOf(Error)
   })
 
-  it('scores the text search: the words go in must, the name has a boost', async () => {
+  it('scores the text search: the words go in must, the name and symbol have a boost', async () => {
     await ddoDb.find(assetConditions({ text: 'weather data' }), [], {
       offset: 0,
       limit: 1
@@ -240,7 +240,8 @@ describe('Elasticsearch DDO store: one search over all DDO indices', () => {
     ])
     expect(words[0].multi_match.fields).to.include.members([
       'metadata.name^10',
-      'credentialSubject.metadata.name^10'
+      'credentialSubject.metadata.name^10',
+      'indexedMetadata.stats.symbol^5'
     ])
   })
 
