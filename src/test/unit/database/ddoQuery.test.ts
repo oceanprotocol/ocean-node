@@ -3,15 +3,14 @@ import { getAddress } from 'ethers'
 import type { Client } from '@elastic/elasticsearch'
 import {
   AbstractDdoDatabase,
-  QueryError,
-  TagCount
+  QueryError
 } from '../../../components/database/BaseDatabase.js'
 import {
   assetConditions,
-  pageOf,
   parseQueryRequest,
   sortOf
 } from '../../../components/database/assetQuery.js'
+import { runQuery } from '../../../components/core/handler/queryHandler.js'
 import { SqlDdoDatabase } from '../../../components/database/sql/SqlDdo.js'
 import { SqlDocuments } from '../../../components/database/sql/SqlDocuments.js'
 import type { SqlClient } from '../../../components/database/sql/SqlClient.js'
@@ -210,7 +209,8 @@ const E = {
     name: 'Weather stations',
     description: 'Daily weather station readings',
     author: 'Met',
-    tags: ['weather'],
+    // the same tag in another letter case
+    tags: ['Weather'],
     created: '2025-12-01T00:00:00Z'
   },
   services: [{ type: 'access', datatokenAddress: address('d6'), serviceEndpoint: NODE1 }],
@@ -219,7 +219,7 @@ const E = {
     block: 50,
     orders: 2,
     priceType: 'fixedrate',
-    price: '5',
+    price: '10',
     symbol: 'STN'
   })
 }
@@ -247,7 +247,8 @@ interface Case {
   ids?: string[]
   anyOrder?: boolean
   total?: number
-  tags?: TagCount[]
+  // the whole list of results, for the queries that group DDOs
+  answer?: Record<string, any>[]
 }
 
 const onChain = (filter: Record<string, any> = {}) => ({ chainIds: [CHAIN], ...filter })
@@ -454,9 +455,20 @@ const CASES: Case[] = [
     ids: [B.id, A.id, E.id, F.id]
   },
   {
-    name: 'sort by price, the lowest first',
+    name: 'sort by price as a number, the lowest first',
     body: { filter: onChain(), sort: { by: 'price', order: 'asc' } },
-    ids: [B.id, E.id, A.id, F.id]
+    ids: [B.id, A.id, E.id, F.id]
+  },
+  {
+    name: 'most sales: at least 5 orders',
+    body: { filter: onChain({ ordersMin: 5 }) },
+    ids: [A.id, B.id],
+    anyOrder: true
+  },
+  {
+    name: 'a price range: one price meets both bounds',
+    body: { filter: onChain({ priceMin: 1, priceMax: 9 }) },
+    ids: [A.id]
   },
   {
     name: 'sort by token symbol',
@@ -475,35 +487,54 @@ const CASES: Case[] = [
     total: 4
   },
   {
-    name: 'tags of the assets that match',
+    name: 'tags of the assets that match, the most used first',
     body: { type: 'tags', filter: onChain() },
-    tags: [
-      { tag: 'weather', count: 2 },
-      { tag: 'climate', count: 1 },
-      { tag: 'ml', count: 1 }
+    answer: [
+      { tag: 'weather', count: 2, orders: 7 },
+      { tag: 'climate', count: 1, orders: 5 },
+      { tag: 'ml', count: 1, orders: 12 }
     ]
+  },
+  {
+    name: 'top tags by sales',
+    body: { type: 'tags', filter: onChain(), by: 'orders' },
+    answer: [
+      { tag: 'ml', count: 1, orders: 12 },
+      { tag: 'weather', count: 2, orders: 7 },
+      { tag: 'climate', count: 1, orders: 5 }
+    ]
+  },
+  {
+    name: 'publishers with most sales, the owner in lower case',
+    body: { type: 'owners', filter: onChain() },
+    answer: [
+      { owner: OWNER_B.toLowerCase(), assets: 1, orders: 12 },
+      { owner: OWNER_A.toLowerCase(), assets: 2, orders: 7 }
+    ]
+  },
+  {
+    name: 'market stats: assets and orders of each chain',
+    body: { type: 'stats', filter: onChain() },
+    answer: [{ chainId: CHAIN, count: 4, orders: 19 }]
+  },
+  {
+    name: 'market stats when no asset matches',
+    body: { type: 'stats', filter: { chainIds: [1] } },
+    answer: []
   }
 ]
 
-async function run(store: AbstractDdoDatabase, body: Record<string, any>) {
-  const request = parseQueryRequest(body)
-  if (request.type === 'tags') {
-    return { tags: await store.tags(assetConditions(request.filter), request.size) }
-  }
-  if (request.type !== 'assets') throw new Error('not a DDO query')
-  return await store.find(
-    assetConditions(request.filter),
-    sortOf(request.sort),
-    pageOf(request)
-  )
+// the query as the handler runs it, on a database with this DDO store only
+function run(store: AbstractDdoDatabase, body: Record<string, any>) {
+  return runQuery({ ddo: store } as any, parseQueryRequest(body))
 }
 
 function checkCases(getStore: () => AbstractDdoDatabase): void {
   for (const c of CASES) {
     it(c.name, async () => {
       const answer: any = await run(getStore(), c.body)
-      if (c.tags) {
-        expect(answer.tags).to.deep.equal(c.tags)
+      if (c.answer) {
+        expect(answer).to.deep.equal({ results: c.answer, totalResults: c.answer.length })
         return
       }
       const ids = answer.results.map((ddo: any) => ddo.id)
@@ -602,13 +633,28 @@ describe('Query of the node: the request', () => {
     expect(invalid({ type: 'logs' })).to.contain('type')
   })
 
+  it('refuses a negative ordersMin and a price that is not a number', () => {
+    expect(invalid({ filter: { ordersMin: -1 } })).to.contain('filter.ordersMin')
+    expect(invalid({ filter: { priceMin: 'x' } })).to.contain('filter.priceMin')
+  })
+
   it('refuses a page past the first 10000 documents', () => {
     expect(invalid({ page: 101, size: 100 })).to.contain('10000')
     expect(parseQueryRequest({ page: 100, size: 100 })).to.include({ page: 100 })
   })
 
-  it('an orders query needs a consumer or a payer', () => {
-    expect(invalid({ type: 'orders', filter: {} })).to.contain('filter')
+  it('an orders query names an account or an asset', () => {
+    for (const filter of [{}, { nftAddresses: ['0x1'] }, { types: ['startOrder'] }]) {
+      expect(invalid({ type: 'orders', filter })).to.contain(
+        'consumer, payer, dids or datatokenAddresses'
+      )
+    }
+    expect(
+      invalid({ type: 'orders', filter: { consumer: '0x1', after: -1 } })
+    ).to.contain('filter.after')
+    expect(
+      parseQueryRequest({ type: 'orders', filter: { dids: ['did:op:1'], after: 1 } })
+    ).to.include({ type: 'orders' })
     expect(parseQueryRequest({ type: 'orders', filter: { payer: '0x1' } })).to.deep.equal(
       {
         type: 'orders',

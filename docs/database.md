@@ -112,13 +112,13 @@ an Elasticsearch body (with `query`, `from` or `index`) gives HTTP 400.
 The answer is `{ "results": [...], "totalResults": 42 }`: one list for the DDOs of all
 versions (v4 and v5), sorted and paged over all of them.
 
-| Field    | Value                                                                                                                                     |
-| -------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `type`   | `assets` (the default), `orders` or `tags`                                                                                                |
-| `filter` | The filters below. With `orders`: `{ "consumer": "0x…" }` or `{ "payer": "0x…" }`                                                         |
-| `sort`   | `assets` only. `by`: `created` (the event block), `orders`, `price`, `tokenSymbol` or `relevance`; `order`: `asc` or `desc` (the default) |
-| `page`   | Starts at 1. `page` × `size` is 10000 at most                                                                                             |
-| `size`   | 0 to 10000, 1000 when absent. With `tags`: the largest number of tags, 1 to 10000                                                         |
+| Field    | Value                                                                                                                                                                   |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`   | `assets` (the default), `orders`, `tags`, `owners`, `stats` or `escrowEvents`                                                                                           |
+| `filter` | The asset filters below. With `orders` and `escrowEvents`: the filters of their sections below                                                                          |
+| `sort`   | `assets`: `by` is `created` (the event block), `orders`, `price`, `tokenSymbol` or `relevance`. `escrowEvents`: `by` is `block`. `order`: `asc` or `desc` (the default) |
+| `page`   | Starts at 1. `page` × `size` is 10000 at most. Not with `tags`, `owners` and `stats`                                                                                    |
+| `size`   | 0 to 10000, 1000 when absent. With `tags` and `owners`: the largest number of entries, 1 to 10000                                                                       |
 
 The asset filters. A filter that is not set adds no condition; all filters that are set must
 hold. Each filter covers the field of a DDO v4 and of a DDO v5 (`credentialSubject.…`).
@@ -141,25 +141,52 @@ hold. Each filter covers the field of a DDO v4 and of a DDO v5 (`credentialSubje
 | `includePurgatory`                             | `true` also gives the assets in purgatory. Not set: they are hidden                                                            |
 | `priceTypes`, `excludePriceTypes`              | `indexedMetadata.stats.prices.type` is (is not) one of the values                                                              |
 | `createdAfter`                                 | `metadata.created` is at or after the ISO date                                                                                 |
+| `ordersMin`                                    | a datatoken of the DDO has this number of orders or more (`indexedMetadata.stats.orders`)                                      |
+| `priceMin`, `priceMax`                         | a price of the DDO (`indexedMetadata.stats.prices.price`) is in the range. One price must meet both bounds                     |
 | `serviceEndpoints`                             | a service has one of the endpoints                                                                                             |
 | `dataspace`                                    | `credentialSubject.dataspace` is the value                                                                                     |
 | `trustedAlgorithm: { did, serviceId }`         | a compute service trusts the algorithm (`"*"`: all algorithms)                                                                 |
 | `trustedAlgorithmPublisher`                    | a compute service trusts the publisher (`"*"`: all publishers)                                                                 |
 | `indexedOnly`                                  | the DDO has `indexedMetadata`                                                                                                  |
 
-`type: "tags"` answers the distinct tags of the assets that match the filter, the most used
-first: `{ "results": [{ "tag": "weather", "count": 2 }], "totalResults": 1 }`.
+`type: "tags"` answers the distinct tags of the assets that match the filter. Each entry has
+the number of assets and the sum of their orders:
+`{ "results": [{ "tag": "weather", "count": 2, "orders": 7 }], "totalResults": 1 }`.
+`type: "owners"` answers the owners in the same form, with `owner` in place of `tag` and
+`assets` in place of `count`. `by` sets the rank: `assets` (the default of `tags`) or
+`orders` (the default of `owners`).
+`type: "stats"` answers the number of assets and the sum of their orders for each chain:
+`{ "results": [{ "chainId": 8996, "count": 4, "orders": 19 }], "totalResults": 1 }`.
+
+`type: "orders"` searches the orders, the newest first. The filter must have `consumer`,
+`payer`, `dids` or `datatokenAddresses`, so a query cannot list all orders. An order has no
+chain id: a DID is on one chain, and so is a datatoken or NFT address in practice. A filter
+with only `consumer` or `payer` gives the orders of all chains.
+
+| Filter                               | Matches                                                  |
+| ------------------------------------ | -------------------------------------------------------- |
+| `consumer`, `payer`                  | the account of the order                                 |
+| `dids`                               | the DID of the asset is one of the values                |
+| `datatokenAddresses`, `nftAddresses` | the datatoken (NFT) of the order is one of the values    |
+| `types`                              | `startOrder`, `reuseOrder`                               |
+| `after`                              | the order time is at or after the value, in Unix seconds |
+
+`type: "escrowEvents"` searches the escrow events, with the filters of
+[getEscrowEvents](API.md#get-escrow-events). When `sort` is not set, the newest block comes
+first. With a range on an amount field, the node reads the first 2000 rows in the sort
+order, and `totalResults` counts only the matches in these rows.
 
 An address (owner, datatoken, NFT, consumer, payer) matches in any letter case. The databases
 differ in these points:
 
 - `text`: on SQLite and PostgreSQL a word matches when a value contains it; on Elasticsearch
   it matches a word of a value, or the start of one.
-- `relevance` sorts by the text score on Elasticsearch, then the newest first; SQLite and
-  PostgreSQL have no score and give the newest first.
-- `price` is stored as text: SQLite and PostgreSQL sort it as a number, Elasticsearch as text.
-- The tags of a `tags` answer are in lower case on SQLite and PostgreSQL. Their comparisons
-  ignore the letter case; on Elasticsearch a tag, a type and an id must match exactly.
+- `relevance` sorts by the text score on Elasticsearch, then the newest first. A word in the
+  name gives 10 times the score of a word in another field, and a word in the token symbol
+  5 times. SQLite and PostgreSQL have no score and give the newest first.
+- The tags and owners of a `tags` or `owners` answer are in lower case on all databases, and
+  a tag filter ignores the letter case. The other comparisons of SQLite and PostgreSQL also
+  ignore the letter case; on Elasticsearch a type and an id must match exactly.
 
 ## Upgrade from an older release, and a change of database
 
@@ -187,6 +214,16 @@ its logs. The node state
 of the older release is in SQLite, so the node settings on Elasticsearch hold no index
 version: at the first start the node indexes all chains again, and makes these indices
 again.
+
+The price of a DDO is text, and Elasticsearch now keeps it as a number, so that it sorts and
+compares as one. The tags now ignore the letter case on Elasticsearch. Before the first
+start of this release, a node that uses Elasticsearch must also delete the DDO indices of
+the older release: `op_ddo_v4.1.0`, `op_ddo_v4.3.0`, `op_ddo_v4.5.0`, `op_ddo_v4.7.0`,
+`op_ddo_v5.0.0` and `op_ddo_short`. At its first start this release indexes all chains
+again, and the order count of each DDO comes back from the order store. If the node does not
+index the chains again, run `reindexChain` for each chain. When a DDO index of an older
+release stays, the node logs an error at its start: a price sort then fails, and a price
+range is wrong.
 
 The DDO search of the older releases took an Elasticsearch query body. It now takes the
 query of the "DDO search" section on all databases, and answers `{ results, totalResults }`:

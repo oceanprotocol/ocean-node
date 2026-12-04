@@ -292,6 +292,7 @@ export class MetadataEventProcessor extends BaseEventProcessor {
         this.isValidDtAddressFromServices(ddoInstance.getDDOFields().services)
       ) {
         const ddoWithPricing = await getPricingStatsForDddo(ddoInstance, signer)
+        await this.setOrderCounts(ddoWithPricing)
         const nft = await this.getNFTInfo(
           ddoWithPricing.getDDOFields().nftAddress,
           signer,

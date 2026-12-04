@@ -25,6 +25,7 @@ import {
 import { waitForCondition } from './testUtils.js'
 import { getConfiguration } from '../../utils/config.js'
 import { homedir } from 'os'
+import { escrowConditions } from '../../components/database/escrowSearch.js'
 
 // End-to-end coverage for the Escrow v2 subsidy flows against BOTH subsidy-provider implementations
 // (OPFSubsidyProvider and OneTimeSubsidyProvider), each in REFUND_ONLY and PREPAID_ONLY modes:
@@ -73,8 +74,12 @@ describe('Escrow v2 subsidy modes (OPF + OneTime, REFUND_ONLY + PREPAID_ONLY)', 
   const waitForEscrowEvents = (filters: Record<string, any>) =>
     waitForCondition(
       async () => {
-        const found = await database.escrow.search(filters)
-        return found && found.length ? found : null
+        const { results: found } = await database.escrow.search(
+          escrowConditions(filters),
+          [],
+          { offset: 0, limit: 250 }
+        )
+        return found.length ? found : null
       },
       DEFAULT_TEST_TIMEOUT * 3 - 5000
     )

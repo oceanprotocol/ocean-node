@@ -4,9 +4,9 @@ import {
   validateEscrowRanges,
   splitRanges,
   passesClientRanges,
-  buildElasticQuery,
   NATIVE_RANGE_FIELDS,
-  CLIENT_RANGE_FIELDS
+  CLIENT_RANGE_FIELDS,
+  escrowPage
 } from '../../components/database/escrowSearch.js'
 import { parseRangeParams } from '../../components/httpRoutes/escrow.js'
 
@@ -194,37 +194,12 @@ describe('escrow search filter helpers', () => {
     })
   })
 
-  describe('buildElasticQuery', () => {
-    it('builds term clauses for equality', () => {
-      const q = buildElasticQuery({ chainId: 8996, payer: '0xabc' })
-      expect(q).to.deep.equal({
-        bool: {
-          must: [{ term: { chainId: 8996 } }, { term: { payer: '0xabc' } }]
-        }
-      })
-    })
-
-    it('builds range clauses for range objects', () => {
-      const q = buildElasticQuery({ block: { min: 100, max: 200 } })
-      expect(q).to.deep.equal({
-        bool: { must: [{ range: { block: { gte: 100, lte: 200 } } }] }
-      })
-    })
-
-    it('returns match_all when there are no filters', () => {
-      expect(buildElasticQuery({})).to.deep.equal({ match_all: {} })
-      expect(buildElasticQuery({ a: undefined, b: '' })).to.deep.equal({
-        match_all: {}
-      })
-    })
-
-    it('ANDs an equality term and a range on the same field (array value)', () => {
-      const q = buildElasticQuery({ chainId: [8996, { min: 1, max: 10 }] })
-      expect(q).to.deep.equal({
-        bool: {
-          must: [{ term: { chainId: 8996 } }, { range: { chainId: { gte: 1, lte: 10 } } }]
-        }
-      })
+  describe('escrowPage', () => {
+    it('reads the first 10000 rows at most, 250 for each page', () => {
+      expect(escrowPage()).to.deep.equal({ offset: 0, limit: 100 })
+      expect(escrowPage(500, 1000)).to.deep.equal({ offset: 500, limit: 250 })
+      expect(escrowPage(9900, 250)).to.deep.equal({ offset: 9900, limit: 100 })
+      expect(escrowPage(12000, 250)).to.deep.equal({ offset: 10000, limit: 0 })
     })
   })
 })

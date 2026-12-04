@@ -6,6 +6,8 @@ import { processChunkLogs } from '../../../components/Indexer/processor.js'
 import { MetadataEventProcessor } from '../../../components/Indexer/processors/index.js'
 import { EVENTS } from '../../../utils/constants.js'
 import { OceanNodeConfig } from '../../../@types/OceanNode.js'
+import { DDOManager } from '@oceanprotocol/ddo-js'
+import { DDOExample } from '../../data/ddo.js'
 
 describe('Indexer processor MetadataValidated check', () => {
   const chainId = 8996
@@ -67,5 +69,36 @@ describe('Indexer processor MetadataValidated check', () => {
     )
     expect(processEventStub.calledOnce).to.equal(true)
     expect(storeEvents[EVENTS.METADATA_CREATED]).to.equal('processed')
+  })
+})
+
+describe('Indexer processor: the order counts of new stats', () => {
+  afterEach(() => sinon.restore())
+
+  it('sets the count of each datatoken from the order store, on its first entry', async () => {
+    const processor = new MetadataEventProcessor(8996, {} as OceanNodeConfig)
+    const counts: Record<string, number> = { '0xaa': 3, '0xbb': 5 }
+    const find = sinon.stub().callsFake((conditions: any[]) =>
+      Promise.resolve({
+        results: [],
+        totalResults: counts[conditions[0].anyOf[0].toLowerCase()]
+      })
+    )
+    sinon.stub(processor, 'getDatabase').resolves({ order: { find } } as any)
+    const stats = ['0xAA', '0xaa', '0xBB'].map((datatokenAddress) => ({
+      datatokenAddress,
+      orders: 0
+    }))
+    const ddo = DDOManager.getDDOClass({
+      ...DDOExample,
+      indexedMetadata: { stats }
+    } as any)
+    await (processor as any).setOrderCounts(ddo)
+    const orders = ddo
+      .getAssetFields()
+      .indexedMetadata.stats.map((stat: any) => stat.orders)
+    // a second entry of one datatoken (another exchange) keeps 0: the sum stays right
+    expect(orders).to.deep.equal([3, 0, 5])
+    expect(find.firstCall.args[1]).to.deep.equal({ offset: 0, limit: 0 })
   })
 })

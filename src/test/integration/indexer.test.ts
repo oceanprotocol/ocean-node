@@ -48,6 +48,7 @@ import { QueryCommand } from '../../@types/commands.js'
 import { getConfiguration } from '../../utils/config.js'
 import { EncryptMethod } from '../../@types/fileObject.js'
 import { deleteIndexedMetadataIfExists } from '../../utils/asset.js'
+import { orderConditions } from '../../components/database/assetQuery.js'
 import { ProviderFees } from '../../components/core/utils/feesHandler.js'
 
 describe('**********         Indexer stores a new metadata events and orders.', () => {
@@ -678,5 +679,29 @@ describe('**********         Indexer stores a new metadata events and orders.', 
       await sleep(1000)
     }
     expect(indexer.getIndexingQueue().length).to.be.equal(0)
+  })
+
+  it('a replayed order sets the order count from the order store', async function () {
+    this.timeout(DEFAULT_TEST_TIMEOUT * 3)
+    const statOf = (ddo: any) =>
+      ddo.indexedMetadata.stats.find(
+        (stat: any) =>
+          stat.datatokenAddress.toLowerCase() === datatokenAddress.toLowerCase()
+      )
+    const { totalResults } = await database.order.find(
+      orderConditions({ datatokenAddresses: [datatokenAddress] }),
+      { offset: 0, limit: 0 }
+    )
+    expect(totalResults).to.be.greaterThan(0)
+    // a DDO that a reindex made again, while the order store kept its orders
+    const stored: any = await database.ddo.retrieve(assetDID)
+    statOf(stored).orders = 0
+    await database.ddo.update(stored)
+    indexer.addReindexTask({ txId: orderTxId, chainId: 8996 })
+    const end = Date.now() + DEFAULT_TEST_TIMEOUT * 2
+    while (indexer.getIndexingQueue().length > 0 && Date.now() < end) {
+      await sleep(1000)
+    }
+    expect(statOf(await database.ddo.retrieve(assetDID)).orders).to.equal(totalResults)
   })
 })

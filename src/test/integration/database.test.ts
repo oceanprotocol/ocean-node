@@ -8,6 +8,10 @@ import { isDefined } from '../../utils/util.js'
 import { ElasticsearchNonceDatabase } from '../../components/database/ElasticSearchDatabase.js'
 import { createElasticsearchClientWithRetry } from '../../components/database/ElasticsearchConfigHelper.js'
 import { elasticSchemas } from '../../components/database/ElasticSchemas.js'
+import { orderConditions } from '../../components/database/assetQuery.js'
+import { escrowConditions, escrowPage } from '../../components/database/escrowSearch.js'
+import { DATABASE_LOGGER } from '../../utils/logging/common.js'
+import sinon from 'sinon'
 
 const elasticConfig: OceanNodeDBConfig = {
   dbType: 'elasticsearch',
@@ -53,6 +57,16 @@ describeOnElasticsearch('**********         DdoDatabase CRUD', () => {
     assert(ddoSchemas.length > 1)
     for (const ddoSchema of ddoSchemas) {
       assert(ddoSchema.index)
+    }
+  })
+
+  it('the new DDO indices keep the price as a number: no error', async () => {
+    const error = sinon.stub(DATABASE_LOGGER, 'error')
+    try {
+      await (database.ddo as any).checkPriceMapping()
+      expect(error.called).to.equal(false)
+    } finally {
+      error.restore()
     }
   })
 
@@ -206,6 +220,26 @@ describeOnElasticsearch('**********         OrderDatabase CRUD', () => {
     expect(result?.datatokenAddress).to.equal('0x1111')
   })
 
+  it('counts an order at once after its create', async () => {
+    const datatoken = Wallet.createRandom().address
+    await database.order.create(
+      'order-count-1',
+      'startOrder',
+      1678593728,
+      '0x1234',
+      '0x4567',
+      datatoken,
+      '0x1',
+      'did'
+    )
+    const { totalResults } = await database.order.find(
+      orderConditions({ datatokenAddresses: [datatoken] }),
+      { offset: 0, limit: 0 }
+    )
+    await database.order.delete('order-count-1')
+    expect(totalResults).to.equal(1)
+  })
+
   it('retrieve order', async () => {
     const result = await database.order.retrieve('order1.0')
     expect(result?.id).to.equal('order1.0')
@@ -282,7 +316,7 @@ describeOnElasticsearch('**********         DDO state and order search', () => {
     await client.indices.refresh({ index: 'order' })
     const all = { offset: 0, limit: 10 }
     const byConsumer = await database.order.find(
-      { consumer: consumer.toLowerCase() },
+      orderConditions({ consumer: consumer.toLowerCase() }),
       all
     )
     expect(byConsumer.results.map((order: any) => order.orderId)).to.deep.equal([
@@ -290,11 +324,42 @@ describeOnElasticsearch('**********         DDO state and order search', () => {
       '0xorder-query-1'
     ])
     expect(byConsumer.totalResults).to.equal(2)
-    const byPayer = await database.order.find({ payer }, { offset: 1, limit: 1 })
+    const byPayer = await database.order.find(orderConditions({ payer }), {
+      offset: 1,
+      limit: 1
+    })
     expect(byPayer.results.map((order: any) => order.orderId)).to.deep.equal([
       '0xorder-query-1'
     ])
     await database.order.delete('0xorder-query-1')
     await database.order.delete('0xorder-query-2')
+  })
+
+  it('searches the escrow events: a filter, a block range, the block order and the total', async () => {
+    const ids = ['escrow-query-a', 'escrow-query-b', 'escrow-query-c']
+    for (const [i, id] of ids.entries()) {
+      await database.escrow.create({
+        id,
+        eventType: 'Lock',
+        chainId: 8996,
+        contract: '0xescrow',
+        block: (i + 1) * 100,
+        txHash: `0xtx-${id}`,
+        payer: i < 2 ? payer.toLowerCase() : '0xother',
+        amount: '5'
+      } as any)
+    }
+    await client.indices.refresh({ index: 'escrow' })
+    const found = await database.escrow.search(
+      escrowConditions({ payer: payer.toLowerCase(), block: { min: '50' } }),
+      [{ paths: ['block'], order: 'desc' }],
+      { offset: 0, limit: 1 }
+    )
+    expect(found.results.map((event: any) => event.id)).to.deep.equal(['escrow-query-b'])
+    expect(found.totalResults).to.equal(2)
+    // past the first 10000 rows: an empty page, not an error
+    const past = await database.escrow.search([], [], escrowPage(20000, 250))
+    expect(past.results).to.deep.equal([])
+    for (const id of ids) await database.escrow.delete(id)
   })
 })

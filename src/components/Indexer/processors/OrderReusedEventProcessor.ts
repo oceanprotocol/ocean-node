@@ -36,56 +36,9 @@ export class OrderReusedEventProcessor extends BaseEventProcessor {
         )
         return
       }
-      const existingOrder = await orderDatabase.retrieve(event.transactionHash)
-      if (existingOrder) {
-        INDEXER_LOGGER.debug(
-          `OrderReused already processed for tx ${event.transactionHash}, skipping duplicate`
-        )
-        return ddo
-      }
-      const ddoInstance = DDOManager.getDDOClass(ddo)
-      if (!ddoInstance.getAssetFields().indexedMetadata) {
-        ddoInstance.updateFields({ indexedMetadata: {} })
-      }
-
-      if (!Array.isArray(ddoInstance.getAssetFields().indexedMetadata.stats)) {
-        ddoInstance.updateFields({ indexedMetadata: { stats: [] } })
-      }
-
-      if (ddoInstance.getAssetFields().indexedMetadata.stats.length !== 0) {
-        for (const stat of ddoInstance.getAssetFields().indexedMetadata.stats) {
-          if (stat.datatokenAddress.toLowerCase() === event.address?.toLowerCase()) {
-            stat.orders += 1
-            break
-          }
-        }
-      } else {
-        INDEXER_LOGGER.debug(`[OrderReused] - No stats were found on the ddo`)
-        const serviceIdToFind = ddoInstance.getServiceByDatatoken(event.address)?.id
-        if (!serviceIdToFind) {
-          INDEXER_LOGGER.debug(
-            `[OrderReused] - This datatoken does not contain this service. Invalid service id!`
-          )
-          return
-        }
-        const existingStats = ddoInstance.getAssetFields().indexedMetadata.stats
-        existingStats.push({
-          datatokenAddress: event.address,
-          name: await datatokenContract.name(),
-          symbol: await datatokenContract.symbol(),
-          serviceId: serviceIdToFind,
-          orders: 1,
-          prices: await getPricesByDt(datatokenContract, signer)
-        })
-
-        ddoInstance.updateFields({
-          indexedMetadata: {
-            stats: existingStats
-          }
-        })
-      }
-
-      try {
+      // a replayed order is not stored twice; it only repairs a wrong count
+      const replayed = await orderDatabase.retrieve(event.transactionHash)
+      if (!replayed) {
         const startOrder = await orderDatabase.retrieve(startOrderId)
         if (!startOrder) {
           INDEXER_LOGGER.debug(
@@ -104,8 +57,49 @@ export class OrderReusedEventProcessor extends BaseEventProcessor {
           did,
           startOrderId
         )
-      } catch (error) {
-        INDEXER_LOGGER.error(`Error retrieving startOrder for reuseOrder: ${error}`)
+      }
+      const orders = await this.orderCount(event.address)
+      const ddoInstance = DDOManager.getDDOClass(ddo)
+      if (!ddoInstance.getAssetFields().indexedMetadata) {
+        ddoInstance.updateFields({ indexedMetadata: {} })
+      }
+
+      if (!Array.isArray(ddoInstance.getAssetFields().indexedMetadata.stats)) {
+        ddoInstance.updateFields({ indexedMetadata: { stats: [] } })
+      }
+
+      const { stats } = ddoInstance.getAssetFields().indexedMetadata
+      const stat = stats.find(
+        (s) => s.datatokenAddress.toLowerCase() === event.address?.toLowerCase()
+      )
+      if (replayed && stat?.orders === orders) return ddo
+
+      if (stats.length !== 0) {
+        if (stat) stat.orders = orders
+      } else {
+        INDEXER_LOGGER.debug(`[OrderReused] - No stats were found on the ddo`)
+        const serviceIdToFind = ddoInstance.getServiceByDatatoken(event.address)?.id
+        if (!serviceIdToFind) {
+          INDEXER_LOGGER.debug(
+            `[OrderReused] - This datatoken does not contain this service. Invalid service id!`
+          )
+          return
+        }
+        const existingStats = ddoInstance.getAssetFields().indexedMetadata.stats
+        existingStats.push({
+          datatokenAddress: event.address,
+          name: await datatokenContract.name(),
+          symbol: await datatokenContract.symbol(),
+          serviceId: serviceIdToFind,
+          orders,
+          prices: await getPricesByDt(datatokenContract, signer)
+        })
+
+        ddoInstance.updateFields({
+          indexedMetadata: {
+            stats: existingStats
+          }
+        })
       }
 
       const savedDDO = await this.createOrUpdateDDO(ddoInstance, EVENTS.ORDER_REUSED)
