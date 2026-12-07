@@ -1902,7 +1902,7 @@ Every row has `id, eventType, chainId, contract, block, txHash` plus event-speci
 
 ## Get Subsidy Events
 
-### `HTTP` GET /api/services/subsidy/events?
+### `HTTP` GET /api/query/subsidy/events?
 
 ### `HTTP` POST /directCommand
 
@@ -1952,7 +1952,7 @@ filters are optional. No authentication (public read on both HTTP and P2P).
 #### Request (HTTP GET)
 
 ```
-GET /api/services/subsidy/events?chainId=8996&provider=0xabc...&eventType=SubsidyLocked&size=50
+GET /api/query/subsidy/events?chainId=8996&provider=0xabc...&eventType=SubsidyLocked&size=50
 ```
 
 #### Response
@@ -1986,7 +1986,7 @@ uint256 values are decimal strings.
 
 ## Get Subsidy Providers
 
-### `HTTP` GET /api/services/subsidy/providers?
+### `HTTP` GET /api/query/subsidy/providers?
 
 ### `HTTP` POST /directCommand
 
@@ -2017,7 +2017,7 @@ An invalid `mode` or `kind` is rejected with `400`.
 #### Request (HTTP GET)
 
 ```
-GET /api/services/subsidy/providers?chainId=8996&kind=rolling-window&mode=prepaid
+GET /api/query/subsidy/providers?chainId=8996&kind=rolling-window&mode=prepaid
 ```
 
 #### Response

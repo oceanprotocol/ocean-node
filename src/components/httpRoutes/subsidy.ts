@@ -14,9 +14,9 @@ import { parseRangeParams } from './escrow.js'
 
 export const subsidyRoutes = express.Router()
 
-// GET /api/services/subsidy/events — query indexed subsidy-provider events.
+// GET /api/query/subsidy/events — query indexed subsidy-provider events.
 subsidyRoutes.get(
-  '/api/services/subsidy/events',
+  '/api/query/subsidy/events',
   async (req: Request, res: Response): Promise<void> => {
     const { chainId } = req.query
     let parsedChainId: number | undefined
@@ -61,9 +61,9 @@ subsidyRoutes.get(
   }
 )
 
-// GET /api/services/subsidy/providers — query the provider characteristics registry.
+// GET /api/query/subsidy/providers — query the provider characteristics registry.
 subsidyRoutes.get(
-  '/api/services/subsidy/providers',
+  '/api/query/subsidy/providers',
   async (req: Request, res: Response): Promise<void> => {
     const { chainId } = req.query
     let parsedChainId: number | undefined

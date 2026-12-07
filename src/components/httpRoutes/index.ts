@@ -76,7 +76,7 @@ httpRoutes.use(accessListRoutes)
 httpRoutes.use(escrowRoutes)
 
 // subsidy events + provider characteristics routes
-// /api/services/subsidy/events , /api/services/subsidy/providers
+// /api/query/subsidy/events , /api/query/subsidy/providers
 httpRoutes.use(subsidyRoutes)
 // node metrics routes
 // /nodeMetrics
