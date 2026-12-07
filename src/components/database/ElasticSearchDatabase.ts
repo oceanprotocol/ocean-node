@@ -409,6 +409,8 @@ export class ElasticsearchOrderDatabase extends AbstractOrderDatabase {
       from: page.offset,
       size: page.limit
     })
+    // a partial total would give a low order count
+    assertCompleteSearch(result, this.index)
     return foundOf(result)
   }
 
@@ -578,6 +580,7 @@ export class ElasticsearchEscrowDatabase extends AbstractEscrowDatabase {
       from: page.offset,
       size: page.limit
     })
+    assertCompleteSearch(result, this.index)
     return foundOf(result)
   }
 

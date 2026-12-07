@@ -160,8 +160,9 @@ the number of assets and the sum of their orders:
 
 `type: "orders"` searches the orders, the newest first. The filter must have `consumer`,
 `payer`, `dids` or `datatokenAddresses`, so a query cannot list all orders. An order has no
-chain id: a DID is on one chain, and so is a datatoken or NFT address in practice. A filter
-with only `consumer` or `payer` gives the orders of all chains.
+chain id. A DID is on one chain, but a datatoken or NFT address that two chains share gives
+the orders of both chains. A filter with only `consumer` or `payer` gives the orders of all
+chains.
 
 | Filter                               | Matches                                                  |
 | ------------------------------------ | -------------------------------------------------------- |
@@ -182,9 +183,9 @@ differ in these points:
 
 - `text`: on SQLite and PostgreSQL a word matches when a value contains it; on Elasticsearch
   it matches a word of a value, or the start of one.
-- `relevance` sorts by the text score on Elasticsearch, then the newest first. A word in the
-  name gives 10 times the score of a word in another field, and a word in the token symbol
-  5 times. SQLite and PostgreSQL have no score and give the newest first.
+- `relevance` sorts by the text score on Elasticsearch, then the newest first. The score of
+  a word in the name has a boost of 10, and in the token symbol a boost of 5. SQLite and
+  PostgreSQL have no score and give the newest first.
 - The tags and owners of a `tags` or `owners` answer are in lower case on all databases, and
   a tag filter ignores the letter case. The other comparisons of SQLite and PostgreSQL also
   ignore the letter case; on Elasticsearch a type and an id must match exactly.
@@ -222,7 +223,9 @@ start of this release, a node that uses Elasticsearch must also delete the DDO i
 the older release: `op_ddo_v4.1.0`, `op_ddo_v4.3.0`, `op_ddo_v4.5.0`, `op_ddo_v4.7.0`,
 `op_ddo_v5.0.0` and `op_ddo_short`. At its first start this release indexes all chains
 again, and the order count of each DDO comes back from the order store. If the node does not
-index the chains again, run `reindexChain` for each chain. When a DDO index of an older
+index the chains again, run `reindexChain` for each chain. Both start at the `startBlock` of
+a chain when it has one, so the assets of older blocks do not come back: remove the
+`startBlock` before the first start to keep them. When a DDO index of an older
 release stays, the node logs an error at its start: a price sort then fails, and a price
 range is wrong.
 

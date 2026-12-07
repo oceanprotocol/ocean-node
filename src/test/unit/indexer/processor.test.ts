@@ -1,9 +1,12 @@
 import { expect } from 'chai'
 import sinon from 'sinon'
-import { Interface, ethers } from 'ethers'
+import { AbiCoder, Interface, ethers } from 'ethers'
 import ERC721Template from '@oceanprotocol/contracts/artifacts/contracts/templates/ERC721Template.sol/ERC721Template.json' with { type: 'json' }
 import { processChunkLogs } from '../../../components/Indexer/processor.js'
-import { MetadataEventProcessor } from '../../../components/Indexer/processors/index.js'
+import {
+  MetadataEventProcessor,
+  OrderStartedEventProcessor
+} from '../../../components/Indexer/processors/index.js'
 import { EVENTS } from '../../../utils/constants.js'
 import { OceanNodeConfig } from '../../../@types/OceanNode.js'
 import { DDOManager } from '@oceanprotocol/ddo-js'
@@ -106,5 +109,44 @@ describe('Indexer processor: the order counts of new stats', () => {
       anyOf: [ddo.getDid()]
     })
     expect(find.firstCall.args[1]).to.deep.equal({ offset: 0, limit: 0 })
+  })
+})
+
+describe('Indexer processor: OrderStarted', () => {
+  afterEach(() => sinon.restore())
+
+  it('adds no stat for a contract that is not the datatoken of the ordered service', async () => {
+    const processor = new OrderStartedEventProcessor(137, {} as OceanNodeConfig)
+    // consumer, payer, amount, serviceIndex, timestamp
+    sinon
+      .stub(processor as any, 'getEventData')
+      .resolves({ args: ['0xc', '0xp', 1, 0, 1] })
+    const { datatokenAddress } = DDOExample.services[0]
+    const ddo = {
+      ...DDOExample,
+      indexedMetadata: { stats: [{ datatokenAddress, orders: 1 }] }
+    }
+    sinon.stub(processor, 'getDatabase').resolves({
+      ddo: { retrieve: sinon.stub().resolves(ddo) },
+      order: {
+        retrieve: sinon.stub().resolves(null),
+        create: sinon.stub().resolves(),
+        find: sinon.stub().resolves({ results: [], totalResults: 1 })
+      }
+    } as any)
+    const save = sinon.stub(processor as any, 'createOrUpdateDDO').resolves()
+    // the contract tells the NFT of the DDO as its NFT
+    const nft = AbiCoder.defaultAbiCoder().encode(['address'], [DDOExample.nftAddress])
+    const signer = { call: sinon.stub().resolves(nft) }
+    const contract = '0x3333333333333333333333333333333333333333'
+    await processor.processEvent(
+      { address: contract, transactionHash: '0xt' } as any,
+      137,
+      signer as any,
+      {} as any
+    )
+    expect(save.calledOnce).to.equal(true)
+    const { stats } = save.firstCall.args[0].getAssetFields().indexedMetadata
+    expect(stats).to.deep.equal([{ datatokenAddress, orders: 1 }])
   })
 })

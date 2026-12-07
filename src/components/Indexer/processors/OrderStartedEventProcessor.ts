@@ -68,15 +68,15 @@ export class OrderStartedEventProcessor extends BaseEventProcessor {
       )
       if (replayed && stat?.orders === orders) return ddo
 
-      if (
-        stat &&
+      // only the datatoken of the ordered service counts: any contract can emit the event
+      const ordered =
         ddoInstance
           .getDDOFields()
-          .services[serviceIndex].datatokenAddress?.toLowerCase() ===
-          event.address?.toLowerCase()
-      ) {
+          .services[serviceIndex]?.datatokenAddress?.toLowerCase() ===
+        event.address?.toLowerCase()
+      if (ordered && stat) {
         stat.orders = orders
-      } else if (!stat) {
+      } else if (ordered) {
         const existingStats = ddoInstance.getAssetFields().indexedMetadata.stats
         existingStats.push({
           datatokenAddress: event.address,

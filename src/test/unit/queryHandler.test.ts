@@ -5,7 +5,11 @@ import {
   QueryDdoStateHandler,
   QueryHandler
 } from '../../components/core/handler/queryHandler.js'
-import { ElasticsearchDdoDatabase } from '../../components/database/ElasticSearchDatabase.js'
+import {
+  ElasticsearchDdoDatabase,
+  ElasticsearchEscrowDatabase,
+  ElasticsearchOrderDatabase
+} from '../../components/database/ElasticSearchDatabase.js'
 import { DDO_FIELDS, assetConditions } from '../../components/database/assetQuery.js'
 import { EscrowEventsHandler } from '../../components/core/handler/escrowHandler.js'
 import { PROTOCOL_COMMANDS } from '../../utils/constants.js'
@@ -241,6 +245,18 @@ describe('Elasticsearch DDO store: one search over all DDO indices', () => {
     expect(error).to.be.instanceOf(Error)
     const groups = await ddoDb.groups(DDO_FIELDS.tags, [], 10, 'assets').catch((e) => e)
     expect(groups).to.be.instanceOf(Error)
+  })
+
+  it('the order and escrow stores also fail on a partial answer', async () => {
+    search.resolves({ _shards: { failed: 1 }, hits: { hits: [], total: { value: 0 } } })
+    const orders = new (ElasticsearchOrderDatabase as any)({ dbType: 'elasticsearch' })
+    const escrow = new (ElasticsearchEscrowDatabase as any)({ dbType: 'elasticsearch' })
+    for (const store of [orders, escrow]) sinon.stub(store, 'client').resolves({ search })
+    const page = { offset: 0, limit: 1 }
+    expect(await orders.find([], page).catch((e: Error) => e)).to.be.instanceOf(Error)
+    expect(await escrow.search([], [], page).catch((e: Error) => e)).to.be.instanceOf(
+      Error
+    )
   })
 
   it('scores the text search: the words go in must, the name and symbol have a boost', async () => {
