@@ -51,6 +51,40 @@ export class SqlIndexerDatabase extends AbstractIndexerDatabase {
     return this.create(network, lastIndexedBlock)
   }
 
+  // The subsidy sweep cursor is stored as an ordinary indexer row under a derived, non-numeric id
+  // (`subsidy-<chainId>`) in the SAME table — so it needs no schema change and never collides with
+  // a chain's own numeric-keyed row. Nothing iterates this table (only keyed reads), so the extra
+  // row is invisible to the rest of the indexer.
+  private subsidyId(network: number): string {
+    return `subsidy-${network}`
+  }
+
+  retrieveSubsidyCursor(network: number): Promise<number | null> {
+    return orNull(
+      `Error when reading the subsidy cursor of network ${network}`,
+      async () => {
+        const row = await this.db.get<{ lastIndexedBlock: number }>(
+          'SELECT "lastIndexedBlock" FROM indexer WHERE "id" = ?',
+          [this.subsidyId(network)]
+        )
+        return row ? row.lastIndexedBlock : null
+      }
+    )
+  }
+
+  async updateSubsidyCursor(network: number, lastIndexedBlock: number): Promise<void> {
+    await orNull(
+      `Error when writing the subsidy cursor of network ${network}`,
+      async (): Promise<void> => {
+        await this.db.run(
+          `INSERT INTO indexer ("id", "lastIndexedBlock") VALUES (?, ?)
+         ON CONFLICT ("id") DO UPDATE SET "lastIndexedBlock" = excluded."lastIndexedBlock"`,
+          [this.subsidyId(network), lastIndexedBlock]
+        )
+      }
+    )
+  }
+
   delete(network: number) {
     const id = network.toString()
     return orNull(

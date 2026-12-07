@@ -90,6 +90,12 @@ export abstract class AbstractIndexerDatabase extends AbstractDatabase {
   abstract retrieve(network: number): Promise<any>
   abstract update(network: number, lastIndexedBlock: number): Promise<any>
   abstract delete(network: number): Promise<any>
+  // The subsidy-provider sweep's own durable cursor for a chain, kept separately from the core
+  // `lastIndexedBlock` so a subsidy failure never advances/holds the core cursor. null = not yet
+  // stored. Persisting it lets the sweep resume across a restart instead of re-anchoring to the
+  // (already advanced) core cursor and skipping an un-swept range (see ChainIndexer.sweepSubsidyEvents).
+  abstract retrieveSubsidyCursor(network: number): Promise<number | null>
+  abstract updateSubsidyCursor(network: number, lastIndexedBlock: number): Promise<void>
 }
 
 export abstract class AbstractAccessListDatabase extends AbstractDatabase {

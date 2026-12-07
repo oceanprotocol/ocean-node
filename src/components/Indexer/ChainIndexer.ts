@@ -69,14 +69,14 @@ export class ChainIndexer {
   // but stalled, e.g. on a bad RPC, is never advertised. Reset to false at the top of each crawl
   // run, so a chain-indexer restart re-emits and re-advertises.
   private crawlingStarted: boolean = false
-  // Independent, in-memory sweep cursor for subsidy-provider events, decoupled from the durable
-  // core cursor (lastIndexedBlock). Each tick the subsidy sweep advances this toward the core
-  // cursor; on a failed subsidy getLogs or a failed subsidy write it is held back so the range is
-  // re-swept on a later tick instead of being skipped — WITHOUT holding core indexing (see
-  // sweepSubsidyEvents, and findings #2/#6). It is NOT persisted: it re-anchors to the core cursor
-  // at the start of each run, so a gap that coincides with a restart is not recovered here (the
-  // bounded discovery backfill in EscrowEventProcessor covers newly discovered providers; a
-  // durable subsidy cursor would be a follow-up). null = not yet anchored this run.
+  // Independent sweep cursor for subsidy-provider events, decoupled from the core cursor
+  // (lastIndexedBlock). Each tick the subsidy sweep advances this toward the core cursor; on a
+  // failed subsidy getLogs or a failed subsidy write it is held back so the range is re-swept on a
+  // later tick instead of being skipped — WITHOUT holding core indexing (see sweepSubsidyEvents,
+  // and findings #2/#6). It is DURABLE: persisted after each advance (indexer store, under a
+  // `subsidy-<chainId>` key) and reloaded on the first sweep of a run, so a range the sweep had not
+  // yet covered when the process stopped is resumed rather than skipped — closing the mid-chunk
+  // discovery gap across a restart. In memory it is null until the first sweep loads/anchors it.
   private subsidyCursor: number | null = null
 
   constructor(
@@ -318,7 +318,8 @@ export class ChainIndexer {
     let lockProcessing = false
     // Reset per run so a chain-indexer restart re-emits CRAWLING_STARTED and re-advertises.
     this.crawlingStarted = false
-    // Re-anchor the subsidy sweep cursor to the core resume point on each run (see field doc).
+    // Clear the in-memory subsidy cursor; the first sweep reloads it from the store (or anchors it
+    // to the core resume point) — see sweepSubsidyEvents.
     this.subsidyCursor = null
 
     while (!this.stopSignal) {
@@ -534,8 +535,14 @@ export class ChainIndexer {
     coreCursor: number
   ): Promise<void> {
     const chainId = this.blockchain.getSupportedChain()
-    // Anchor to the core resume point on the first sweep of the run (see field doc).
-    if (this.subsidyCursor === null) this.subsidyCursor = coreStartBlock
+    // First sweep of the run: resume from the DURABLE cursor if one is stored and still behind the
+    // core resume point (a previous run stopped before the sweep caught up — re-sweep that range,
+    // idempotently, rather than skip it). Otherwise anchor to the core resume point.
+    if (this.subsidyCursor === null) {
+      const persisted = await this.db.indexer.retrieveSubsidyCursor(chainId)
+      this.subsidyCursor =
+        persisted !== null && persisted < coreStartBlock ? persisted : coreStartBlock
+    }
     // Core did not advance, or the subsidy cursor has already caught up — nothing to do.
     if (this.subsidyCursor >= coreCursor) return
     // No providers known on this chain → keep the cursor in lockstep so a provider added later is
@@ -543,6 +550,7 @@ export class ChainIndexer {
     // and we never try a getLogs with an empty address set.
     if (getSubsidyAddressesForChain(chainId, this.config).length === 0) {
       this.subsidyCursor = coreCursor
+      await this.db.indexer.updateSubsidyCursor(chainId, coreCursor)
       return
     }
 
@@ -608,8 +616,12 @@ export class ChainIndexer {
       return
     }
 
-    // Whole span fetched and written (or idempotently skipped): advance the subsidy cursor.
+    // Whole span fetched and written (or idempotently skipped): advance the subsidy cursor and
+    // persist it, so a restart resumes here instead of re-anchoring to the core cursor and skipping
+    // this range. updateSubsidyCursor never throws (a persist failure just means the next run may
+    // re-sweep from the last persisted point — safe, since writes are idempotent).
     this.subsidyCursor = toBlock
+    await this.db.indexer.updateSubsidyCursor(chainId, toBlock)
   }
 
   /**
@@ -738,7 +750,14 @@ export class ChainIndexer {
     }
 
     // Re-anchor the subsidy sweep to the reset point too, so it re-sweeps the re-crawled range
-    // (idempotently) rather than staying ahead of the rewound core cursor.
+    // (idempotently) rather than staying ahead of the rewound core cursor. Persist the rewind so a
+    // crash right after the reindex does not reload a stale cursor that is ahead of the reset core
+    // cursor (which would skip the re-crawled range). Clear the in-memory value so the next sweep
+    // re-anchors from this point.
+    await this.db.indexer.updateSubsidyCursor(
+      this.blockchain.getSupportedChain(),
+      targetBlock
+    )
     this.subsidyCursor = null
 
     // Success — including when zero assets were deleted (res === 0).

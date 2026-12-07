@@ -235,6 +235,47 @@ export class ElasticsearchIndexerDatabase extends AbstractIndexerDatabase {
     }
   }
 
+  // The subsidy sweep cursor is stored as an ordinary indexer doc under a derived, non-numeric id
+  // (`subsidy-<chainId>`) in the SAME index — no mapping change, and it never collides with a
+  // chain's own numeric-string id. Nothing scans this index (only keyed gets), so the extra doc is
+  // invisible to the rest of the indexer.
+  private subsidyId(network: number): string {
+    return `subsidy-${network}`
+  }
+
+  async retrieveSubsidyCursor(network: number): Promise<number | null> {
+    try {
+      const client = await this.client()
+      const result = await client.get({ index: this.index, id: this.subsidyId(network) })
+      const block = (result._source as { lastIndexedBlock?: number })?.lastIndexedBlock
+      return typeof block === 'number' ? block : null
+    } catch (error) {
+      // 404 = not stored yet (normal). Any other error → null (a conservative anchor to the core
+      // cursor); it is logged so a persistent DB fault is visible.
+      if (isStatus(error, 404)) return null
+      DATABASE_LOGGER.error(
+        `Error when reading the subsidy cursor on network ${network}: ${error.message}`
+      )
+      return null
+    }
+  }
+
+  async updateSubsidyCursor(network: number, lastIndexedBlock: number): Promise<void> {
+    try {
+      const client = await this.client()
+      await client.index({
+        index: this.index,
+        id: this.subsidyId(network),
+        body: { lastIndexedBlock },
+        refresh: 'wait_for'
+      })
+    } catch (error) {
+      DATABASE_LOGGER.error(
+        `Error when writing the subsidy cursor on network ${network}: ${error.message}`
+      )
+    }
+  }
+
   async delete(network: number) {
     try {
       const client = await this.client()
