@@ -94,11 +94,12 @@ export abstract class BaseEventProcessor {
     return await OceanNode.getInstance().getDatabase()
   }
 
-  // the number of orders of a datatoken in the order store
-  protected async orderCount(datatokenAddress: string): Promise<number> {
+  // the number of orders of a datatoken of one DDO in the order store; the DID keeps
+  // apart two chains with the same datatoken address
+  protected async orderCount(did: string, datatokenAddress: string): Promise<number> {
     const { order } = await this.getDatabase()
     const { totalResults } = await order.find(
-      orderConditions({ datatokenAddresses: [datatokenAddress] }),
+      orderConditions({ dids: [did], datatokenAddresses: [datatokenAddress] }),
       { offset: 0, limit: 0 }
     )
     return totalResults
@@ -111,7 +112,7 @@ export abstract class BaseEventProcessor {
       const datatoken = stat.datatokenAddress.toLowerCase()
       if (counted.has(datatoken)) continue
       counted.add(datatoken)
-      stat.orders = await this.orderCount(stat.datatokenAddress)
+      stat.orders = await this.orderCount(ddo.getDid(), stat.datatokenAddress)
     }
   }
 

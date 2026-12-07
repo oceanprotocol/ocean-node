@@ -1,6 +1,5 @@
 import { Command, GetEscrowEventsCommand, RangeFilter } from '../../@types/commands.js'
 import { MAX_ESCROW_CLIENT_SCAN } from '../../utils/constants.js'
-import { DATABASE_LOGGER } from '../../utils/logging/common.js'
 import type {
   AbstractEscrowDatabase,
   Condition,
@@ -216,36 +215,39 @@ async function scanClientRanges(
   conditions: Condition[],
   sort: SortSpec[],
   clientRanges: Record<string, RangeFilter>
-): Promise<Record<string, any>[]> {
+): Promise<{ matched: Record<string, any>[]; complete: boolean }> {
   const { results, totalResults } = await store.search(conditions, sort, {
     offset: 0,
     limit: MAX_ESCROW_CLIENT_SCAN
   })
-  if (totalResults > MAX_ESCROW_CLIENT_SCAN) {
-    DATABASE_LOGGER.warn(
-      `Escrow events: the range scan stopped at ${MAX_ESCROW_CLIENT_SCAN} rows, so the ` +
-        `results and the total can be incomplete. Narrow the filter (e.g. chainId, ` +
-        `eventType or a block range).`
-    )
+  return {
+    matched: results.filter((record) => passesClientRanges(record, clientRanges)),
+    complete: totalResults <= MAX_ESCROW_CLIENT_SCAN
   }
-  return results.filter((record) => passesClientRanges(record, clientRanges))
 }
 
-// one page of the escrow events that match the filter, and their number
+// One page of the escrow events that match the filter, and their number. `complete` is
+// false when more events match the other filters than the amount range scan reads.
 export async function searchEscrowEvents(
   store: AbstractEscrowDatabase,
   filter: EscrowFilter,
   sort: SortSpec[],
   page: Page
-): Promise<Found> {
+): Promise<Found & { complete: boolean }> {
   const { nativeRanges, clientRanges } = splitRanges(filter.ranges)
   const conditions = [...equalityConditions(filter), ...escrowConditions(nativeRanges)]
   if (Object.keys(clientRanges).length === 0) {
-    return await store.search(conditions, sort, page)
+    return { ...(await store.search(conditions, sort, page)), complete: true }
   }
-  const matched = await scanClientRanges(store, conditions, sort, clientRanges)
+  const { matched, complete } = await scanClientRanges(
+    store,
+    conditions,
+    sort,
+    clientRanges
+  )
   return {
     results: matched.slice(page.offset, page.offset + page.limit),
-    totalResults: matched.length
+    totalResults: matched.length,
+    complete
   }
 }

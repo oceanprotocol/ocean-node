@@ -706,10 +706,16 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
   ): Promise<Group[]> {
     const client = await this.client()
     const orders = { sum: { field: DDO_FIELDS.orders[0] } }
+    // each aggregation keeps the top values of the rank
+    const order =
+      by === 'orders' ? { orders: 'desc' as const } : { _count: 'desc' as const }
     const aggs = Object.fromEntries(
       paths.map((path, i) => [
         `values${i}`,
-        { terms: { field: exact(path), size: MAX_RESULT_WINDOW }, aggs: { orders } }
+        {
+          terms: { field: exact(path), size: MAX_RESULT_WINDOW, order },
+          aggs: { orders }
+        }
       ])
     )
     const result = await client.search({
@@ -719,6 +725,8 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
       size: 0,
       aggs
     })
+    // a failed index must not give low counts
+    assertCompleteSearch(result, this.indices())
     const groups = new Map<string, Group>()
     for (const agg of Object.values(result.aggregations ?? {}) as any[]) {
       for (const bucket of agg.buckets ?? []) {

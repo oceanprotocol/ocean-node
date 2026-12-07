@@ -26,6 +26,7 @@ import {
   sortOf
 } from '../../database/assetQuery.js'
 import { searchEscrowEvents } from '../../database/escrowSearch.js'
+import { MAX_ESCROW_CLIENT_SCAN } from '../../../utils/constants.js'
 
 // the groups as the entries of an answer: the value under `name`, the assets under `countName`
 function entries(
@@ -73,12 +74,21 @@ export async function runQuery(
     }
     case 'escrowEvents': {
       const { by, order } = request.sort
-      return await searchEscrowEvents(
+      const { complete, ...found } = await searchEscrowEvents(
         database.escrow,
         request.filter,
         [{ paths: [by], order }],
         pageOf(request)
       )
+      // a total from part of the matches would look exact
+      if (!complete) {
+        throw new QueryError(
+          `More than ${MAX_ESCROW_CLIENT_SCAN} escrow events match the other filters, so the ` +
+            `node cannot check the amount range on all of them. Narrow the filter: chainId, ` +
+            `eventType or a block range.`
+        )
+      }
+      return found
     }
     default:
       return await database.ddo.find(

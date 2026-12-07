@@ -117,6 +117,22 @@ describe('Query handler', () => {
     expect(bad.status.httpStatus).to.equal(400)
   })
 
+  it('escrow events: more rows than the amount scan reads give 400, not a low total', async () => {
+    escrowSearch.resolves({ results: LOCKS, totalResults: 2001 })
+    const ranges = { amount: { min: '5' } }
+    const capped = await run({ type: 'escrowEvents', filter: { ranges } })
+    expect(capped.status.httpStatus).to.equal(400)
+    // the legacy command has no total: it keeps its capped answer
+    const response = await new EscrowEventsHandler(node).handle({
+      command: PROTOCOL_COMMANDS.GET_ESCROW_EVENTS,
+      ranges,
+      caller: '127.0.0.1'
+    } as any)
+    expect(response.status.httpStatus).to.equal(200)
+    const answer = JSON.parse(await streamToString(response.stream as Readable))
+    expect(answer).to.deep.equal([LOCKS[1], LOCKS[2]])
+  })
+
   it('the escrow events command answers an array, the newest block first', async () => {
     const response = await new EscrowEventsHandler(node).handle({
       command: PROTOCOL_COMMANDS.GET_ESCROW_EVENTS,
@@ -223,6 +239,8 @@ describe('Elasticsearch DDO store: one search over all DDO indices', () => {
     search.resolves({ _shards: { failed: 1 }, hits: { hits: [], total: { value: 0 } } })
     const error = await ddoDb.find([], [], { offset: 0, limit: 1 }).catch((e: Error) => e)
     expect(error).to.be.instanceOf(Error)
+    const groups = await ddoDb.groups(DDO_FIELDS.tags, [], 10, 'assets').catch((e) => e)
+    expect(groups).to.be.instanceOf(Error)
   })
 
   it('scores the text search: the words go in must, the name and symbol have a boost', async () => {
@@ -254,6 +272,9 @@ describe('Elasticsearch DDO store: one search over all DDO indices', () => {
       { value: 'ml', count: 1, orders: 9 },
       { value: 'weather', count: 3, orders: 7 }
     ])
+    // the values each aggregation keeps are the top of the same rank
+    const order = (call: number) => search.getCall(call).args[0].aggs.values0.terms.order
+    expect([order(0), order(1)]).to.deep.equal([{ _count: 'desc' }, { orders: 'desc' }])
   })
 
   it('logs an error for a DDO index that keeps the price as text', async () => {

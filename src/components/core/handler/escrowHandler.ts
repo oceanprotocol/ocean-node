@@ -7,7 +7,7 @@ import {
   validateCommandParameters
 } from '../../httpRoutes/validateCommands.js'
 import { CORE_LOGGER } from '../../../utils/logging/common.js'
-import { ESCROW_EVENTS } from '../../../utils/constants.js'
+import { ESCROW_EVENTS, MAX_ESCROW_CLIENT_SCAN } from '../../../utils/constants.js'
 import {
   escrowPage,
   searchEscrowEvents,
@@ -47,12 +47,19 @@ export class EscrowEventsHandler extends CommandHandler {
         }
       }
 
-      const { results } = await searchEscrowEvents(
+      const { results, complete } = await searchEscrowEvents(
         database.escrow,
         task,
         [{ paths: ['block'], order: 'desc' }],
         escrowPage(task.offset, task.size)
       )
+      if (!complete) {
+        CORE_LOGGER.warn(
+          `getEscrowEvents: the amount range scan stopped at ${MAX_ESCROW_CLIENT_SCAN} ` +
+            `rows, so the answer can be incomplete. Narrow the filter (chainId, eventType ` +
+            `or a block range).`
+        )
+      }
 
       return {
         stream: Readable.from(JSON.stringify(results)),

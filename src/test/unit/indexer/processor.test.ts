@@ -78,12 +78,13 @@ describe('Indexer processor: the order counts of new stats', () => {
   it('sets the count of each datatoken from the order store, on its first entry', async () => {
     const processor = new MetadataEventProcessor(8996, {} as OceanNodeConfig)
     const counts: Record<string, number> = { '0xaa': 3, '0xbb': 5 }
-    const find = sinon.stub().callsFake((conditions: any[]) =>
-      Promise.resolve({
+    const find = sinon.stub().callsFake((conditions: any[]) => {
+      const datatoken = conditions.find((c) => c.paths[0] === 'datatokenAddress')
+      return Promise.resolve({
         results: [],
-        totalResults: counts[conditions[0].anyOf[0].toLowerCase()]
+        totalResults: counts[datatoken.anyOf[0].toLowerCase()]
       })
-    )
+    })
     sinon.stub(processor, 'getDatabase').resolves({ order: { find } } as any)
     const stats = ['0xAA', '0xaa', '0xBB'].map((datatokenAddress) => ({
       datatokenAddress,
@@ -99,6 +100,11 @@ describe('Indexer processor: the order counts of new stats', () => {
       .indexedMetadata.stats.map((stat: any) => stat.orders)
     // a second entry of one datatoken (another exchange) keeps 0: the sum stays right
     expect(orders).to.deep.equal([3, 0, 5])
+    // the DID keeps apart two chains with the same datatoken address
+    expect(find.firstCall.args[0]).to.deep.include({
+      paths: ['did'],
+      anyOf: [ddo.getDid()]
+    })
     expect(find.firstCall.args[1]).to.deep.equal({ offset: 0, limit: 0 })
   })
 })

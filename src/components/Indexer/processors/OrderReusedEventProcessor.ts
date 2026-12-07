@@ -58,7 +58,7 @@ export class OrderReusedEventProcessor extends BaseEventProcessor {
           startOrderId
         )
       }
-      const orders = await this.orderCount(event.address)
+      const orders = await this.orderCount(did, event.address)
       const ddoInstance = DDOManager.getDDOClass(ddo)
       if (!ddoInstance.getAssetFields().indexedMetadata) {
         ddoInstance.updateFields({ indexedMetadata: {} })
@@ -74,10 +74,10 @@ export class OrderReusedEventProcessor extends BaseEventProcessor {
       )
       if (replayed && stat?.orders === orders) return ddo
 
-      if (stats.length !== 0) {
-        if (stat) stat.orders = orders
+      if (stat) {
+        stat.orders = orders
       } else {
-        INDEXER_LOGGER.debug(`[OrderReused] - No stats were found on the ddo`)
+        INDEXER_LOGGER.debug(`[OrderReused] - The DDO has no stats for this datatoken`)
         const serviceIdToFind = ddoInstance.getServiceByDatatoken(event.address)?.id
         if (!serviceIdToFind) {
           INDEXER_LOGGER.debug(

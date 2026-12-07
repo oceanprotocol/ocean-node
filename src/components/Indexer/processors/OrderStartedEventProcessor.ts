@@ -53,7 +53,7 @@ export class OrderStartedEventProcessor extends BaseEventProcessor {
           did
         )
       }
-      const orders = await this.orderCount(event.address)
+      const orders = await this.orderCount(did, event.address)
       if (!ddoInstance.getAssetFields().indexedMetadata) {
         ddoInstance.updateFields({ indexedMetadata: {} })
       }
@@ -76,7 +76,7 @@ export class OrderStartedEventProcessor extends BaseEventProcessor {
           event.address?.toLowerCase()
       ) {
         stat.orders = orders
-      } else if (stats.length === 0) {
+      } else if (!stat) {
         const existingStats = ddoInstance.getAssetFields().indexedMetadata.stats
         existingStats.push({
           datatokenAddress: event.address,

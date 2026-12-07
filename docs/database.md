@@ -173,8 +173,9 @@ with only `consumer` or `payer` gives the orders of all chains.
 
 `type: "escrowEvents"` searches the escrow events, with the filters of
 [getEscrowEvents](API.md#get-escrow-events). When `sort` is not set, the newest block comes
-first. With a range on an amount field, the node reads the first 2000 rows in the sort
-order, and `totalResults` counts only the matches in these rows.
+first. With a range on an amount field, the node checks the range on at most 2000 events
+that match the other filters. When more match, the query answers 400: narrow the filter with
+`chainId`, `eventType` or a `block` range.
 
 An address (owner, datatoken, NFT, consumer, payer) matches in any letter case. The databases
 differ in these points:
