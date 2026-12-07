@@ -354,4 +354,77 @@ describe('SubsidyEventProcessor — decode, mapping & characteristics', () => {
     expect(row.lastUpdatedBlock).to.equal(250)
     expect(row.mode).to.equal('prepaid')
   })
+
+  it('an older replayed event does not regress mode or move lastUpdatedBlock backward', async () => {
+    const { proc, failingProvider, getRow } = harness(PROVIDER)
+    // newer config first: mode PREPAID at block 250
+    await proc.processEvent(
+      makeLog(opfIface, 'SubsidyModeConfigSet', ['2'], {
+        address: PROVIDER,
+        block: 250
+      }) as any,
+      CHAIN,
+      {} as any,
+      failingProvider,
+      EVENTS.SUBSIDY
+    )
+    expect(getRow().mode).to.equal('prepaid')
+    expect(getRow().lastUpdatedBlock).to.equal(250)
+
+    // an OLDER replay (e.g. a manual reindexTx of a past tx): mode REFUND at block 100 must NOT win
+    await proc.processEvent(
+      makeLog(opfIface, 'SubsidyModeConfigSet', ['1'], {
+        address: PROVIDER,
+        block: 100
+      }) as any,
+      CHAIN,
+      {} as any,
+      failingProvider,
+      EVENTS.SUBSIDY
+    )
+    const row = getRow()
+    expect(row.mode, 'older mode must not overwrite the newer one').to.equal('prepaid')
+    expect(row.lastUpdatedBlock, 'watermark must not move backward').to.equal(250)
+  })
+
+  it('a failed characteristics write makes processEvent return false (sweep re-sweeps)', async () => {
+    const events: any[] = []
+    const proc = new SubsidyEventProcessor(CHAIN, {
+      subsidyProviders: { [String(CHAIN)]: [PROVIDER] }
+    } as any)
+    ;(proc as any).getDatabase = () =>
+      Promise.resolve({
+        // event write succeeds (authoritative row stored) ...
+        subsidyEvents: {
+          create: (r: any) => {
+            events.push(r)
+            return Promise.resolve(r)
+          }
+        },
+        // ... but the characteristics upsert fails (returns null)
+        subsidyProviders: {
+          retrieve: () => Promise.resolve(null),
+          upsert: () => Promise.resolve(null)
+        }
+      })
+    const failing = {
+      call: () => Promise.reject(new Error('no rpc in unit test'))
+    } as any
+
+    const res = await proc.processEvent(
+      makeLog(opfIface, 'TokenLimitsSet', [TOKEN_A, '1', '1', '1', '1', true], {
+        address: PROVIDER,
+        block: 10
+      }) as any,
+      CHAIN,
+      {} as any,
+      failing,
+      EVENTS.SUBSIDY
+    )
+    expect(res, 'a characteristics write failure must signal the sweep').to.equal(false)
+    expect(
+      events,
+      'the event row is still stored (re-sweep is idempotent)'
+    ).to.have.length(1)
+  })
 })

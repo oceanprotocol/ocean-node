@@ -218,21 +218,25 @@ export class SubsidyEventProcessor extends BaseEventProcessor {
         `[Subsidy] ${decoded.name} indexed for tx ${event.transactionHash} on chain ${chainId}`
       )
 
-      // Keep the provider's characteristics row current. This is best-effort and MUST NOT fail
-      // the chunk: a failed characteristics read is retried on the next event, while the event
-      // row above is the authoritative stored output.
-      try {
-        await this.upsertProviderCharacteristics(
-          chainId,
-          providerAddress,
-          decoded,
-          event.blockNumber,
-          provider
+      // Keep the provider's characteristics row current. A failure here returns false (rather than
+      // being silently dropped) so the ChainIndexer subsidy sweep holds its cursor and re-sweeps
+      // this range: the event row above is already stored and re-running is idempotent, so this
+      // recovers a failed TokenLimitsSet/TokenConfigSet (whose per-token config would otherwise be
+      // lost until the token's next config event). It holds ONLY the subsidy cursor, never the core
+      // cursor. upsertProviderCharacteristics never throws.
+      const charOk = await this.upsertProviderCharacteristics(
+        chainId,
+        providerAddress,
+        decoded,
+        event.blockNumber,
+        provider
+      )
+      if (!charOk) {
+        INDEXER_LOGGER.warn(
+          `[Subsidy] characteristics write failed for ${providerAddress} on chain ${chainId}; ` +
+            `holding the subsidy cursor to re-sweep ${record.id} (idempotent).`
         )
-      } catch (charErr) {
-        INDEXER_LOGGER.debug(
-          `[Subsidy] characteristics upsert failed for ${providerAddress} on chain ${chainId}: ${charErr?.message}`
-        )
+        return false
       }
 
       return result
@@ -258,6 +262,10 @@ export class SubsidyEventProcessor extends BaseEventProcessor {
    * kind/mode/version via eth_call (always-current snapshot of pre-existing state); every
    * config event then keeps the row current (no RPC). Per-token limits/credit from
    * TokenLimitsSet/TokenConfigSet are merged into `tokens`.
+   *
+   * Returns false (never throws) when the row could not be read or written, so the caller can hold
+   * the subsidy cursor and re-sweep (idempotently) — recovering a failed config write rather than
+   * dropping it.
    */
   private async upsertProviderCharacteristics(
     chainId: number,
@@ -265,16 +273,34 @@ export class SubsidyEventProcessor extends BaseEventProcessor {
     decoded: LogDescription,
     block: number,
     provider: FallbackProvider
-  ): Promise<void> {
+  ): Promise<boolean> {
     const db = await this.getDatabase()
-    if (!db.subsidyProviders) return
+    if (!db.subsidyProviders) return true // nothing to persist here; not a failure
+
     const id = `${chainId}-${address}`
-    const existing = ((await db.subsidyProviders.retrieve(id)) as SubsidyProvider) || null
+    let existing: SubsidyProvider | null
+    try {
+      existing = ((await db.subsidyProviders.retrieve(id)) as SubsidyProvider) || null
+    } catch (readErr) {
+      // A read failure must NOT overwrite the stored row with a reset (see the store's retrieve
+      // contract). Report failure so the sweep re-sweeps and retries, preserving the stored row.
+      INDEXER_LOGGER.debug(
+        `[Subsidy] characteristics read failed for ${address} on chain ${chainId}: ${readErr?.message}`
+      )
+      return false
+    }
 
     const row: SubsidyProvider = existing
       ? { ...existing }
       : { id, chainId, address, firstSeenBlock: block }
-    row.lastUpdatedBlock = block
+
+    // Ordering guard: config is time-varying, so an OLDER event (e.g. a manual reindexTx of a past
+    // tx, which reaches this via processReindexQueue) must NOT overwrite newer mode/token values
+    // nor move lastUpdatedBlock backward. `kind` is immutable per provider and `version` comes from
+    // a live eth_call, so both are always safe to fill. (A finer same-block, log-order tiebreak
+    // would need a stored logIndex; the forward crawl already applies same-block events in order.)
+    const priorBlock = existing?.lastUpdatedBlock ?? -1
+    const isCurrentOrNewer = block >= priorBlock
 
     // kind: ONLY from an implementation-UNIQUE event. A shared event (SubsidyLocked/Refunded/
     // ModeConfig/Withdraw) must NOT set kind — it would be wrong, since the OPF interface wins the
@@ -292,31 +318,38 @@ export class SubsidyEventProcessor extends BaseEventProcessor {
       seededNow = await this.seedFromChain(row, address, provider)
     }
 
-    // Keep mode current from the event stream (authoritative over a stale seed).
-    if (decoded.name === 'SubsidyModeConfigSet') {
-      const mode = this.modeFromUint(Number(decoded.args.mode))
-      if (mode) row.mode = mode
+    if (isCurrentOrNewer) {
+      // Keep mode current from the event stream (authoritative over a stale seed).
+      if (decoded.name === 'SubsidyModeConfigSet') {
+        const mode = this.modeFromUint(Number(decoded.args.mode))
+        if (mode) row.mode = mode
+      }
+
+      // Merge per-token config (array keyed by token address; same token overwrites, new appends).
+      if (decoded.name === 'TokenLimitsSet' || decoded.name === 'TokenConfigSet') {
+        const token = addr(decoded.args.token)
+        const cfg: SubsidyTokenConfig = { token }
+        cfg.pctBps = num(decoded.args.pctBps)
+        cfg.enabled = Boolean(decoded.args.enabled)
+        if (decoded.name === 'TokenLimitsSet') {
+          cfg.daily = num(decoded.args.daily)
+          cfg.weekly = num(decoded.args.weekly)
+          cfg.monthly = num(decoded.args.monthly)
+        } else {
+          cfg.defaultCredit = num(decoded.args.defaultCredit)
+        }
+        const others = (row.tokens || []).filter((t) => t.token !== token)
+        row.tokens = [...others, cfg]
+      }
     }
 
-    // Merge per-token config (array keyed by token address; same token overwrites, new appends).
-    if (decoded.name === 'TokenLimitsSet' || decoded.name === 'TokenConfigSet') {
-      const token = addr(decoded.args.token)
-      const cfg: SubsidyTokenConfig = { token }
-      cfg.pctBps = num(decoded.args.pctBps)
-      cfg.enabled = Boolean(decoded.args.enabled)
-      if (decoded.name === 'TokenLimitsSet') {
-        cfg.daily = num(decoded.args.daily)
-        cfg.weekly = num(decoded.args.weekly)
-        cfg.monthly = num(decoded.args.monthly)
-      } else {
-        cfg.defaultCredit = num(decoded.args.defaultCredit)
-      }
-      const others = (row.tokens || []).filter((t) => t.token !== token)
-      row.tokens = [...others, cfg]
-    }
+    // Never move the watermark backward (an older replay keeps the newer block).
+    row.lastUpdatedBlock = existing ? Math.max(block, priorBlock) : block
 
     const upserted = await db.subsidyProviders.upsert(row)
-    if (seededNow && upserted) SubsidyEventProcessor.seededProviders.add(id)
+    if (!upserted) return false
+    if (seededNow) SubsidyEventProcessor.seededProviders.add(id)
+    return true
   }
 
   // Implementation-specific events uniquely identify the provider kind; shared events do not.

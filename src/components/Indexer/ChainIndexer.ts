@@ -351,6 +351,11 @@ export class ChainIndexer {
             `Indexing network '${this.rpcDetails.network}', Last indexed block: ${lastIndexedBlock}, Start block: ${startBlock}, Network height: ${networkHeight}`
           )
 
+          // The block the subsidy sweep may advance to this tick: the newly confirmed core cursor
+          // after a successful chunk, otherwise the current core cursor (startBlock) — so it never
+          // sweeps past confirmed core blocks, and still retries a held range on an idle tick.
+          let subsidyTarget = startBlock
+
           if (networkHeight > startBlock) {
             // Emit one-shot event (once per crawl run) when crawling actually starts
             if (!this.crawlingStarted) {
@@ -450,19 +455,20 @@ export class ChainIndexer {
               await sleep(interval)
             }
 
-            // Independent subsidy sweep over the blocks the core just confirmed. Isolated from the
-            // core cursor: a subsidy failure holds only the subsidy cursor and is retried, never
-            // the core range. Skipped when the core chunk itself failed (nothing new confirmed).
-            if (!iterationFailed) {
-              await this.sweepSubsidyEvents(
-                signer,
-                provider,
-                startBlock,
-                startBlock + blocksToProcess
-              )
-            }
+            // Only a successful core chunk confirms new blocks the subsidy sweep may advance over.
+            if (!iterationFailed) subsidyTarget = startBlock + blocksToProcess
           } else {
             await sleep(interval)
+          }
+
+          // Independent subsidy sweep — runs EVERY tick, including idle ticks when the chain is
+          // caught up (subsidyTarget === startBlock), so a range held back by an earlier subsidy
+          // getLogs/write failure is retried as soon as the DB/RPC recovers, not only when a fresh
+          // core chunk arrives. Isolated from the core cursor: a subsidy failure holds only the
+          // subsidy cursor, never the core range. A stop surfaces as IndexerStoppedError, handled
+          // by the outer catch below.
+          if (!this.stopSignal) {
+            await this.sweepSubsidyEvents(signer, provider, startBlock, subsidyTarget)
           }
 
           // Process reindex queue. NOT raced: it writes to the DB and emits queue-pop events, so it
