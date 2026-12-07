@@ -261,7 +261,9 @@ export class ElasticsearchIndexerDatabase extends AbstractIndexerDatabase {
     }
   }
 
-  async updateSubsidyCursor(network: number, lastIndexedBlock: number): Promise<void> {
+  // Returns true only when the write persisted, so the caller can establish the baseline before
+  // advancing and not adopt it in memory when it did not store (the write error is swallowed here).
+  async updateSubsidyCursor(network: number, lastIndexedBlock: number): Promise<boolean> {
     try {
       const client = await this.client()
       await client.index({
@@ -270,10 +272,12 @@ export class ElasticsearchIndexerDatabase extends AbstractIndexerDatabase {
         body: { lastIndexedBlock },
         refresh: 'wait_for'
       })
+      return true
     } catch (error) {
       DATABASE_LOGGER.error(
         `Error when writing the subsidy cursor on network ${network}: ${error.message}`
       )
+      return false
     }
   }
 

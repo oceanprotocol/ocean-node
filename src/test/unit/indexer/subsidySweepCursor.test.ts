@@ -1,0 +1,110 @@
+import { expect } from 'chai'
+import EventEmitter from 'node:events'
+import { ChainIndexer } from '../../../components/Indexer/ChainIndexer.js'
+
+// A chainId NOT present in the ocean-contracts address book, so only config-supplied subsidy
+// providers apply (keeps the test deterministic — no address-book providers leak in).
+const CHAIN = 999999999
+const PROVIDER = '0x00000000000000000000000000000000deadbeef'
+
+// Build a ChainIndexer wired with only the collaborators loadOrInitSubsidyCursor/sweepSubsidyEvents
+// touch: a mock indexer store (records updateSubsidyCursor calls, returns a chosen stored cursor and
+// a chosen persist outcome) and a provider whose getLogs behaviour the test controls. Both private
+// methods are invoked via `as any` (the pattern other indexer unit tests use).
+function makeIndexer(opts: {
+  getLogs: (filter: any) => Promise<any[]>
+  storedCursor: number | null
+  persistOk?: boolean
+}) {
+  const updates: Array<{ chainId: number; block: number }> = []
+  const db = {
+    indexer: {
+      retrieveSubsidyCursor: (_chainId: number) => Promise.resolve(opts.storedCursor),
+      updateSubsidyCursor: (chainId: number, block: number) => {
+        updates.push({ chainId, block })
+        return Promise.resolve(opts.persistOk !== false)
+      }
+    }
+  } as any
+  const blockchain = { getSupportedChain: () => CHAIN } as any
+  const rpcDetails = { chunkSize: 100 } as any
+  const config = { subsidyProviders: { [String(CHAIN)]: [PROVIDER] } } as any
+  const indexer = new ChainIndexer(blockchain, rpcDetails, new EventEmitter(), db, config)
+  const provider = { getLogs: opts.getLogs } as any
+  const loadOrInit = (coreStartBlock: number): Promise<void> =>
+    (indexer as any).loadOrInitSubsidyCursor(coreStartBlock)
+  const sweep = (coreCursor: number): Promise<void> =>
+    (indexer as any).sweepSubsidyEvents({} as any, provider, coreCursor)
+  const cursor = (): number | null => (indexer as any).subsidyCursor
+  return { loadOrInit, sweep, cursor, updates }
+}
+
+describe('ChainIndexer subsidy sweep — durable cursor restart', () => {
+  it('persists the baseline BEFORE the core cursor advances, so a failure then restart re-sweeps the range', async () => {
+    // First run: nothing stored yet; the first subsidy getLogs FAILS (e.g. ES index error).
+    const run1Filters: any[] = []
+    const run1 = makeIndexer({
+      storedCursor: null,
+      getLogs: (f) => {
+        run1Filters.push(f)
+        return Promise.reject(new Error('es index error'))
+      }
+    })
+    // loadOrInit runs BEFORE the core cursor advances (coreStartBlock = pre-chunk resume = 100).
+    await run1.loadOrInit(100)
+    // The resume baseline (100) was persisted immediately, before any sweep.
+    expect(run1.updates).to.deep.equal([{ chainId: CHAIN, block: 100 }])
+    expect(run1.cursor()).to.equal(100)
+
+    // Core advances to 150 this tick; the sweep then fails on getLogs and does NOT advance.
+    await run1.sweep(150)
+    expect(run1Filters.length, 'the subsidy getLogs was attempted').to.equal(1)
+    expect(run1.updates, 'the sweep did not advance past the baseline').to.deep.equal([
+      { chainId: CHAIN, block: 100 }
+    ])
+
+    // "Restart": the core cursor is now 150 (advanced + persisted), and the subsidy baseline 100 is
+    // stored. A fresh ChainIndexer (in-memory cursor null) must resume from the stored baseline,
+    // NOT re-anchor to the advanced core cursor (which would skip blocks 101-150).
+    const run2Filters: any[] = []
+    const run2 = makeIndexer({
+      storedCursor: 100,
+      getLogs: (f) => {
+        run2Filters.push(f)
+        return Promise.resolve([]) // recovered; no subsidy logs in the range
+      }
+    })
+    await run2.loadOrInit(150)
+    expect(
+      run2.cursor(),
+      'resumes from the stored baseline, not the advanced core cursor'
+    ).to.equal(100)
+    await run2.sweep(200)
+    expect(run2Filters.length).to.equal(1)
+    expect(
+      run2Filters[0].fromBlock,
+      'resumes from the persisted baseline (101), not the advanced core cursor (151)'
+    ).to.equal(101)
+  })
+
+  it('does not adopt the baseline in memory when the persist write fails (swallowed error)', async () => {
+    const filters: any[] = []
+    const run = makeIndexer({
+      storedCursor: null,
+      persistOk: false, // the baseline write is swallowed by the backend
+      getLogs: (f) => {
+        filters.push(f)
+        return Promise.resolve([])
+      }
+    })
+    await run.loadOrInit(100)
+    // Write was attempted but failed → the cursor stays null (so the next tick retries) rather than
+    // appearing established while nothing was stored.
+    expect(run.updates).to.deep.equal([{ chainId: CHAIN, block: 100 }])
+    expect(run.cursor(), 'cursor stays unset on a failed baseline write').to.equal(null)
+
+    // The sweep then no-ops (no getLogs) because the cursor is still unset.
+    await run.sweep(150)
+    expect(filters.length, 'sweep skips while the baseline is unpersisted').to.equal(0)
+  })
+})

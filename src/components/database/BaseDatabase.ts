@@ -95,7 +95,12 @@ export abstract class AbstractIndexerDatabase extends AbstractDatabase {
   // stored. Persisting it lets the sweep resume across a restart instead of re-anchoring to the
   // (already advanced) core cursor and skipping an un-swept range (see ChainIndexer.sweepSubsidyEvents).
   abstract retrieveSubsidyCursor(network: number): Promise<number | null>
-  abstract updateSubsidyCursor(network: number, lastIndexedBlock: number): Promise<void>
+  // Returns true only when the write actually persisted, so the caller can establish a durable
+  // baseline before advancing and not adopt it in memory on a swallowed write failure.
+  abstract updateSubsidyCursor(
+    network: number,
+    lastIndexedBlock: number
+  ): Promise<boolean>
 }
 
 export abstract class AbstractAccessListDatabase extends AbstractDatabase {

@@ -71,17 +71,21 @@ export class SqlIndexerDatabase extends AbstractIndexerDatabase {
     return row ? row.lastIndexedBlock : null
   }
 
-  async updateSubsidyCursor(network: number, lastIndexedBlock: number): Promise<void> {
-    await orNull(
+  // Returns true only when the write persisted (orNull returns null on a swallowed DB error), so the
+  // caller can establish the baseline before advancing and not adopt it in memory when it did not store.
+  async updateSubsidyCursor(network: number, lastIndexedBlock: number): Promise<boolean> {
+    const result = await orNull(
       `Error when writing the subsidy cursor of network ${network}`,
-      async (): Promise<void> => {
+      async (): Promise<boolean> => {
         await this.db.run(
           `INSERT INTO indexer ("id", "lastIndexedBlock") VALUES (?, ?)
          ON CONFLICT ("id") DO UPDATE SET "lastIndexedBlock" = excluded."lastIndexedBlock"`,
           [this.subsidyId(network), lastIndexedBlock]
         )
+        return true
       }
     )
+    return result === true
   }
 
   delete(network: number) {
