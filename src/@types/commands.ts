@@ -149,6 +149,38 @@ export interface GetEscrowEventsCommand extends Command {
   offset?: number
   size?: number
 }
+
+export interface GetSubsidyEventsCommand extends Command {
+  chainId?: number
+  eventType?: string
+  // the subsidy-provider contract address that emitted the event
+  provider?: string
+  payer?: string
+  // filter on the event's `node` field (node/payee address). NOT named `node`: the base
+  // `Command.node` is the destination peerId used for P2P/directCommand routing, so a `node`
+  // filter here would be consumed as a routing target instead of reaching the handler.
+  nodeAddress?: string
+  token?: string
+  lockId?: string
+  txId?: string
+  // range filters keyed by record field, e.g. { block: { min, max }, amount: { min } }
+  ranges?: Record<string, RangeFilter>
+  offset?: number
+  size?: number
+}
+
+export interface GetSubsidyProvidersCommand extends Command {
+  chainId?: number
+  // the subsidy-provider contract address
+  address?: string
+  // 'both' | 'refund' | 'prepaid'
+  mode?: string
+  // 'rolling-window' | 'one-time'
+  kind?: string
+  offset?: number
+  size?: number
+}
+
 export interface ReindexCommand extends Command {
   txId: string
   chainId: number

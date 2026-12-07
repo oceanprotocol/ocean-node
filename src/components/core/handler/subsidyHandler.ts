@@ -1,0 +1,190 @@
+import { CommandHandler } from './handler.js'
+import {
+  GetSubsidyEventsCommand,
+  GetSubsidyProvidersCommand
+} from '../../../@types/commands.js'
+import { P2PCommandResponse } from '../../../@types/OceanNode.js'
+import { Readable } from 'stream'
+import {
+  ValidateParams,
+  validateCommandParameters
+} from '../../httpRoutes/validateCommands.js'
+import { CORE_LOGGER } from '../../../utils/logging/common.js'
+import { SUBSIDY_EVENT_NAMES } from '../../../utils/constants.js'
+import { SubsidyKind, SubsidyMode } from '../../../@types/Subsidy.js'
+import {
+  validateEscrowRanges,
+  splitRanges,
+  searchWithClientRanges
+} from '../../database/escrowSearch.js'
+
+const VALID_MODES: SubsidyMode[] = ['both', 'refund', 'prepaid']
+const VALID_KINDS: SubsidyKind[] = ['rolling-window', 'one-time']
+
+// getSubsidyEvents — query the indexed subsidy-provider EVENTS. Mirrors getEscrowEvents (same
+// native/client range handling); public read on both HTTP and P2P.
+export class SubsidyEventsHandler extends CommandHandler {
+  validate(command: GetSubsidyEventsCommand): ValidateParams {
+    if (command.eventType && !SUBSIDY_EVENT_NAMES.includes(command.eventType)) {
+      return {
+        valid: false,
+        status: 400,
+        reason: `eventType must be one of: ${SUBSIDY_EVENT_NAMES.join(', ')}`
+      }
+    }
+    const rangeCheck = validateEscrowRanges(command.ranges)
+    if (!rangeCheck.valid) {
+      return { valid: false, status: 400, reason: rangeCheck.reason }
+    }
+    // Public read: no auth gate (same policy as getEscrowEvents).
+    return validateCommandParameters(command, [])
+  }
+
+  async handle(task: GetSubsidyEventsCommand): Promise<P2PCommandResponse> {
+    const validationResponse = await this.verifyParamsAndRateLimits(task)
+    if (this.shouldDenyTaskHandling(validationResponse)) {
+      return validationResponse
+    }
+    try {
+      const database = await this.getOceanNode().getDatabase()
+      if (!database || !database.subsidyEvents) {
+        CORE_LOGGER.debug('Subsidy events database is not available')
+        return {
+          stream: null,
+          status: { httpStatus: 503, error: 'Subsidy events database is not available' }
+        }
+      }
+
+      const { nativeRanges, clientRanges } = splitRanges(task.ranges)
+
+      const filters: Record<string, any> = {
+        chainId: task.chainId,
+        eventType: task.eventType,
+        provider:
+          typeof task.provider === 'string' ? task.provider.toLowerCase() : undefined,
+        payer: typeof task.payer === 'string' ? task.payer.toLowerCase() : undefined,
+        node:
+          typeof task.nodeAddress === 'string'
+            ? task.nodeAddress.toLowerCase()
+            : undefined,
+        token: typeof task.token === 'string' ? task.token.toLowerCase() : undefined,
+        lockId: typeof task.lockId === 'string' ? task.lockId : undefined,
+        txHash: typeof task.txId === 'string' ? task.txId.toLowerCase() : undefined
+      }
+      for (const [field, range] of Object.entries(nativeRanges)) {
+        const existing = filters[field]
+        filters[field] =
+          existing !== undefined && existing !== null && existing !== ''
+            ? [existing, range]
+            : range
+      }
+
+      const result =
+        Object.keys(clientRanges).length === 0
+          ? await database.subsidyEvents.search(filters, task.offset, task.size)
+          : await searchWithClientRanges(
+              (f, from, size) => database.subsidyEvents.search(f, from, size),
+              filters,
+              clientRanges,
+              task.offset,
+              task.size,
+              'getSubsidyEvents'
+            )
+
+      // null = the backend query failed (both stores return null on error, [] on no match).
+      // Surfacing it as 200 [] would hide an outage and look like "no events"; report it.
+      if (result === null) {
+        return {
+          stream: null,
+          status: { httpStatus: 503, error: 'Subsidy events query failed' }
+        }
+      }
+
+      return {
+        stream: Readable.from(JSON.stringify(result)),
+        status: { httpStatus: 200 }
+      }
+    } catch (error) {
+      CORE_LOGGER.error(`Error in SubsidyEventsHandler: ${error.message}`)
+      return {
+        stream: null,
+        status: { httpStatus: 500, error: 'Unknown error: ' + error.message }
+      }
+    }
+  }
+}
+
+// getSubsidyProviders — query the subsidy-provider CHARACTERISTICS registry. Lets a client ask
+// e.g. "which prepaid daily-limit providers does this node know on chain X". Public read.
+export class SubsidyProvidersHandler extends CommandHandler {
+  validate(command: GetSubsidyProvidersCommand): ValidateParams {
+    if (command.mode && !VALID_MODES.includes(command.mode as SubsidyMode)) {
+      return {
+        valid: false,
+        status: 400,
+        reason: `mode must be one of: ${VALID_MODES.join(', ')}`
+      }
+    }
+    if (command.kind && !VALID_KINDS.includes(command.kind as SubsidyKind)) {
+      return {
+        valid: false,
+        status: 400,
+        reason: `kind must be one of: ${VALID_KINDS.join(', ')}`
+      }
+    }
+    return validateCommandParameters(command, [])
+  }
+
+  async handle(task: GetSubsidyProvidersCommand): Promise<P2PCommandResponse> {
+    const validationResponse = await this.verifyParamsAndRateLimits(task)
+    if (this.shouldDenyTaskHandling(validationResponse)) {
+      return validationResponse
+    }
+    try {
+      const database = await this.getOceanNode().getDatabase()
+      if (!database || !database.subsidyProviders) {
+        CORE_LOGGER.debug('Subsidy providers database is not available')
+        return {
+          stream: null,
+          status: {
+            httpStatus: 503,
+            error: 'Subsidy providers database is not available'
+          }
+        }
+      }
+
+      const filters: Record<string, any> = {
+        chainId: task.chainId,
+        address:
+          typeof task.address === 'string' ? task.address.toLowerCase() : undefined,
+        mode: task.mode,
+        kind: task.kind
+      }
+
+      const result = await database.subsidyProviders.search(
+        filters,
+        task.offset,
+        task.size
+      )
+
+      // null = backend query failed (vs [] = no match). Don't pass an outage off as "no providers".
+      if (result === null) {
+        return {
+          stream: null,
+          status: { httpStatus: 503, error: 'Subsidy providers query failed' }
+        }
+      }
+
+      return {
+        stream: Readable.from(JSON.stringify(result)),
+        status: { httpStatus: 200 }
+      }
+    } catch (error) {
+      CORE_LOGGER.error(`Error in SubsidyProvidersHandler: ${error.message}`)
+      return {
+        stream: null,
+        status: { httpStatus: 500, error: 'Unknown error: ' + error.message }
+      }
+    }
+  }
+}

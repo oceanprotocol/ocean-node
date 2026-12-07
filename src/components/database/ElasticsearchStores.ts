@@ -7,6 +7,8 @@ import {
   ElasticsearchDdoDatabase,
   ElasticsearchDdoStateDatabase,
   ElasticsearchEscrowDatabase,
+  ElasticsearchSubsidyEventDatabase,
+  ElasticsearchSubsidyProviderDatabase,
   ElasticsearchIndexerDatabase,
   ElasticsearchLogDatabase,
   ElasticsearchNonceDatabase,
@@ -35,6 +37,8 @@ export async function createElasticsearchStores(
     order: await ElasticsearchOrderDatabase.create(config),
     ddoState: await ElasticsearchDdoStateDatabase.create(config),
     accessList: await ElasticsearchAccessListDatabase.create(config),
-    escrow: await ElasticsearchEscrowDatabase.create(config)
+    escrow: await ElasticsearchEscrowDatabase.create(config),
+    subsidyEvents: await ElasticsearchSubsidyEventDatabase.create(config),
+    subsidyProviders: await ElasticsearchSubsidyProviderDatabase.create(config)
   }
 }

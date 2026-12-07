@@ -4,6 +4,8 @@ import {
   AbstractDdoDatabase,
   AbstractDdoStateDatabase,
   AbstractEscrowDatabase,
+  AbstractSubsidyEventDatabase,
+  AbstractSubsidyProviderDatabase,
   AbstractIndexerDatabase,
   AbstractLogDatabase,
   AbstractNonceDatabase,
@@ -21,6 +23,7 @@ import { DDO_FIELDS } from './assetQuery.js'
 import { esQuery, esSort, totalOf } from './esConditions.js'
 import { AccessListUser } from '../../@types/AccessList.js'
 import { EscrowEvent } from '../../@types/Escrow.js'
+import { SubsidyEvent, SubsidyProvider } from '../../@types/Subsidy.js'
 import { buildElasticQuery, escrowPage } from './escrowSearch.js'
 import {
   createElasticsearchClientWithRetry,
@@ -602,6 +605,184 @@ export class ElasticsearchEscrowDatabase extends AbstractEscrowDatabase {
       return { id }
     } catch (error) {
       const errorMsg = `Error when deleting escrow event ${id}: ` + error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+}
+
+export class ElasticsearchSubsidyEventDatabase extends AbstractSubsidyEventDatabase {
+  private readonly index = elasticSchemas.subsidyEventSchema.index
+
+  private constructor(config: OceanNodeDBConfig) {
+    super(config)
+  }
+
+  static async create(
+    config: OceanNodeDBConfig
+  ): Promise<ElasticsearchSubsidyEventDatabase> {
+    await ensureIndex(config, elasticSchemas.subsidyEventSchema)
+    return new ElasticsearchSubsidyEventDatabase(config)
+  }
+
+  private client(): Promise<Client> {
+    return createElasticsearchClientWithRetry(this.config)
+  }
+
+  async create(event: SubsidyEvent) {
+    try {
+      const client = await this.client()
+      await client.index({
+        index: this.index,
+        id: event.id,
+        body: event
+      })
+      return event
+    } catch (error) {
+      const errorMsg = `Error when creating subsidy event ${event.id}: ` + error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+
+  async retrieve(id: string) {
+    try {
+      const client = await this.client()
+      const result = await client.get({
+        index: this.index,
+        id
+      })
+      return normalizeDocumentId(result._source, result._id)
+    } catch (error) {
+      const errorMsg = `Error when retrieving subsidy event ${id}: ` + error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+
+  async search(filters: Record<string, any>, offset?: number, size?: number) {
+    try {
+      const client = await this.client()
+      const { from, limit } = escrowPage(offset, size)
+      const query = buildElasticQuery(filters)
+      const searchParams = {
+        index: this.index,
+        body: { query, from, size: limit }
+      }
+      const result = await client.search(searchParams)
+      return result.hits.hits.map((hit: any) => normalizeDocumentId(hit._source, hit._id))
+    } catch (error) {
+      const errorMsg =
+        `Error when searching subsidy events (filters ${safeStringify(filters, { maxLength: 200 })}): ` +
+        error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+
+  async delete(id: string) {
+    try {
+      const client = await this.client()
+      await client.delete({
+        index: this.index,
+        id
+      })
+      return { id }
+    } catch (error) {
+      const errorMsg = `Error when deleting subsidy event ${id}: ` + error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+}
+
+export class ElasticsearchSubsidyProviderDatabase extends AbstractSubsidyProviderDatabase {
+  private readonly index = elasticSchemas.subsidyProviderSchema.index
+
+  private constructor(config: OceanNodeDBConfig) {
+    super(config)
+  }
+
+  static async create(
+    config: OceanNodeDBConfig
+  ): Promise<ElasticsearchSubsidyProviderDatabase> {
+    await ensureIndex(config, elasticSchemas.subsidyProviderSchema)
+    return new ElasticsearchSubsidyProviderDatabase(config)
+  }
+
+  private client(): Promise<Client> {
+    return createElasticsearchClientWithRetry(this.config)
+  }
+
+  // ES `index` by id creates or overwrites → upsert semantics (the processor merges first).
+  async upsert(providerRow: SubsidyProvider) {
+    try {
+      const client = await this.client()
+      await client.index({
+        index: this.index,
+        id: providerRow.id,
+        body: providerRow
+      })
+      return providerRow
+    } catch (error) {
+      const errorMsg =
+        `Error when upserting subsidy provider ${providerRow.id}: ` + error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+
+  async retrieve(id: string) {
+    try {
+      const client = await this.client()
+      const result = await client.get({
+        index: this.index,
+        id
+      })
+      return normalizeDocumentId(result._source, result._id)
+    } catch (error) {
+      // A 404 is the normal first-sight case: no row yet → null. Any OTHER error (transport /
+      // cluster) must NOT look like "no row": the processor merges onto the retrieved row and
+      // upserts, so a false null here would overwrite the stored characteristics with a reset
+      // row. Throw so the caller (best-effort) skips the upsert and preserves the stored row.
+      if (isStatus(error, 404)) return null
+      DATABASE_LOGGER.error(
+        `Error when retrieving subsidy provider ${id}: ` + error.message
+      )
+      throw error
+    }
+  }
+
+  async search(filters: Record<string, any>, offset?: number, size?: number) {
+    try {
+      const client = await this.client()
+      const { from, limit } = escrowPage(offset, size)
+      const query = buildElasticQuery(filters)
+      const searchParams = {
+        index: this.index,
+        body: { query, from, size: limit }
+      }
+      const result = await client.search(searchParams)
+      return result.hits.hits.map((hit: any) => normalizeDocumentId(hit._source, hit._id))
+    } catch (error) {
+      const errorMsg =
+        `Error when searching subsidy providers (filters ${safeStringify(filters, { maxLength: 200 })}): ` +
+        error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+
+  async delete(id: string) {
+    try {
+      const client = await this.client()
+      await client.delete({
+        index: this.index,
+        id
+      })
+      return { id }
+    } catch (error) {
+      const errorMsg = `Error when deleting subsidy provider ${id}: ` + error.message
       DATABASE_LOGGER.error(errorMsg)
       return null
     }

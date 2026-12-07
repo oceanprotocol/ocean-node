@@ -6,7 +6,10 @@ import { isDefined, sleep } from '../../utils/util.js'
 import { EVENTS, INDEXER_CRAWLING_EVENTS } from '../../utils/index.js'
 import { INDEXER_LOGGER } from '../../utils/logging/common.js'
 import { errorSummary } from '../../utils/logging/redact.js'
-import { DEVELOPMENT_CHAIN_ID } from '../../utils/address.js'
+import {
+  DEVELOPMENT_CHAIN_ID,
+  addDiscoveredSubsidyProvider
+} from '../../utils/address.js'
 import { processBlocks, processChunkLogs } from './processor.js'
 import { Blockchain } from '../../utils/blockchain.js'
 import {
@@ -201,7 +204,51 @@ export class ChainIndexer {
   /**
    * Main indexing loop - runs continuously until stopped
    */
+  // Re-seed the in-memory discovered-subsidy-provider set from the durable `subsidy_providers`
+  // collection before crawling. The discovered set is process-local and forward-only, so without
+  // this a provider learned via discovery in a previous run (and not in config / the address book)
+  // would be dropped on restart until another escrow event names it again. The collection is the
+  // durable record of every provider that has emitted a subsidy event, so hydrating from it keeps
+  // the forward crawl address-filtering for those providers immediately. Best-effort.
+  private async hydrateDiscoveredSubsidyProviders(): Promise<void> {
+    const chainId = this.blockchain.getSupportedChain()
+    try {
+      if (!this.db?.subsidyProviders) return
+      // The store caps a single search page (escrowPage ≤ 250), so a chain with more providers
+      // than one page would be only partially hydrated. Page through until a short/empty page.
+      const pageSize = 250
+      let offset = 0
+      let count = 0
+      for (;;) {
+        // Don't keep working (or populate the registry) once a stop has been requested.
+        if (this.stopSignal) return
+        const rows = await this.db.subsidyProviders.search({ chainId }, offset, pageSize)
+        if (this.stopSignal) return
+        if (!rows || rows.length === 0) break
+        for (const row of rows) {
+          if (row?.address) {
+            addDiscoveredSubsidyProvider(chainId, String(row.address))
+            count++
+          }
+        }
+        if (rows.length < pageSize) break
+        offset += pageSize
+      }
+      if (count > 0) {
+        INDEXER_LOGGER.debug(
+          `Chain ${chainId}: hydrated ${count} subsidy provider(s) from subsidy_providers`
+        )
+      }
+    } catch (err) {
+      INDEXER_LOGGER.debug(
+        `Chain ${chainId}: could not hydrate discovered subsidy providers: ${errorSummary(err)}`
+      )
+    }
+  }
+
   private async indexLoop(): Promise<void> {
+    await this.hydrateDiscoveredSubsidyProviders()
+
     let contractDeploymentBlock = getDeployedContractBlock(
       this.blockchain.getSupportedChain()
     )
@@ -311,7 +358,8 @@ export class ChainIndexer {
                   this.blockchain.getSupportedChain(),
                   startBlock,
                   blocksToProcess,
-                  this.config.isEnterprise
+                  this.config.isEnterprise,
+                  this.config
                 ),
                 'retrieveChunkEvents'
               )

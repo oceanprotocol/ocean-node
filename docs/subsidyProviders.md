@@ -242,7 +242,9 @@ address = open to everyone**, so an operator can run any of:
 
 ## Events & observability
 
-The node's indexer records these escrow events (query them via `getEscrowEvents`, see
+### Escrow-side events (`getEscrowEvents`)
+
+The node's indexer records these **Escrow** events (query them via `getEscrowEvents`, see
 [`API.md`](API.md)):
 
 | Event | Emitted when | Carries |
@@ -255,6 +257,27 @@ Accounting note for anyone reading escrow state directly: under Escrow v2, `getU
 and an authorization's `currentLockedAmount` track only the **payer-funded** portion `P = L − S`
 (not the gross lock `L`); the sponsored portion `S` lives in a separate bucket
 (`getSponsoredTotal(token)`, or `getSponsorship(payee, payer, jobId)` per lock).
+
+### Provider-side events & characteristics (`getSubsidyEvents` / `getSubsidyProviders`)
+
+The indexer also records the subsidy-provider contracts' **own** events and classifies each
+provider. It identifies providers by **address** (node config `SUBSIDY_PROVIDERS` + the address
+book + providers discovered from the escrow `provider` field) and dispatches their logs by emitting
+address — robust to event renames and to signatures that collide with Escrow events (both providers
+emit a generic `Withdraw`). Two collections, two public read commands (see [`API.md`](API.md)):
+
+- **`subsidy_events`** (via `getSubsidyEvents`) — one row per provider event: lifecycle
+  (`SubsidyGranted`, `SubsidyLocked`, `SubsidyRefunded`, `Withdraw`) and config
+  (`SubsidyModeConfigSet`, `TokenLimitsSet`, `TokenConfigSet`, `UserCreditSet/Unset`, `UserReset`,
+  `AllUsersReset`).
+- **`subsidy_providers`** (via `getSubsidyProviders`) — the characteristics registry, one row per
+  `(chainId, address)`: `mode` (`both`/`refund`/`prepaid`, from `subsidyModeConfig()`), `kind`
+  (`rolling-window` = OPF daily/weekly/monthly vs `one-time` = OneTime per-round), `version`, and
+  per-token limits/credit. `mode`/`kind`/`version` are seeded via `eth_call` on first sight of a
+  provider and kept current from its config events.
+
+A future subsidy-contract version is indexed by registering its ABI + address — no change to the
+fetch/identification logic.
 
 ---
 

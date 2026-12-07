@@ -1,13 +1,32 @@
 import { ethers, Signer, FallbackProvider, Interface } from 'ethers'
 import { INDEXER_LOGGER } from '../../../utils/logging/common.js'
+import { errorSummary } from '../../../utils/logging/redact.js'
 import { BaseEventProcessor } from './BaseProcessor.js'
-import { getEscrowAddressForChain } from '../../../utils/address.js'
-import { EVENTS } from '../../../utils/constants.js'
+import { SubsidyEventProcessor } from './SubsidyEventProcessor.js'
+import {
+  getEscrowAddressForChain,
+  addDiscoveredSubsidyProvider
+} from '../../../utils/address.js'
+import { EVENTS, SUBSIDY_BACKFILL_LOOKBACK_BLOCKS } from '../../../utils/constants.js'
 import { EscrowEvent } from '../../../@types/Escrow.js'
 import { OceanNodeConfig } from '../../../@types/OceanNode.js'
+import { isProviderError, SUBSIDY_EVENT_HASHES } from '../utils.js'
 import EscrowJson from '@oceanprotocol/contracts/artifacts/contracts/escrow/Escrow.sol/Escrow.json' with { type: 'json' }
 
 const escrowInterface = new Interface(EscrowJson.abi)
+
+// Minimal probe to confirm a discovered address is actually a subsidy provider (both OPF and
+// OneTime expose `subsidyKind()`; an unrelated contract — a datatoken, the Escrow, an EOA — does
+// not), so a hostile/mistaken `provider` value in an escrow event can never inject an arbitrary
+// address into the dispatch-trusted subsidy set.
+const subsidyProbeInterface = new Interface([
+  'function subsidyKind() view returns (uint8)'
+])
+
+// Addresses already probed for discovery (per `${chainId}-${address}`), so we eth_call at most
+// once per address. A transport failure does NOT record the address here (it is re-probed later),
+// so a transient RPC error does not permanently drop a real provider.
+const probedForDiscovery = new Set<string>()
 
 const addr = (v: any): string => v?.toString().toLowerCase()
 const num = (v: any): string => v?.toString()
@@ -137,6 +156,27 @@ export class EscrowEventProcessor extends BaseEventProcessor {
           return null
       }
 
+      // Dynamic discovery: a subsidy-provider address that sponsors/reimburses a lock on the
+      // Escrow this node settles through surfaces here via the `provider` field. Register it so
+      // the subsidy indexer picks it up on subsequent ranges without a config change (see
+      // getSubsidyAddressesForChain). Forward-only; a bounded backfill is a follow-up.
+      // Best-effort and NON-blocking: discovery must never fail escrow indexing.
+      if (record.provider) {
+        try {
+          await this.discoverSubsidyProvider(
+            chainId,
+            record.provider,
+            event.blockNumber,
+            signer,
+            provider
+          )
+        } catch (discErr) {
+          INDEXER_LOGGER.debug(
+            `[Escrow] subsidy-provider discovery skipped for ${record.provider}: ${discErr?.message}`
+          )
+        }
+      }
+
       const { escrow } = await this.getDatabase()
       if (!escrow) return null
       const result = await escrow.create(record)
@@ -148,6 +188,97 @@ export class EscrowEventProcessor extends BaseEventProcessor {
       this.rethrowIfProviderError(err)
       INDEXER_LOGGER.error(`Error processing Escrow ${eventName} event: ${err.message}`)
       return null
+    }
+  }
+
+  /**
+   * Validate a discovered `provider` address on-chain and, only if it is really a subsidy
+   * provider, register it in the discovered set. We `eth_call subsidyKind()`:
+   *   - resolves           → it is a subsidy provider → register (and mark probed).
+   *   - reverts/not-a-fn   → NOT a subsidy provider (datatoken, Escrow, EOA, …) → mark probed so
+   *                          we never re-probe it, and never register it (closes the hijack where
+   *                          a crafted `provider` value diverts a core contract's logs).
+   *   - transport failure  → leave UN-probed so a later escrow event re-attempts it.
+   * At most one eth_call per address.
+   */
+  private async discoverSubsidyProvider(
+    chainId: number,
+    providerAddress: string,
+    discoveryBlock: number,
+    signer: Signer,
+    provider: FallbackProvider
+  ): Promise<void> {
+    const key = `${chainId}-${providerAddress.toLowerCase()}`
+    if (probedForDiscovery.has(key)) return
+    const contract = new ethers.Contract(providerAddress, subsidyProbeInterface, provider)
+    try {
+      await contract.subsidyKind()
+      // resolved → genuine subsidy provider
+      probedForDiscovery.add(key)
+      addDiscoveredSubsidyProvider(chainId, providerAddress)
+      // One-shot bounded backfill: the forward subsidy query for THIS range already ran without
+      // this provider, so its same-tx / recent events were missed. Catch them now.
+      await this.backfillSubsidyProvider(
+        chainId,
+        providerAddress,
+        discoveryBlock,
+        signer,
+        provider
+      )
+    } catch (err) {
+      // A transport/RPC error must be retried later, so do NOT mark it probed. A contract revert
+      // (not a subsidy provider) is final → mark probed so we stop calling it.
+      if (!isProviderError(err)) probedForDiscovery.add(key)
+    }
+  }
+
+  /**
+   * One-shot, BOUNDED backfill of a newly discovered provider's own subsidy events over
+   * [discoveryBlock - SUBSIDY_BACKFILL_LOOKBACK_BLOCKS, discoveryBlock], address-filtered to the
+   * provider, processed through a SubsidyEventProcessor. Closes the gap where the forward crawl's
+   * subsidy query for the discovering range ran before the provider was known (so same-tx
+   * SubsidyLocked/SubsidyGranted and recent config events would otherwise be permanently missed).
+   * The provider is already in the discovered set (so the processor's address backstop passes),
+   * and `create` is idempotent on `txHash-logIndex`, so any overlap with the forward crawl is a
+   * no-op. Best-effort: a failure here never affects escrow indexing.
+   */
+  private async backfillSubsidyProvider(
+    chainId: number,
+    providerAddress: string,
+    discoveryBlock: number,
+    signer: Signer,
+    provider: FallbackProvider
+  ): Promise<void> {
+    try {
+      const fromBlock = Math.max(0, discoveryBlock - SUBSIDY_BACKFILL_LOOKBACK_BLOCKS)
+      const logs = await provider.getLogs({
+        fromBlock,
+        toBlock: discoveryBlock,
+        address: providerAddress,
+        topics: [SUBSIDY_EVENT_HASHES]
+      })
+      if (!logs.length) return
+      logs.sort((a, b) => a.blockNumber - b.blockNumber || a.index - b.index)
+      const subsidyProcessor = new SubsidyEventProcessor(chainId, this.getConfig())
+      for (const log of logs) {
+        await subsidyProcessor.processEvent(
+          log,
+          chainId,
+          signer,
+          provider,
+          EVENTS.SUBSIDY
+        )
+      }
+      INDEXER_LOGGER.debug(
+        `[Escrow] backfilled ${logs.length} subsidy event(s) for newly discovered provider ` +
+          `${providerAddress} over blocks [${fromBlock}, ${discoveryBlock}] on chain ${chainId}`
+      )
+    } catch (err) {
+      INDEXER_LOGGER.debug(
+        `[Escrow] subsidy backfill failed for ${providerAddress} on chain ${chainId}: ${errorSummary(
+          err
+        )}`
+      )
     }
   }
 }

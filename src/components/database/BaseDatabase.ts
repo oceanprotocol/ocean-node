@@ -1,6 +1,7 @@
 import { OceanNodeDBConfig } from '../../@types'
 import { AccessListUser } from '../../@types/AccessList.js'
 import { EscrowEvent } from '../../@types/Escrow.js'
+import { SubsidyEvent, SubsidyProvider } from '../../@types/Subsidy.js'
 import { DATABASE_LOGGER } from '../../utils/logging/common.js'
 
 // a group of DDOs of one version (see ddoSchemas.ts); `index` is its name
@@ -213,6 +214,38 @@ export abstract class AbstractOrderDatabase extends AbstractDatabase {
 
 export abstract class AbstractEscrowDatabase extends AbstractDatabase {
   abstract create(event: EscrowEvent): Promise<any>
+
+  abstract retrieve(id: string): Promise<Record<string, any> | null>
+
+  abstract search(
+    filters: Record<string, any>,
+    offset?: number,
+    size?: number
+  ): Promise<Record<string, any>[] | null>
+
+  abstract delete(id: string): Promise<any>
+}
+
+// Indexed subsidy-provider EVENTS (mirrors AbstractEscrowDatabase).
+export abstract class AbstractSubsidyEventDatabase extends AbstractDatabase {
+  abstract create(event: SubsidyEvent): Promise<any>
+
+  abstract retrieve(id: string): Promise<Record<string, any> | null>
+
+  abstract search(
+    filters: Record<string, any>,
+    offset?: number,
+    size?: number
+  ): Promise<Record<string, any>[] | null>
+
+  abstract delete(id: string): Promise<any>
+}
+
+// Subsidy-provider CHARACTERISTICS registry (one row per (chainId,address)). `upsert` replaces
+// the row (the processor merges before calling), so re-reading a provider's current
+// classification is a single read.
+export abstract class AbstractSubsidyProviderDatabase extends AbstractDatabase {
+  abstract upsert(providerRow: SubsidyProvider): Promise<any>
 
   abstract retrieve(id: string): Promise<Record<string, any> | null>
 

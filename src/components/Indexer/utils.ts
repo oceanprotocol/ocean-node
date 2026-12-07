@@ -1,13 +1,21 @@
 import { Signer, ethers, getAddress, FallbackProvider } from 'ethers'
 import ERC721Factory from '@oceanprotocol/contracts/artifacts/contracts/ERC721Factory.sol/ERC721Factory.json' with { type: 'json' }
 import ERC721Template from '@oceanprotocol/contracts/artifacts/contracts/templates/ERC721Template.sol/ERC721Template.json' with { type: 'json' }
-import { EVENT_HASHES, ESCROW_EVENTS, isDefined } from '../../utils/index.js'
+import {
+  EVENT_HASHES,
+  ESCROW_EVENTS,
+  SUBSIDY_EVENT_SIGNATURES,
+  isDefined
+} from '../../utils/index.js'
 import { NetworkEvent } from '../../@types/blockchain.js'
+import { OceanNodeConfig } from '../../@types/OceanNode.js'
 import { INDEXER_LOGGER } from '../../utils/logging/common.js'
+import { LOG_LEVELS_STR } from '../../utils/logging/Logger.js'
 import { errorSummary, redactUrls } from '../../utils/logging/redact.js'
 import ERC20Template from '@oceanprotocol/contracts/artifacts/contracts/templates/ERC20TemplateEnterprise.sol/ERC20TemplateEnterprise.json' with { type: 'json' }
 import {
   getEscrowAddressForChain,
+  getSubsidyAddressesForChain,
   getOceanArtifactsAdressesByChainId
 } from '../../utils/address.js'
 import { CommandStatus, JobStatus } from '../../@types/commands.js'
@@ -103,13 +111,24 @@ const NON_ESCROW_EVENT_HASHES = Object.keys(EVENT_HASHES).filter(
   (hash) => !ESCROW_EVENT_HASHES.includes(hash)
 )
 
+// topic0 of each subsidy-provider event, derived from the canonical signatures (checked against
+// the shipped OPF/OneTime ABIs in a unit test). Used ONLY as the `topics` filter of the
+// address-scoped subsidy getLogs query below — NOT for dispatch (that is by emitting address, see
+// processChunkLogs). De-duplicated because the OPF/OneTime `Withdraw` shares a topic0 with each
+// other (and with the Escrow `Withdraw`); a duplicate topic in the filter array is harmless but
+// we keep it clean. These hashes are intentionally NOT added to EVENT_HASHES.
+export const SUBSIDY_EVENT_HASHES = Array.from(
+  new Set(SUBSIDY_EVENT_SIGNATURES.map((sig) => ethers.id(sig)))
+)
+
 export const retrieveChunkEvents = async (
   signer: Signer,
   provider: FallbackProvider,
   network: number,
   lastIndexedBlock: number,
   count: number,
-  isEnterprise: boolean = false
+  isEnterprise: boolean = false,
+  config?: OceanNodeConfig
 ): Promise<ethers.Log[]> => {
   const startIndex = lastIndexedBlock + 1
   const toBlock = lastIndexedBlock + count
@@ -140,9 +159,53 @@ export const retrieveChunkEvents = async (
       )
     }
 
-    const blockLogs = (await Promise.all(queries)).flat()
-    // Preserve chain order (block, then log index) so downstream processing sees the
-    // same sequence it would from a single getLogs call.
+    // Core queries (datatoken/NFT/... + escrow). A failure here MUST propagate so the caller
+    // retries the range instead of advancing the cursor past unindexed assets.
+    const coreLogs = (await Promise.all(queries)).flat()
+
+    // Third query group: subsidy-provider events, ADDRESS-FILTERED over the set of subsidy
+    // providers this node knows on this chain (config + address book + discovered). ethers
+    // accepts an array for `address`. Because it is address-scoped, this never returns a log
+    // from an unrelated contract, and a subsidy event whose signature collides with an escrow
+    // event (e.g. `Withdraw`) is still unambiguously a subsidy log here. Skipped entirely when
+    // the node knows no subsidy providers on this chain. (Dispatch of these logs is by emitting
+    // address, not topic0 — see processChunkLogs.)
+    //
+    // ISOLATED from the core queries on purpose: a large discovered-provider set can make the
+    // subsidy `address` array exceed an RPC's filter/body limit. If that query fails we degrade
+    // ONLY subsidy indexing for this range (log + empty) instead of throwing — which in the
+    // caller would skip the whole range and silently drop every event type on the chain.
+    let subsidyLogs: ethers.Log[] = []
+    const subsidyAddresses = getSubsidyAddressesForChain(network, config)
+    if (subsidyAddresses.length > 0) {
+      try {
+        subsidyLogs = await provider.getLogs({
+          fromBlock: startIndex,
+          toBlock,
+          address: subsidyAddresses,
+          topics: [SUBSIDY_EVENT_HASHES]
+        })
+      } catch (subErr) {
+        INDEXER_LOGGER.throttled(
+          `indexer-subsidy-getlogs-${network}`,
+          LOG_LEVELS_STR.LEVEL_WARN,
+          `Chain ${network}: subsidy getLogs ${startIndex}-${toBlock} failed (${errorSummary(
+            subErr
+          )}); subsidy events for this range skipped (core indexing unaffected). The subsidy ` +
+            `provider address set may be too large for the RPC's filter limit.`
+        )
+      }
+    }
+
+    // Merge, de-duplicate by (txHash, logIndex) — defensive: identical (tx, index) is the same
+    // log, so should a log ever be returned by two of the queries it is processed once — then
+    // preserve chain order (block, then log index) so downstream sees the same sequence a single
+    // getLogs call would.
+    const byId = new Map<string, ethers.Log>()
+    for (const log of [...coreLogs, ...subsidyLogs]) {
+      byId.set(`${log.transactionHash}-${log.index}`, log)
+    }
+    const blockLogs = Array.from(byId.values())
     blockLogs.sort((a, b) => a.blockNumber - b.blockNumber || a.index - b.index)
     return blockLogs
   } catch (error) {

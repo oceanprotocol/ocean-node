@@ -1900,6 +1900,154 @@ Every row has `id, eventType, chainId, contract, block, txHash` plus event-speci
 
 ---
 
+## Get Subsidy Events
+
+### `HTTP` GET /api/services/subsidy/events?
+
+### `HTTP` POST /directCommand
+
+### `P2P` command: getSubsidyEvents
+
+#### Description
+
+Returns indexed events emitted by the **subsidy-provider contracts** (`OPFSubsidyProvider`,
+`OneTimeSubsidyProvider`) this node knows on a chain. These are the providers' OWN events — distinct
+from the Escrow-side `Subsidized`/`LockSponsored`/`SponsorRefunded` rows returned by
+`getEscrowEvents`. The indexer fetches them address-filtered over the provider set (node config
+`SUBSIDY_PROVIDERS` + address book + providers discovered from escrow sponsor events) and routes
+them to the subsidy processor **by emitting address, not by topic hash** — so an event whose
+signature collides with an Escrow event (e.g. `Withdraw`) is still indexed unambiguously. One row
+per event in the append-only `subsidy_events` collection, keyed by `${txHash}-${logIndex}`. All
+filters are optional. No authentication (public read on both HTTP and P2P).
+
+#### Parameters
+
+| name      | type   | required  | description                                               |
+| --------- | ------ | --------- | --------------------------------------------------------- |
+| command   | string | POST only | command name (`getSubsidyEvents`)                         |
+| chainId   | number |           | chain id                                                  |
+| eventType | string |           | one of `SubsidyGranted, SubsidyLocked, SubsidyRefunded, SubsidyModeConfigSet, TokenLimitsSet, TokenConfigSet, UserCreditSet, UserCreditUnset, UserReset, AllUsersReset, Withdraw` |
+| provider  | string |           | subsidy-provider contract address (case-insensitive)      |
+| payer     | string |           | payer address (case-insensitive)                          |
+| nodeAddress | string |         | filter on the event's node/payee address (case-insensitive). Named `nodeAddress`, not `node`, because `node` is the reserved routing/destination-peer field |
+| token     | string |           | token address (case-insensitive)                          |
+| lockId    | string |           | escrow lock id (bytes32)                                  |
+| txId      | string |           | transaction hash                                          |
+| ranges    | object | POST only | range filters keyed by field (same mechanism as `getEscrowEvents`) |
+| offset    | number |           | rows to skip (default 0)                                  |
+| size      | number |           | page size (default 100, max 250)                          |
+
+#### Request (POST /directCommand)
+
+```json
+{
+  "command": "getSubsidyEvents",
+  "chainId": 8996,
+  "provider": "0xabc...",
+  "eventType": "SubsidyLocked",
+  "size": 50
+}
+```
+
+#### Request (HTTP GET)
+
+```
+GET /api/services/subsidy/events?chainId=8996&provider=0xabc...&eventType=SubsidyLocked&size=50
+```
+
+#### Response
+
+Every row has `id, eventType, chainId, provider, block, txHash` plus event-specific fields, all
+optional and only present when the event carries them: `escrow, node, payer, token, amount, lockId,
+to, dayIndex, weekIndex, monthIndex` (OPF rolling-window `SubsidyGranted`), `round` (OneTime
+`SubsidyGranted` / `UserReset` / `AllUsersReset`), `mode` (`SubsidyModeConfigSet`), and
+`pctBps, daily, weekly, monthly, defaultCredit, enabled` (`TokenLimitsSet` / `TokenConfigSet`).
+uint256 values are decimal strings.
+
+```json
+[
+  {
+    "id": "0x7a1b...9c2d-0",
+    "eventType": "SubsidyLocked",
+    "chainId": 8996,
+    "provider": "0xabc...",
+    "block": 128,
+    "txHash": "0x7a1b...9c2d",
+    "escrow": "0x282d...a1a1",
+    "payer": "0xbe54...ab5e",
+    "node": "0x1234...5678",
+    "token": "0x282d...a1a1",
+    "amount": "1000000000000000000"
+  }
+]
+```
+
+---
+
+## Get Subsidy Providers
+
+### `HTTP` GET /api/services/subsidy/providers?
+
+### `HTTP` POST /directCommand
+
+### `P2P` command: getSubsidyProviders
+
+#### Description
+
+Returns the **characteristics registry** for the subsidy providers this node knows on a chain —
+one row per `(chainId, address)` in the `subsidy_providers` collection, classifying each provider
+by its on-chain characteristics (read from its view interface and kept current from its config
+events) rather than by event names. Lets a client ask e.g. "which prepaid, rolling-window providers
+does this node know on chain X". No authentication (public read).
+
+#### Parameters
+
+| name    | type   | required  | description                                               |
+| ------- | ------ | --------- | --------------------------------------------------------- |
+| command | string | POST only | command name (`getSubsidyProviders`)                      |
+| chainId | number |           | chain id                                                  |
+| address | string |           | provider contract address (case-insensitive)             |
+| mode    | string |           | payment mode: `both`, `refund` (postpaid), or `prepaid`   |
+| kind    | string |           | limit model: `rolling-window` (OPF) or `one-time` (OneTime) |
+| offset  | number |           | rows to skip (default 0)                                  |
+| size    | number |           | page size (default 100, max 250)                          |
+
+An invalid `mode` or `kind` is rejected with `400`.
+
+#### Request (HTTP GET)
+
+```
+GET /api/services/subsidy/providers?chainId=8996&kind=rolling-window&mode=prepaid
+```
+
+#### Response
+
+Each row has `id (chainId-address), chainId, address, kind, mode, version, firstSeenBlock,
+lastUpdatedBlock` and a `tokens` array of the latest per-token config
+(`{ token, pctBps, daily, weekly, monthly, defaultCredit, enabled }`). `mode`/`kind`/`version` may
+be absent until the provider is first seen (seeded via `eth_call` on first event, then kept current
+from its config events).
+
+```json
+[
+  {
+    "id": "8996-0xabc...",
+    "chainId": 8996,
+    "address": "0xabc...",
+    "kind": "rolling-window",
+    "mode": "prepaid",
+    "version": 1,
+    "tokens": [
+      { "token": "0x282d...a1a1", "pctBps": "10000", "daily": "1000000000000000000000000", "weekly": "0", "monthly": "1000000000000000000000000", "enabled": true }
+    ],
+    "firstSeenBlock": 120,
+    "lastUpdatedBlock": 128
+  }
+]
+```
+
+---
+
 ## Get Node Metrics
 
 ### `HTTP` GET /nodeMetrics

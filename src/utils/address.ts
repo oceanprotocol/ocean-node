@@ -93,6 +93,120 @@ export function getEscrowAddressForChain(
   return addresses.Escrow || null
 }
 
+/**
+ * In-memory registry of subsidy-provider addresses DISCOVERED at runtime from escrow events
+ * already indexed (the `provider` field on Subsidized / LockSponsored / SponsorRefunded). This
+ * is the third address source (after node config `SUBSIDY_PROVIDERS` and the address book
+ * `SubsidyProviders`): any provider that sponsors a lock on the Escrow this node settles through
+ * surfaces its address here for free, so a new provider is picked up without a config change.
+ *
+ * Keyed by chainId → set of LOWER-CASED addresses. Process-local, bounded, forward-only and
+ * best-effort:
+ *   - It is NOT rebuilt from history on restart — the indexer resumes from `lastIndexedBlock` and
+ *     does not re-read old escrow events. A discovery-only provider (not in config / address book)
+ *     is re-learned the next time an escrow event names it; the durable record of a provider that
+ *     has emitted subsidy events is its `subsidy_providers` row. Hydrating this set from that
+ *     collection at startup (and a bounded backfill from a provider's first-seen block) are
+ *     documented follow-ups.
+ *   - The caller (EscrowEventProcessor) VALIDATES an address on-chain before registering it, so an
+ *     attacker-chosen `provider` value that is not actually a subsidy provider never enters the
+ *     dispatch-trusted set.
+ *   - The set is CAPPED per chain (FIFO eviction) so a flood of distinct `provider` values cannot
+ *     grow it (or the address-filtered getLogs array) without bound.
+ */
+const discoveredSubsidyProviders: Map<number, Set<string>> = new Map()
+
+// Max discovered providers retained per chain. Config + address-book providers are unaffected by
+// this cap (they are not stored here); this bounds only the runtime-discovered set so it cannot
+// grow the subsidy getLogs address array without limit (availability).
+const MAX_DISCOVERED_PROVIDERS_PER_CHAIN = 1024
+
+/**
+ * Register a subsidy-provider address discovered from an escrow `provider` field. The caller is
+ * responsible for having validated on-chain that the address is actually a subsidy provider (see
+ * EscrowEventProcessor) — this function only sanitizes and bounds the set.
+ */
+export function addDiscoveredSubsidyProvider(chainId: number, address: string): void {
+  if (!address || typeof address !== 'string') return
+  const lower = address.toLowerCase()
+  // ignore the zero address / obviously invalid values
+  if (!/^0x[0-9a-f]{40}$/.test(lower) || /^0x0{40}$/.test(lower)) return
+  let set = discoveredSubsidyProviders.get(chainId)
+  if (!set) {
+    set = new Set<string>()
+    discoveredSubsidyProviders.set(chainId, set)
+  }
+  if (set.has(lower)) return
+  // FIFO eviction when at capacity (Set preserves insertion order).
+  if (set.size >= MAX_DISCOVERED_PROVIDERS_PER_CHAIN) {
+    const oldest = set.values().next().value
+    if (oldest !== undefined) set.delete(oldest)
+  }
+  set.add(lower)
+}
+
+/** The discovered subsidy-provider addresses for a chain (lower-cased). */
+export function getDiscoveredSubsidyProviders(chainId: number): string[] {
+  return Array.from(discoveredSubsidyProviders.get(chainId) ?? [])
+}
+
+/** Test/reset hook: clear the discovered-provider registry. */
+export function clearDiscoveredSubsidyProviders(): void {
+  discoveredSubsidyProviders.clear()
+}
+
+/**
+ * The subsidy-provider contract addresses this node indexes on a given chain. Union of, in order:
+ *   1. node config `SUBSIDY_PROVIDERS` (the authoritative set this node pays through), and
+ *   2. the address book `SubsidyProviders` for the chain (best-effort; absent on many chains), and
+ *   3. addresses discovered at runtime from escrow `provider` fields (addDiscoveredSubsidyProvider).
+ * Returns a de-duplicated, LOWER-CASED list. Used both to build the address-scoped subsidy getLogs
+ * query (fetch) and to route decoded logs to the SubsidyEventProcessor by emitting address
+ * (dispatch). An empty list means this node indexes no subsidy providers on this chain.
+ */
+export function getSubsidyAddressesForChain(
+  chainId: number,
+  config?: {
+    subsidyProviders?: Record<string, string[]> | null
+    isEnterprise?: boolean
+  }
+): string[] {
+  const out = new Set<string>()
+
+  // 1) node config (checksummed per-chain map { [chainId]: string[] })
+  const fromConfig = config?.subsidyProviders?.[String(chainId)]
+  if (Array.isArray(fromConfig)) {
+    for (const a of fromConfig) if (typeof a === 'string') out.add(a.toLowerCase())
+  }
+
+  // 2) address book `SubsidyProviders` for the chain (may be a single address or an array;
+  // tolerate the key being absent — it is not deployed on most chains).
+  try {
+    const book = getOceanArtifactsAdressesByChainId(chainId)
+    const fromBook = book?.SubsidyProviders
+    if (Array.isArray(fromBook)) {
+      for (const a of fromBook) if (typeof a === 'string') out.add(a.toLowerCase())
+    } else if (typeof fromBook === 'string') {
+      out.add(fromBook.toLowerCase())
+    }
+  } catch {
+    // address book is best-effort; config + discovered still apply
+  }
+
+  // 3) discovered from escrow events already indexed
+  for (const a of getDiscoveredSubsidyProviders(chainId)) out.add(a)
+
+  // ENFORCE disjointness from the core Escrow contract: the dispatcher routes EVERY log from an
+  // address in this set to the subsidy processor, so the Escrow address must never appear here
+  // (otherwise escrow logs would be diverted and the escrow collection would stop being written).
+  // Belt-and-suspenders alongside on-chain validation of discovered addresses: a misconfigured
+  // SUBSIDY_PROVIDERS entry naming the Escrow is also neutralized here.
+  const escrow = getEscrowAddressForChain(chainId, config?.isEnterprise)?.toLowerCase()
+  if (escrow) out.delete(escrow)
+
+  return Array.from(out)
+}
+
 // default token addresses per chain
 export const OCEAN_ARTIFACTS_ADDRESSES_PER_CHAIN = addresses
 export const DEVELOPMENT_CHAIN_ID = 8996
