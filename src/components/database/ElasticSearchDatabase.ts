@@ -665,9 +665,12 @@ export class ElasticsearchSubsidyEventDatabase extends AbstractSubsidyEventDatab
       const client = await this.client()
       const { from, limit } = escrowPage(offset, size)
       const query = buildElasticQuery(filters)
+      // Sort by the unique keyword `id` so from/size paging is deterministic across calls
+      // (ES's default _score order ties every doc for a filter-only query). It stabilizes the
+      // order but does not make a multi-page scan immune to concurrent inserts.
       const searchParams = {
         index: this.index,
-        body: { query, from, size: limit }
+        body: { query, from, size: limit, sort: [{ id: 'asc' }] }
       }
       const result = await client.search(searchParams)
       return result.hits.hits.map((hit: any) => normalizeDocumentId(hit._source, hit._id))
@@ -758,9 +761,12 @@ export class ElasticsearchSubsidyProviderDatabase extends AbstractSubsidyProvide
       const client = await this.client()
       const { from, limit } = escrowPage(offset, size)
       const query = buildElasticQuery(filters)
+      // Sort by the unique keyword `id` so from/size paging is deterministic across calls
+      // (notably hydrateDiscoveredSubsidyProviders, which pages through every provider). It
+      // stabilizes the order but does not make a multi-page scan immune to concurrent inserts.
       const searchParams = {
         index: this.index,
-        body: { query, from, size: limit }
+        body: { query, from, size: limit, sort: [{ id: 'asc' }] }
       }
       const result = await client.search(searchParams)
       return result.hits.hits.map((hit: any) => normalizeDocumentId(hit._source, hit._id))

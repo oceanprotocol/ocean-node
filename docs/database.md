@@ -211,9 +211,10 @@ never sweeps the rows of a retired `INSTANCE_ID`: keep it stable.
 
 ## Metadata collections / indices
 
-The metadata DB (Typesense collection or Elasticsearch index, chosen by `DB_TYPE`) holds the
-node's indexed state behind the `Abstract*Database` interfaces: DDOs, `ddoState`, orders, logs,
-indexer cursor, access lists, and the escrow (`escrow`) events. Two collections cover
+The metadata store (SQL tables on SQLite and PostgreSQL, or Elasticsearch indices, chosen by
+`DB_TYPE`) holds the node's indexed state behind the `Abstract*Database` interfaces: DDOs,
+`ddoState`, orders, logs, indexer cursor, access lists, and the escrow (`escrow`) events. Two
+collections cover
 subsidy-provider indexing (see [subsidyProviders.md](subsidyProviders.md) and [API.md](API.md)):
 
 | Collection | Keyed by | Holds | Query command |

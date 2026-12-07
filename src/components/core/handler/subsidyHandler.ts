@@ -15,7 +15,8 @@ import { SubsidyKind, SubsidyMode } from '../../../@types/Subsidy.js'
 import {
   validateEscrowRanges,
   splitRanges,
-  searchWithClientRanges
+  searchWithClientRanges,
+  MAX_PAGE_SIZE
 } from '../../database/escrowSearch.js'
 
 const VALID_MODES: SubsidyMode[] = ['both', 'refund', 'prepaid']
@@ -57,6 +58,14 @@ export class SubsidyEventsHandler extends CommandHandler {
 
       const { nativeRanges, clientRanges } = splitRanges(task.ranges)
 
+      // Enforce the same page-size ceiling on BOTH search paths. The ordinary path clamps to
+      // MAX_PAGE_SIZE inside the store (escrowPage), but searchWithClientRanges honors the
+      // requested size directly, so a caller using a client-side (uint256) range filter could
+      // otherwise read an unbounded window. Clamp once here so both paths agree; leaving it
+      // undefined keeps each path's existing default (100).
+      const cappedSize =
+        task.size && task.size > 0 ? Math.min(task.size, MAX_PAGE_SIZE) : task.size
+
       const filters: Record<string, any> = {
         chainId: task.chainId,
         eventType: task.eventType,
@@ -81,13 +90,13 @@ export class SubsidyEventsHandler extends CommandHandler {
 
       const result =
         Object.keys(clientRanges).length === 0
-          ? await database.subsidyEvents.search(filters, task.offset, task.size)
+          ? await database.subsidyEvents.search(filters, task.offset, cappedSize)
           : await searchWithClientRanges(
               (f, from, size) => database.subsidyEvents.search(f, from, size),
               filters,
               clientRanges,
               task.offset,
-              task.size,
+              cappedSize,
               'getSubsidyEvents'
             )
 

@@ -152,7 +152,7 @@ export function passesClientRanges(
   return true
 }
 
-const MAX_PAGE_SIZE = 250
+export const MAX_PAGE_SIZE = 250
 
 // the page of an escrow search; the size has a limit so that one request cannot read all
 export function escrowPage(

@@ -28,10 +28,13 @@ export class SqlSubsidyProviderDatabase extends AbstractSubsidyProviderDatabase 
     })
   }
 
+  // NOT wrapped in orNull: a failed READ must propagate, not look like "no row". The processor
+  // merges the current classification onto the retrieved row and upserts, so a false null here
+  // would overwrite the stored characteristics with a reset row. `get` returns null when the row
+  // is genuinely absent (the normal first-sight case), so only a real read error throws — matching
+  // the Elasticsearch store, which returns null on a 404 and rethrows every other error.
   retrieve(id: string) {
-    return orNull(`Error when retrieving subsidy provider ${id}`, () =>
-      this.providers.get(id)
-    )
+    return this.providers.get(id)
   }
 
   search(filters: Record<string, any>, offset?: number, size?: number) {

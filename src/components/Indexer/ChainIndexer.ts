@@ -222,7 +222,13 @@ export class ChainIndexer {
       for (;;) {
         // Don't keep working (or populate the registry) once a stop has been requested.
         if (this.stopSignal) return
-        const rows = await this.db.subsidyProviders.search({ chainId }, offset, pageSize)
+        // Raced against stop like every other loop DB read: a stalled provider search must not
+        // hold up stop() (which busy-waits on isRunning). The stop check after still guards against
+        // a stopped run populating the registry.
+        const rows = await this.raceStop(
+          this.db.subsidyProviders.search({ chainId }, offset, pageSize),
+          'hydrateDiscoveredSubsidyProviders'
+        )
         if (this.stopSignal) return
         if (!rows || rows.length === 0) break
         for (const row of rows) {

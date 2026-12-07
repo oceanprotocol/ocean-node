@@ -276,8 +276,11 @@ emit a generic `Withdraw`). Two collections, two public read commands (see [`API
   per-token limits/credit. `mode`/`kind`/`version` are seeded via `eth_call` on first sight of a
   provider and kept current from its config events.
 
-A future subsidy-contract version is indexed by registering its ABI + address — no change to the
-fetch/identification logic.
+A future subsidy-contract version is indexed by registering its ABI + address. Identification needs
+no change (dispatch is by emitting address), but any **new or renamed event signature** must also be
+added to `SUBSIDY_EVENT_SIGNATURES`, which feeds `SUBSIDY_EVENT_HASHES` — the `topics` filter of the
+address-scoped subsidy `getLogs` query. A signature missing from it is never fetched: ABI + address
+registration alone does not update that filter.
 
 ---
 

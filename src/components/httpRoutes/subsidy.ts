@@ -47,7 +47,10 @@ subsidyRoutes.get(
     }
 
     const result = await new SubsidyEventsHandler(req.oceanNode).handle(command)
-    if (result.stream) {
+    // Only a 200 carries a JSON body. A denial (e.g. 403 rate limit) also returns a stream, but
+    // of plain text — parsing it as JSON would throw and turn the intended status into a 500, so
+    // let every non-200 fall through to the plain-text status branch below.
+    if (result.stream && result.status.httpStatus === 200) {
       const data = JSON.parse(await streamToString(result.stream as Readable))
       res.json(data)
     } else {
@@ -84,7 +87,9 @@ subsidyRoutes.get(
     }
 
     const result = await new SubsidyProvidersHandler(req.oceanNode).handle(command)
-    if (result.stream) {
+    // Only a 200 carries a JSON body; a non-200 denial returns a plain-text stream, so route it
+    // through the plain-text status branch instead of JSON.parse (which would 500 on it).
+    if (result.stream && result.status.httpStatus === 200) {
       const data = JSON.parse(await streamToString(result.stream as Readable))
       res.json(data)
     } else {
