@@ -229,6 +229,7 @@ export class SubsidyEventProcessor extends BaseEventProcessor {
         providerAddress,
         decoded,
         event.blockNumber,
+        event.index,
         provider
       )
       if (!charOk) {
@@ -272,6 +273,7 @@ export class SubsidyEventProcessor extends BaseEventProcessor {
     address: string,
     decoded: LogDescription,
     block: number,
+    logIndex: number,
     provider: FallbackProvider
   ): Promise<boolean> {
     const db = await this.getDatabase()
@@ -296,11 +298,19 @@ export class SubsidyEventProcessor extends BaseEventProcessor {
 
     // Ordering guard: config is time-varying, so an OLDER event (e.g. a manual reindexTx of a past
     // tx, which reaches this via processReindexQueue) must NOT overwrite newer mode/token values
-    // nor move lastUpdatedBlock backward. `kind` is immutable per provider and `version` comes from
-    // a live eth_call, so both are always safe to fill. (A finer same-block, log-order tiebreak
-    // would need a stored logIndex; the forward crawl already applies same-block events in order.)
+    // nor move the watermark backward. Ordered by (block, logIndex): a strictly newer block, or the
+    // same block at an equal/higher log index — so replaying an EARLIER log in a block cannot
+    // overwrite a later one's config. `kind` is immutable per provider and `version` comes from a
+    // live eth_call, so both are always safe to fill.
+    //
+    // NOTE: a SINGLE watermark gates ALL characteristics, so an out-of-order OLDER per-token config
+    // (for a token with no newer config) processed after an unrelated newer event is skipped. That
+    // only arises under manual reindexTx (not the forward crawl, which is in order) on this
+    // best-effort, on-chain-re-derivable registry; a per-token/per-field watermark is a follow-up.
     const priorBlock = existing?.lastUpdatedBlock ?? -1
-    const isCurrentOrNewer = block >= priorBlock
+    const priorLogIndex = existing?.lastUpdatedLogIndex ?? -1
+    const isCurrentOrNewer =
+      block > priorBlock || (block === priorBlock && logIndex >= priorLogIndex)
 
     // kind: ONLY from an implementation-UNIQUE event. A shared event (SubsidyLocked/Refunded/
     // ModeConfig/Withdraw) must NOT set kind — it would be wrong, since the OPF interface wins the
@@ -343,8 +353,15 @@ export class SubsidyEventProcessor extends BaseEventProcessor {
       }
     }
 
-    // Never move the watermark backward (an older replay keeps the newer block).
-    row.lastUpdatedBlock = existing ? Math.max(block, priorBlock) : block
+    // Advance the (block, logIndex) watermark only for a current-or-newer event; an older replay
+    // keeps the stored watermark (never moves it backward).
+    if (isCurrentOrNewer) {
+      row.lastUpdatedBlock = block
+      row.lastUpdatedLogIndex = logIndex
+    } else {
+      row.lastUpdatedBlock = priorBlock
+      row.lastUpdatedLogIndex = priorLogIndex
+    }
 
     const upserted = await db.subsidyProviders.upsert(row)
     if (!upserted) return false

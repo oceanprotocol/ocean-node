@@ -387,6 +387,40 @@ describe('SubsidyEventProcessor — decode, mapping & characteristics', () => {
     expect(row.lastUpdatedBlock, 'watermark must not move backward').to.equal(250)
   })
 
+  it('a same-block replay of an earlier log does not overwrite a later one (logIndex tiebreak)', async () => {
+    const { proc, failingProvider, getRow } = harness(PROVIDER)
+    // the later log in block 500 (index 2): mode PREPAID
+    await proc.processEvent(
+      makeLog(opfIface, 'SubsidyModeConfigSet', ['2'], {
+        address: PROVIDER,
+        block: 500,
+        index: 2
+      }) as any,
+      CHAIN,
+      {} as any,
+      failingProvider,
+      EVENTS.SUBSIDY
+    )
+    expect(getRow().mode).to.equal('prepaid')
+
+    // replay an EARLIER log in the SAME block (index 1): mode REFUND must NOT win
+    await proc.processEvent(
+      makeLog(opfIface, 'SubsidyModeConfigSet', ['1'], {
+        address: PROVIDER,
+        block: 500,
+        index: 1
+      }) as any,
+      CHAIN,
+      {} as any,
+      failingProvider,
+      EVENTS.SUBSIDY
+    )
+    expect(
+      getRow().mode,
+      'an earlier same-block log must not overwrite the later one'
+    ).to.equal('prepaid')
+  })
+
   it('a failed characteristics write makes processEvent return false (sweep re-sweeps)', async () => {
     const events: any[] = []
     const proc = new SubsidyEventProcessor(CHAIN, {

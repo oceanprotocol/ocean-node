@@ -81,4 +81,8 @@ export interface SubsidyProvider {
   tokens?: SubsidyTokenConfig[]
   firstSeenBlock?: number
   lastUpdatedBlock?: number
+  // Log index of the event that last advanced lastUpdatedBlock, used as a same-block tiebreak so a
+  // replay of an earlier log in that block (e.g. a targeted reindexTx) cannot overwrite a later
+  // one's config. (Cross-block, per-token ordering is not tracked — see upsertProviderCharacteristics.)
+  lastUpdatedLogIndex?: number
 }

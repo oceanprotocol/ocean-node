@@ -566,8 +566,20 @@ export class ChainIndexer {
         )
         return
       }
-      this.subsidyCursor =
-        persisted !== null && persisted < coreStartBlock ? persisted : coreStartBlock
+      if (persisted !== null) {
+        // Resume from the stored cursor when it is behind the resume point; otherwise anchor to the
+        // resume point (never rewind a stored cursor already at/ahead of it).
+        this.subsidyCursor = persisted < coreStartBlock ? persisted : coreStartBlock
+      } else {
+        // Nothing stored yet. Anchor to the core resume point and PERSIST that baseline NOW, before
+        // the sweep's getLogs can fail — otherwise a stop after the core cursor advances but before
+        // the first subsidy-cursor write would, on restart, find no stored cursor and re-anchor to
+        // the (already advanced) core cursor, skipping this chunk's un-swept subsidy events
+        // (including a mid-chunk-discovered provider's). The baseline is the resume point, so an
+        // upgraded node with an advanced core cursor does not re-sweep pre-upgrade history.
+        this.subsidyCursor = coreStartBlock
+        await this.db.indexer.updateSubsidyCursor(chainId, coreStartBlock)
+      }
     }
     // Core did not advance, or the subsidy cursor has already caught up — nothing to do.
     if (this.subsidyCursor >= coreCursor) return
