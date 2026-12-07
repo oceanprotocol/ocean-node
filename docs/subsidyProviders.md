@@ -276,6 +276,14 @@ emit a generic `Withdraw`). Two collections, two public read commands (see [`API
   per-token limits/credit. `mode`/`kind`/`version` are seeded via `eth_call` on first sight of a
   provider and kept current from its config events.
 
+Subsidy-provider events are crawled by an **independent sweep with its own cursor**, separate from
+the core indexing cursor. If a subsidy `getLogs` fails (e.g. the known-provider address set exceeds
+an RPC's filter limit) or a subsidy write fails transiently, that block range is **held and
+re-swept** on a later tick rather than skipped — without ever holding back core indexing (DDOs,
+orders, escrow). Writes are idempotent (`txHash-logIndex`), so a re-sweep never duplicates. The
+cursor is in-memory (re-anchored to the core cursor on restart); a newly discovered provider's
+pre-registration events are backfilled over a bounded window when it is first seen.
+
 A future subsidy-contract version is indexed by registering its ABI + address. Identification needs
 no change (dispatch is by emitting address), but any **new or renamed event signature** must also be
 added to `SUBSIDY_EVENT_SIGNATURES`, which feeds `SUBSIDY_EVENT_HASHES` — the `topics` filter of the

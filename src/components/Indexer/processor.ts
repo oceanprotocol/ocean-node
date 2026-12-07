@@ -252,6 +252,36 @@ export const processChunkLogs = async (
   return {}
 }
 
+/**
+ * Process a batch of subsidy-provider logs (already address-filtered to known providers) through
+ * the SubsidyEventProcessor. Returns false if a subsidy WRITE failed (processEvent returns false
+ * only in that case; a skip returns null), so the caller — the ChainIndexer subsidy sweep — can
+ * hold its cursor and re-sweep the range (idempotently) instead of advancing past a lost event.
+ * A provider/RPC error is rethrown by processEvent and propagates here, which the caller also
+ * treats as "do not advance". Driven by ChainIndexer's independent subsidy cursor, so a failure
+ * here never touches the core cursor.
+ */
+export const processSubsidyLogs = async (
+  logs: readonly ethers.Log[],
+  signer: Signer,
+  provider: FallbackProvider,
+  chainId: number,
+  config: OceanNodeConfig
+): Promise<boolean> => {
+  const processor = getEventProcessor(EVENTS.SUBSIDY, chainId, config)
+  for (const log of logs) {
+    const outcome = await processor.processEvent(
+      log,
+      chainId,
+      signer,
+      provider,
+      EVENTS.SUBSIDY
+    )
+    if (outcome === false) return false
+  }
+  return true
+}
+
 export const processBlocks = async (
   blockLogs: ethers.Log[],
   signer: Signer,

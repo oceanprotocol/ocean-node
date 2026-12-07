@@ -10,7 +10,6 @@ import {
 import { NetworkEvent } from '../../@types/blockchain.js'
 import { OceanNodeConfig } from '../../@types/OceanNode.js'
 import { INDEXER_LOGGER } from '../../utils/logging/common.js'
-import { LOG_LEVELS_STR } from '../../utils/logging/Logger.js'
 import { errorSummary, redactUrls } from '../../utils/logging/redact.js'
 import ERC20Template from '@oceanprotocol/contracts/artifacts/contracts/templates/ERC20TemplateEnterprise.sol/ERC20TemplateEnterprise.json' with { type: 'json' }
 import {
@@ -161,48 +160,19 @@ export const retrieveChunkEvents = async (
 
     // Core queries (datatoken/NFT/... + escrow). A failure here MUST propagate so the caller
     // retries the range instead of advancing the cursor past unindexed assets.
+    //
+    // Subsidy-provider events are fetched SEPARATELY by retrieveSubsidyChunkEvents, driven by the
+    // ChainIndexer's own retryable subsidy cursor. They are deliberately NOT part of this core
+    // chunk: a subsidy getLogs failure (e.g. the discovered-provider address array exceeding an
+    // RPC's filter/body limit) must never fail the core chunk, which would hold the shared core
+    // cursor and stall indexing of every other event type on the chain.
     const coreLogs = (await Promise.all(queries)).flat()
 
-    // Third query group: subsidy-provider events, ADDRESS-FILTERED over the set of subsidy
-    // providers this node knows on this chain (config + address book + discovered). ethers
-    // accepts an array for `address`. Because it is address-scoped, this never returns a log
-    // from an unrelated contract, and a subsidy event whose signature collides with an escrow
-    // event (e.g. `Withdraw`) is still unambiguously a subsidy log here. Skipped entirely when
-    // the node knows no subsidy providers on this chain. (Dispatch of these logs is by emitting
-    // address, not topic0 — see processChunkLogs.)
-    //
-    // ISOLATED from the core queries on purpose: a large discovered-provider set can make the
-    // subsidy `address` array exceed an RPC's filter/body limit. If that query fails we degrade
-    // ONLY subsidy indexing for this range (log + empty) instead of throwing — which in the
-    // caller would skip the whole range and silently drop every event type on the chain.
-    let subsidyLogs: ethers.Log[] = []
-    const subsidyAddresses = getSubsidyAddressesForChain(network, config)
-    if (subsidyAddresses.length > 0) {
-      try {
-        subsidyLogs = await provider.getLogs({
-          fromBlock: startIndex,
-          toBlock,
-          address: subsidyAddresses,
-          topics: [SUBSIDY_EVENT_HASHES]
-        })
-      } catch (subErr) {
-        INDEXER_LOGGER.throttled(
-          `indexer-subsidy-getlogs-${network}`,
-          LOG_LEVELS_STR.LEVEL_WARN,
-          `Chain ${network}: subsidy getLogs ${startIndex}-${toBlock} failed (${errorSummary(
-            subErr
-          )}); subsidy events for this range skipped (core indexing unaffected). The subsidy ` +
-            `provider address set may be too large for the RPC's filter limit.`
-        )
-      }
-    }
-
-    // Merge, de-duplicate by (txHash, logIndex) — defensive: identical (tx, index) is the same
-    // log, so should a log ever be returned by two of the queries it is processed once — then
-    // preserve chain order (block, then log index) so downstream sees the same sequence a single
-    // getLogs call would.
+    // De-duplicate by (txHash, logIndex) — defensive: should a log ever be returned by two of the
+    // core queries it is processed once — then preserve chain order (block, then log index) so
+    // downstream sees the same sequence a single getLogs call would.
     const byId = new Map<string, ethers.Log>()
-    for (const log of [...coreLogs, ...subsidyLogs]) {
+    for (const log of coreLogs) {
       byId.set(`${log.transactionHash}-${log.index}`, log)
     }
     const blockLogs = Array.from(byId.values())
@@ -217,6 +187,42 @@ export const retrieveChunkEvents = async (
     )
     throw new Error(` Error processing chunk of blocks events ${error.message}`)
   }
+}
+
+/**
+ * The subsidy-provider events over [lastIndexedBlock+1, lastIndexedBlock+count], ADDRESS-FILTERED
+ * to the subsidy providers this node knows on `network` (config + address book + discovered).
+ * ethers accepts an array for `address`; because it is address-scoped this never returns a log
+ * from an unrelated contract, and a subsidy event whose signature collides with an escrow event
+ * (e.g. `Withdraw`) is still unambiguously a subsidy log here. Returns [] when the node knows no
+ * providers on this chain.
+ *
+ * Decoupled from retrieveChunkEvents on purpose and driven by the ChainIndexer's own retryable
+ * subsidy cursor: this THROWS on a getLogs failure so the caller holds its subsidy cursor and
+ * re-sweeps the range later, instead of silently advancing past it (a failed range would otherwise
+ * drop every subsidy event in it). A subsidy failure must never fail the core chunk. (Dispatch of
+ * these logs is by emitting address, not topic0 — see processChunkLogs/SubsidyEventProcessor.)
+ */
+export const retrieveSubsidyChunkEvents = async (
+  provider: FallbackProvider,
+  network: number,
+  lastIndexedBlock: number,
+  count: number,
+  config?: OceanNodeConfig
+): Promise<ethers.Log[]> => {
+  const subsidyAddresses = getSubsidyAddressesForChain(network, config)
+  if (subsidyAddresses.length === 0) return []
+  const startIndex = lastIndexedBlock + 1
+  const toBlock = lastIndexedBlock + count
+  const logs = await provider.getLogs({
+    fromBlock: startIndex,
+    toBlock,
+    address: subsidyAddresses,
+    topics: [SUBSIDY_EVENT_HASHES]
+  })
+  // Chain order (block, then log index) so characteristics/config events apply oldest-first.
+  logs.sort((a, b) => a.blockNumber - b.blockNumber || a.index - b.index)
+  return logs
 }
 
 export function findEventByKey(keyToFind: string): NetworkEvent {

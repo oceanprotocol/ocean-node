@@ -664,6 +664,16 @@ export class ElasticsearchSubsidyEventDatabase extends AbstractSubsidyEventDatab
     try {
       const client = await this.client()
       const { from, limit } = escrowPage(offset, size)
+      // A page past Elasticsearch's result window (from + size > 10000) makes client.search throw;
+      // that would surface as a 503 ("query failed"). It is a paging limit, not an outage, so
+      // return an empty page instead (mirrors the log store's fetchLogPage guard). SQL stores have
+      // no such window and are left unchanged.
+      if (from + limit > MAX_RESULT_WINDOW) {
+        DATABASE_LOGGER.debug(
+          `Subsidy events page past the ${MAX_RESULT_WINDOW}-row result window (from=${from}, size=${limit}); returning an empty page.`
+        )
+        return []
+      }
       const query = buildElasticQuery(filters)
       // Sort by the unique keyword `id` so from/size paging is deterministic across calls
       // (ES's default _score order ties every doc for a filter-only query). It stabilizes the
@@ -760,6 +770,15 @@ export class ElasticsearchSubsidyProviderDatabase extends AbstractSubsidyProvide
     try {
       const client = await this.client()
       const { from, limit } = escrowPage(offset, size)
+      // Past Elasticsearch's result window (from + size > 10000) client.search throws; return an
+      // empty page rather than letting it surface as a 503 (a paging limit, not an outage). SQL
+      // stores have no such window and are left unchanged.
+      if (from + limit > MAX_RESULT_WINDOW) {
+        DATABASE_LOGGER.debug(
+          `Subsidy providers page past the ${MAX_RESULT_WINDOW}-row result window (from=${from}, size=${limit}); returning an empty page.`
+        )
+        return []
+      }
       const query = buildElasticQuery(filters)
       // Sort by the unique keyword `id` so from/size paging is deterministic across calls
       // (notably hydrateDiscoveredSubsidyProviders, which pages through every provider). It

@@ -2,6 +2,7 @@ import { expect } from 'chai'
 import { ethers } from 'ethers'
 import {
   retrieveChunkEvents,
+  retrieveSubsidyChunkEvents,
   SUBSIDY_EVENT_HASHES
 } from '../../components/Indexer/utils.js'
 import { getSubsidyAddressesForChain } from '../../utils/address.js'
@@ -57,27 +58,27 @@ const log = (blockNumber: number, index: number): ethers.Log =>
   ({ blockNumber, index }) as unknown as ethers.Log
 
 describe('retrieveChunkEvents escrow address filtering', () => {
-  it('splits into three queries (non-escrow, escrow, subsidy) on a chain where Escrow and subsidy providers are deployed', async () => {
-    const { provider, calls } = makeProvider([[], [], []])
+  it('splits into two queries (non-escrow + escrow) on a chain where Escrow is deployed', async () => {
+    const { provider, calls } = makeProvider([[], []])
 
     await retrieveChunkEvents(null as any, provider, CHAIN_WITH_ESCROW, 100, 50)
 
-    // Base has both an Escrow contract and SubsidyProviders in the address book, so all three
-    // query groups fire: topic-only (non-escrow), single-address (escrow), address-array (subsidy).
-    expect(calls.length, 'should issue exactly three getLogs queries').to.equal(3)
+    // Core chunk only: topic-only (non-escrow) + single-address (escrow). Subsidy-provider events
+    // are fetched SEPARATELY by retrieveSubsidyChunkEvents (its own retryable cursor), never here —
+    // so even on Base (which has SubsidyProviders in the address book) no subsidy query is issued.
+    expect(calls.length, 'should issue exactly two getLogs queries').to.equal(2)
 
     const nonEscrowCall = calls.find((c) => c.address === undefined)
     const escrowCall = calls.find((c) => typeof c.address === 'string')
-    const subsidyCall = calls.find((c) => Array.isArray(c.address))
     expect(nonEscrowCall, 'one query must be topic-only').to.not.equal(undefined)
     expect(
       escrowCall,
       'one query must carry a single Escrow address filter'
     ).to.not.equal(undefined)
     expect(
-      subsidyCall,
-      'one query must carry the subsidy address-array filter'
-    ).to.not.equal(undefined)
+      calls.find((c) => Array.isArray(c.address)),
+      'retrieveChunkEvents must NOT issue the address-array subsidy query'
+    ).to.equal(undefined)
 
     // escrow query: filtered to the Escrow contract, topics are the escrow signatures only
     expect((escrowCall.address as string).toLowerCase()).to.equal(
@@ -92,14 +93,7 @@ describe('retrieveChunkEvents escrow address filtering', () => {
     expect(nonEscrowCall.topics[0]).to.include(metadataCreatedTopic0)
     expect(nonEscrowCall.topics[0]).to.not.include(depositTopic0)
 
-    // subsidy query: address-scoped to the known subsidy providers for the chain, topics are
-    // the subsidy-provider event signatures only
-    expect(subsidyCall.address).to.have.members(
-      getSubsidyAddressesForChain(CHAIN_WITH_ESCROW)
-    )
-    expect(subsidyCall.topics[0]).to.have.members(SUBSIDY_EVENT_HASHES)
-
-    // all queries cover the same block range
+    // both queries cover the same block range
     for (const c of calls) {
       expect(c.fromBlock).to.equal(101)
       expect(c.toBlock).to.equal(150)
@@ -137,6 +131,61 @@ describe('retrieveChunkEvents escrow address filtering', () => {
       [120, 1],
       [120, 2],
       [150, 0]
+    ])
+  })
+})
+
+describe('retrieveSubsidyChunkEvents', () => {
+  it('address-filters subsidy events to the known providers for the chain', async () => {
+    const { provider, calls } = makeProvider([[]])
+
+    await retrieveSubsidyChunkEvents(provider, CHAIN_WITH_ESCROW, 100, 50)
+
+    expect(calls.length, 'exactly one address-scoped subsidy query').to.equal(1)
+    expect(calls[0].address).to.have.members(
+      getSubsidyAddressesForChain(CHAIN_WITH_ESCROW)
+    )
+    expect(calls[0].topics[0]).to.have.members(SUBSIDY_EVENT_HASHES)
+    expect(calls[0].fromBlock).to.equal(101)
+    expect(calls[0].toBlock).to.equal(150)
+  })
+
+  it('issues no query and returns [] when the node knows no providers on the chain', async () => {
+    const { provider, calls } = makeProvider([[]])
+
+    const result = await retrieveSubsidyChunkEvents(provider, CHAIN_WITHOUT_ESCROW, 0, 10)
+
+    expect(calls.length, 'no getLogs with an empty address set').to.equal(0)
+    expect(result).to.deep.equal([])
+  })
+
+  it('propagates a getLogs failure so the caller can hold its cursor and retry', async () => {
+    const provider = {
+      getLogs: () => Promise.reject(new Error('filter too large'))
+    } as any
+
+    let threw = false
+    try {
+      await retrieveSubsidyChunkEvents(provider, CHAIN_WITH_ESCROW, 100, 50)
+    } catch {
+      threw = true
+    }
+    expect(threw, 'a subsidy getLogs failure must propagate (not be swallowed)').to.equal(
+      true
+    )
+  })
+
+  it('returns logs sorted by (block, log index)', async () => {
+    const provider = {
+      getLogs: () => Promise.resolve([log(120, 2), log(120, 1), log(101, 5)])
+    } as any
+
+    const result = await retrieveSubsidyChunkEvents(provider, CHAIN_WITH_ESCROW, 100, 50)
+
+    expect(result.map((l) => [l.blockNumber, l.index])).to.deep.equal([
+      [101, 5],
+      [120, 1],
+      [120, 2]
     ])
   })
 })

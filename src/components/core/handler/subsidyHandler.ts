@@ -22,6 +22,27 @@ import {
 const VALID_MODES: SubsidyMode[] = ['both', 'refund', 'prepaid']
 const VALID_KINDS: SubsidyKind[] = ['rolling-window', 'one-time']
 
+// offset/size are paging controls; reject non-integer / negative values up front so a bad input
+// (a non-numeric query param the route coerces to NaN, or a fractional page size ES would reject)
+// is a clean 400 instead of a 503 or odd store behavior. undefined is allowed — each store then
+// applies its own default page size.
+function validatePaging(command: {
+  offset?: number
+  size?: number
+}): ValidateParams | null {
+  for (const field of ['offset', 'size'] as const) {
+    const value = command[field]
+    if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+      return {
+        valid: false,
+        status: 400,
+        reason: `${field} must be a non-negative integer`
+      }
+    }
+  }
+  return null
+}
+
 // getSubsidyEvents — query the indexed subsidy-provider EVENTS. Mirrors getEscrowEvents (same
 // native/client range handling); public read on both HTTP and P2P.
 export class SubsidyEventsHandler extends CommandHandler {
@@ -37,6 +58,8 @@ export class SubsidyEventsHandler extends CommandHandler {
     if (!rangeCheck.valid) {
       return { valid: false, status: 400, reason: rangeCheck.reason }
     }
+    const pagingCheck = validatePaging(command)
+    if (pagingCheck) return pagingCheck
     // Public read: no auth gate (same policy as getEscrowEvents).
     return validateCommandParameters(command, [])
   }
@@ -141,6 +164,8 @@ export class SubsidyProvidersHandler extends CommandHandler {
         reason: `kind must be one of: ${VALID_KINDS.join(', ')}`
       }
     }
+    const pagingCheck = validatePaging(command)
+    if (pagingCheck) return pagingCheck
     return validateCommandParameters(command, [])
   }
 

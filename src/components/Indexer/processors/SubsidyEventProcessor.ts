@@ -201,6 +201,18 @@ export class SubsidyEventProcessor extends BaseEventProcessor {
         return null
       }
       const result = await subsidyEvents.create(record)
+      if (!result) {
+        // The store returns null on a WRITE failure (vs the event row on success, [] is not a
+        // thing here). Signal it DISTINCTLY from a skip — a skip returns null (see the address
+        // backstop above and the decode guard) — by returning false, so the ChainIndexer's
+        // retryable subsidy sweep holds its cursor and re-sweeps this range instead of advancing
+        // past a lost event. create is idempotent on `txHash-logIndex`, so the retry never
+        // duplicates. (See #6: a failed subsidy write must not advance the crawl past the event.)
+        INDEXER_LOGGER.error(
+          `[Subsidy] failed to store ${decoded.name} ${record.id} on chain ${chainId}`
+        )
+        return false
+      }
       INDEXER_LOGGER.debug(
         `[Subsidy] ${decoded.name} indexed for tx ${event.transactionHash} on chain ${chainId}`
       )
