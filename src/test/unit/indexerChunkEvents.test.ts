@@ -1,6 +1,9 @@
 import { expect } from 'chai'
 import { ethers } from 'ethers'
-import { retrieveChunkEvents, SUBSIDY_EVENT_HASHES } from '../../components/Indexer/utils.js'
+import {
+  retrieveChunkEvents,
+  SUBSIDY_EVENT_HASHES
+} from '../../components/Indexer/utils.js'
 import { getSubsidyAddressesForChain } from '../../utils/address.js'
 import { ESCROW_EVENTS, EVENTS, EVENT_HASHES } from '../../utils/constants.js'
 
@@ -67,12 +70,14 @@ describe('retrieveChunkEvents escrow address filtering', () => {
     const escrowCall = calls.find((c) => typeof c.address === 'string')
     const subsidyCall = calls.find((c) => Array.isArray(c.address))
     expect(nonEscrowCall, 'one query must be topic-only').to.not.equal(undefined)
-    expect(escrowCall, 'one query must carry a single Escrow address filter').to.not.equal(
-      undefined
-    )
-    expect(subsidyCall, 'one query must carry the subsidy address-array filter').to.not.equal(
-      undefined
-    )
+    expect(
+      escrowCall,
+      'one query must carry a single Escrow address filter'
+    ).to.not.equal(undefined)
+    expect(
+      subsidyCall,
+      'one query must carry the subsidy address-array filter'
+    ).to.not.equal(undefined)
 
     // escrow query: filtered to the Escrow contract, topics are the escrow signatures only
     expect((escrowCall.address as string).toLowerCase()).to.equal(
