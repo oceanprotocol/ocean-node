@@ -2,6 +2,7 @@ import { ethers, Signer, FallbackProvider, Interface, LogDescription } from 'eth
 import { INDEXER_LOGGER } from '../../../utils/logging/common.js'
 import { BaseEventProcessor } from './BaseProcessor.js'
 import { getSubsidyAddressesForChain } from '../../../utils/address.js'
+import { QueryError } from '../../database/BaseDatabase.js'
 import { OceanNodeConfig } from '../../../@types/OceanNode.js'
 import {
   SubsidyEvent,
@@ -237,6 +238,16 @@ export class SubsidyEventProcessor extends BaseEventProcessor {
       return result
     } catch (err) {
       this.rethrowIfProviderError(err)
+      // A write the store could not run surfaces as QueryError (the SQL stores' orNull rethrows it
+      // rather than returning null). Treat it like any other subsidy WRITE failure: return false so
+      // the sweep holds its cursor and re-sweeps the range (idempotently), instead of null — which
+      // the sweep reads as "nothing failed" and advances past the event (#6).
+      if (err instanceof QueryError) {
+        INDEXER_LOGGER.error(
+          `[Subsidy] subsidy_events write could not run (QueryError) on chain ${chainId}: ${err.message}`
+        )
+        return false
+      }
       INDEXER_LOGGER.error(`Error processing Subsidy event: ${err.message}`)
       return null
     }

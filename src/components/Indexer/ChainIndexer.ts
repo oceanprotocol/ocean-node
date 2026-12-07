@@ -526,7 +526,9 @@ export class ChainIndexer {
    *
    * Advances at most one core chunk per tick. In steady state that keeps the subsidy cursor in
    * lockstep with the core cursor; after an outage the subsidy cursor lags and catches up once the
-   * failing condition clears. Never throws (any failure just leaves the cursor unadvanced).
+   * failing condition clears. A data/RPC failure just leaves the cursor unadvanced (logged); the
+   * only throw is IndexerStoppedError when stop() interrupts a raced read, which the caller's loop
+   * handler turns into a clean break.
    */
   private async sweepSubsidyEvents(
     signer: Signer,
@@ -537,9 +539,27 @@ export class ChainIndexer {
     const chainId = this.blockchain.getSupportedChain()
     // First sweep of the run: resume from the DURABLE cursor if one is stored and still behind the
     // core resume point (a previous run stopped before the sweep caught up — re-sweep that range,
-    // idempotently, rather than skip it). Otherwise anchor to the core resume point.
+    // idempotently, rather than skip it). Otherwise anchor to the core resume point. The read is
+    // raced against stop (so a stalled DB read cannot hold up stop()); a stop propagates to the
+    // loop handler, while a genuine read FAILURE leaves the cursor unset and retries next tick —
+    // never anchoring to coreStartBlock on an error (which would skip an un-swept range).
     if (this.subsidyCursor === null) {
-      const persisted = await this.db.indexer.retrieveSubsidyCursor(chainId)
+      let persisted: number | null
+      try {
+        persisted = await this.raceStop(
+          this.db.indexer.retrieveSubsidyCursor(chainId),
+          'retrieveSubsidyCursor'
+        )
+      } catch (error) {
+        if (error instanceof IndexerStoppedError) throw error
+        INDEXER_LOGGER.throttled(
+          `indexer-subsidy-cursor-read-${chainId}`,
+          LOG_LEVELS_STR.LEVEL_WARN,
+          `Chain ${chainId}: could not read the subsidy cursor (${errorSummary(error)}); ` +
+            `leaving it unset, will retry (core indexing unaffected).`
+        )
+        return
+      }
       this.subsidyCursor =
         persisted !== null && persisted < coreStartBlock ? persisted : coreStartBlock
     }

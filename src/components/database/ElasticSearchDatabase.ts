@@ -250,13 +250,14 @@ export class ElasticsearchIndexerDatabase extends AbstractIndexerDatabase {
       const block = (result._source as { lastIndexedBlock?: number })?.lastIndexedBlock
       return typeof block === 'number' ? block : null
     } catch (error) {
-      // 404 = not stored yet (normal). Any other error → null (a conservative anchor to the core
-      // cursor); it is logged so a persistent DB fault is visible.
+      // 404 = no cursor stored yet (normal → null, anchor to the core resume point). Any OTHER
+      // error must NOT look like "no cursor" (which would skip an un-swept range): rethrow it so
+      // the caller (the subsidy sweep) leaves the cursor unset and retries on the next tick.
       if (isStatus(error, 404)) return null
       DATABASE_LOGGER.error(
         `Error when reading the subsidy cursor on network ${network}: ${error.message}`
       )
-      return null
+      throw error
     }
   }
 

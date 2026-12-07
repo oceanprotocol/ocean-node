@@ -281,8 +281,11 @@ the core indexing cursor. If a subsidy `getLogs` fails (e.g. the known-provider 
 an RPC's filter limit) or a subsidy write fails transiently, that block range is **held and
 re-swept** on a later tick rather than skipped — without ever holding back core indexing (DDOs,
 orders, escrow). Writes are idempotent (`txHash-logIndex`), so a re-sweep never duplicates. The
-cursor is in-memory (re-anchored to the core cursor on restart); a newly discovered provider's
-pre-registration events are backfilled over a bounded window when it is first seen.
+cursor is held in memory during a run and **persisted after each sweep step**: on restart it
+resumes from the stored value when that value is still behind the chunk's start block (re-sweeping a
+range the previous run had not finished), and re-anchors to the chunk's start block when no value is
+stored or the stored value is at or past it. A newly discovered provider's pre-registration events
+are additionally backfilled over a bounded window when it is first seen.
 
 A future subsidy-contract version is indexed by registering its ABI + address. Identification needs
 no change (dispatch is by emitting address), but any **new or renamed event signature** must also be

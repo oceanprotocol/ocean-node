@@ -59,17 +59,16 @@ export class SqlIndexerDatabase extends AbstractIndexerDatabase {
     return `subsidy-${network}`
   }
 
-  retrieveSubsidyCursor(network: number): Promise<number | null> {
-    return orNull(
-      `Error when reading the subsidy cursor of network ${network}`,
-      async () => {
-        const row = await this.db.get<{ lastIndexedBlock: number }>(
-          'SELECT "lastIndexedBlock" FROM indexer WHERE "id" = ?',
-          [this.subsidyId(network)]
-        )
-        return row ? row.lastIndexedBlock : null
-      }
+  // NOT wrapped in orNull: a read FAILURE must propagate, not be converted to null. null here means
+  // "no cursor stored yet" (anchor to the core resume point); a false null on a transient DB error
+  // would instead look like "no cursor" and skip an un-swept range. The caller (the subsidy sweep)
+  // catches a thrown read error, leaves the cursor unset and retries on the next tick.
+  async retrieveSubsidyCursor(network: number): Promise<number | null> {
+    const row = await this.db.get<{ lastIndexedBlock: number }>(
+      'SELECT "lastIndexedBlock" FROM indexer WHERE "id" = ?',
+      [this.subsidyId(network)]
     )
+    return row ? row.lastIndexedBlock : null
   }
 
   async updateSubsidyCursor(network: number, lastIndexedBlock: number): Promise<void> {
