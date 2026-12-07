@@ -9,7 +9,15 @@ export const PROTOCOL_COMMANDS = {
   ENCRYPT_FILE: 'encryptFile',
   DECRYPT_DDO: 'decryptDDO',
   GET_DDO: 'getDDO',
+  // deprecated; kept as in 6.0.0: the query items replace it
   QUERY: 'query',
+  QUERY_ASSETS: 'queryAssets',
+  QUERY_ORDERS: 'queryOrders',
+  QUERY_TAGS: 'queryTags',
+  QUERY_OWNERS: 'queryOwners',
+  QUERY_STATS: 'queryStats',
+  QUERY_ESCROW_EVENTS: 'queryEscrowEvents',
+  QUERY_ACCESS_LISTS: 'queryAccessLists',
   NONCE: 'nonce',
   STATUS: 'status',
   DETAILED_STATUS: 'detailedStatus',
@@ -54,6 +62,7 @@ export const PROTOCOL_COMMANDS = {
   PERSISTENT_STORAGE_GET_FILE_OBJECT: 'persistentStorageGetFileObject',
   PERSISTENT_STORAGE_DELETE_FILE: 'persistentStorageDeleteFile',
   PERSISTENT_STORAGE_DOWNLOAD_FILE: 'persistentStorageDownloadFile',
+  // deprecated; kept as in 6.0.0: queryAccessLists and queryEscrowEvents replace them
   GET_ACCESS_LIST: 'getAccessList',
   SEARCH_ACCESS_LIST: 'searchAccessList',
   GET_ESCROW_EVENTS: 'getEscrowEvents',
@@ -77,6 +86,13 @@ export const SUPPORTED_PROTOCOL_COMMANDS: string[] = [
   PROTOCOL_COMMANDS.DECRYPT_DDO,
   PROTOCOL_COMMANDS.GET_DDO,
   PROTOCOL_COMMANDS.QUERY,
+  PROTOCOL_COMMANDS.QUERY_ASSETS,
+  PROTOCOL_COMMANDS.QUERY_ORDERS,
+  PROTOCOL_COMMANDS.QUERY_TAGS,
+  PROTOCOL_COMMANDS.QUERY_OWNERS,
+  PROTOCOL_COMMANDS.QUERY_STATS,
+  PROTOCOL_COMMANDS.QUERY_ESCROW_EVENTS,
+  PROTOCOL_COMMANDS.QUERY_ACCESS_LISTS,
   PROTOCOL_COMMANDS.STATUS,
   PROTOCOL_COMMANDS.DETAILED_STATUS,
   PROTOCOL_COMMANDS.FIND_DDO,
@@ -954,6 +970,9 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
 export const CONNECTION_HISTORY_DELETE_THRESHOLD = 300
 // 1 minute
 export const CONNECTIONS_RATE_INTERVAL = 60 * 1000
+// page size for the client-side escrow range scan
+export const ESCROW_SCAN_PAGE_SIZE = 250
+
 // Upper bound on how many escrow rows the handler will scan from the store when a client-side
 // (BigInt) range filter is active. Keeps deep pagination bounded; beyond this the result is
 // whatever matched within the scanned window.

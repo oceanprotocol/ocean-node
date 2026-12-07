@@ -35,6 +35,7 @@ export function parseRangeParams(
   return ranges
 }
 
+// deprecated; kept as in 6.0.0: POST /api/query/escrowEvents replaces it
 escrowRoutes.get(
   '/api/services/escrow/events',
   async (req: Request, res: Response): Promise<void> => {

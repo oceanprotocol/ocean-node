@@ -5,12 +5,17 @@ import {
   AbstractDdoDatabase,
   QueryError
 } from '../../../components/database/BaseDatabase.js'
+import { Readable } from 'stream'
 import {
   assetConditions,
   parseQueryRequest,
   sortOf
 } from '../../../components/database/assetQuery.js'
-import { runQuery } from '../../../components/core/handler/queryHandler.js'
+import { QueryHandler } from '../../../components/core/handler/queryHandler.js'
+import { PROTOCOL_COMMANDS } from '../../../utils/constants.js'
+import { streamToObject } from '../../../utils/util.js'
+import { runItemQuery } from '../../../components/core/handler/itemQueryHandler.js'
+import { parseItemQuery } from '../../../components/database/itemQuery.js'
 import { SqlDdoDatabase } from '../../../components/database/sql/SqlDdo.js'
 import { SqlDocuments } from '../../../components/database/sql/SqlDocuments.js'
 import type { SqlClient } from '../../../components/database/sql/SqlClient.js'
@@ -524,24 +529,62 @@ const CASES: Case[] = [
   }
 ]
 
-// the query as the handler runs it, on a database with this DDO store only
+// the query item as the handler runs it, on a database with this DDO store only
 function run(store: AbstractDdoDatabase, body: Record<string, any>) {
-  return runQuery({ ddo: store } as any, parseQueryRequest(body))
+  const { type = 'assets', ...request } = body
+  return runItemQuery({ ddo: store } as any, type, parseItemQuery(type, request))
+}
+
+// the deprecated query of 6.0.0 (POST /api/query), as its handler runs it
+async function runQuery600(store: AbstractDdoDatabase, body: Record<string, any>) {
+  const node: any = {
+    getRequestMap: () => new Map(),
+    getConfig: () => ({ rateLimit: 1000 }),
+    getDatabase: () => Promise.resolve({ ddo: store })
+  }
+  const response = await new QueryHandler(node).handle({
+    command: PROTOCOL_COMMANDS.QUERY,
+    query: body,
+    caller: '127.0.0.1'
+  })
+  return streamToObject(response.stream as Readable)
+}
+
+// a case that the 6.0.0 query also accepts
+function in600(body: Record<string, any>): boolean {
+  try {
+    parseQueryRequest(body)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function checkAnswer(answer: any, c: Case, query600: boolean): void {
+  if (c.answer) {
+    // 6.0.0 tags have no orders
+    const results = query600
+      ? c.answer.map(({ tag, count }) => ({ tag, count }))
+      : c.answer
+    expect(answer).to.deep.equal({ results, totalResults: results.length })
+    return
+  }
+  const ids = answer.results.map((ddo: any) => ddo.id)
+  if (c.anyOrder) expect([...ids].sort()).to.deep.equal([...c.ids].sort())
+  else expect(ids).to.deep.equal(c.ids)
+  if (c.total !== undefined) expect(answer.totalResults).to.equal(c.total)
 }
 
 function checkCases(getStore: () => AbstractDdoDatabase): void {
   for (const c of CASES) {
     it(c.name, async () => {
-      const answer: any = await run(getStore(), c.body)
-      if (c.answer) {
-        expect(answer).to.deep.equal({ results: c.answer, totalResults: c.answer.length })
-        return
-      }
-      const ids = answer.results.map((ddo: any) => ddo.id)
-      if (c.anyOrder) expect([...ids].sort()).to.deep.equal([...c.ids].sort())
-      else expect(ids).to.deep.equal(c.ids)
-      if (c.total !== undefined) expect(answer.totalResults).to.equal(c.total)
+      checkAnswer(await run(getStore(), c.body), c, false)
     })
+    if (in600(c.body)) {
+      it(`${c.name} (6.0.0 query)`, async () => {
+        checkAnswer(await runQuery600(getStore(), c.body), c, true)
+      })
+    }
   }
 }
 
@@ -633,28 +676,13 @@ describe('Query of the node: the request', () => {
     expect(invalid({ type: 'logs' })).to.contain('type')
   })
 
-  it('refuses a negative ordersMin and a price that is not a number', () => {
-    expect(invalid({ filter: { ordersMin: -1 } })).to.contain('filter.ordersMin')
-    expect(invalid({ filter: { priceMin: 'x' } })).to.contain('filter.priceMin')
-  })
-
   it('refuses a page past the first 10000 documents', () => {
     expect(invalid({ page: 101, size: 100 })).to.contain('10000')
     expect(parseQueryRequest({ page: 100, size: 100 })).to.include({ page: 100 })
   })
 
-  it('an orders query names an account or an asset', () => {
-    for (const filter of [{}, { nftAddresses: ['0x1'] }, { types: ['startOrder'] }]) {
-      expect(invalid({ type: 'orders', filter })).to.contain(
-        'consumer, payer, dids or datatokenAddresses'
-      )
-    }
-    expect(
-      invalid({ type: 'orders', filter: { consumer: '0x1', after: -1 } })
-    ).to.contain('filter.after')
-    expect(
-      parseQueryRequest({ type: 'orders', filter: { dids: ['did:op:1'], after: 1 } })
-    ).to.include({ type: 'orders' })
+  it('an orders query needs a consumer or a payer', () => {
+    expect(invalid({ type: 'orders', filter: {} })).to.contain('filter')
     expect(parseQueryRequest({ type: 'orders', filter: { payer: '0x1' } })).to.deep.equal(
       {
         type: 'orders',
@@ -673,5 +701,72 @@ describe('Query of the node: the request', () => {
       { paths: ['indexedMetadata.nft.state'], noneOf: [5] },
       { paths: ['indexedMetadata.purgatory.state'], noneOf: [true] }
     ])
+  })
+})
+
+describe('Query items: the request', () => {
+  const invalid = (item: any, body: unknown) => {
+    try {
+      parseItemQuery(item, body)
+    } catch (error) {
+      expect(error).to.be.instanceOf(QueryError)
+      return error.message
+    }
+    throw new Error('no error')
+  }
+
+  it('fills the defaults: page 1, size 1000; refuses a type', () => {
+    expect(parseItemQuery('assets', {})).to.deep.equal({
+      filter: {},
+      page: 1,
+      size: 1000
+    })
+    expect(invalid('assets', { type: 'assets' })).to.contain('type')
+  })
+
+  it('each item takes only its own fields', () => {
+    expect(invalid('accessLists', { filter: { color: 'red' } })).to.contain('color')
+    expect(invalid('tags', { page: 2 })).to.contain('page')
+    expect(invalid('stats', { size: 10 })).to.contain('size')
+  })
+
+  it('refuses an Elasticsearch body, and names the format of an item', () => {
+    expect(invalid('assets', { query: { match_all: {} } })).to.contain(
+      '{ filter, sort, page, size }'
+    )
+  })
+
+  it('refuses a negative ordersMin and a price that is not a number', () => {
+    expect(invalid('assets', { filter: { ordersMin: -1 } })).to.contain(
+      'filter.ordersMin'
+    )
+    expect(invalid('assets', { filter: { priceMin: 'x' } })).to.contain('filter.priceMin')
+  })
+
+  it('refuses a page past the first 10000 documents', () => {
+    expect(
+      invalid('orders', { filter: { payer: '0x1' }, page: 101, size: 100 })
+    ).to.contain('10000')
+  })
+
+  it('an orders query names an account or an asset', () => {
+    for (const filter of [{}, { nftAddresses: ['0x1'] }, { types: ['startOrder'] }]) {
+      expect(invalid('orders', { filter })).to.contain(
+        'consumer, payer, dids or datatokenAddresses'
+      )
+    }
+    expect(invalid('orders', { filter: { consumer: '0x1', after: -1 } })).to.contain(
+      'filter.after'
+    )
+    expect(parseItemQuery('orders', { filter: { payer: '0x1' } })).to.deep.equal({
+      filter: { payer: '0x1' },
+      page: 1,
+      size: 1000
+    })
+  })
+
+  it('the 6.0.0 query keeps its filters: ordersMin is not one of them', () => {
+    expect(() => parseQueryRequest({ filter: { ordersMin: 1 } })).to.throw(QueryError)
+    expect(() => parseQueryRequest({ type: 'owners' })).to.throw(QueryError)
   })
 })

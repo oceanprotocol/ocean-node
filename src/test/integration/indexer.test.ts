@@ -48,7 +48,7 @@ import { QueryCommand } from '../../@types/commands.js'
 import { getConfiguration } from '../../utils/config.js'
 import { EncryptMethod } from '../../@types/fileObject.js'
 import { deleteIndexedMetadataIfExists } from '../../utils/asset.js'
-import { orderConditions } from '../../components/database/assetQuery.js'
+import { orderConditions } from '../../components/database/itemQuery.js'
 import { ProviderFees } from '../../components/core/utils/feesHandler.js'
 
 describe('**********         Indexer stores a new metadata events and orders.', () => {
@@ -617,7 +617,7 @@ describe('**********         Indexer stores a new metadata events and orders.', 
         (stat: any) =>
           stat.datatokenAddress.toLowerCase() === datatokenAddress.toLowerCase()
       )
-    const { totalResults } = await database.order.find(
+    const { totalResults } = await database.order.query(
       orderConditions({ dids: [assetDID], datatokenAddresses: [datatokenAddress] }),
       { offset: 0, limit: 0 }
     )

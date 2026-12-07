@@ -20,6 +20,8 @@ import { FeesHandler } from './feesHandler.js'
 import { BaseHandler, CommandHandler } from './handler.js'
 import { NonceHandler } from './nonceHandler.js'
 import { QueryHandler } from './queryHandler.js'
+import { ItemQueryHandler, QUERY_ITEM_COMMANDS } from './itemQueryHandler.js'
+import type { QueryItem } from '../../database/itemQuery.js'
 import { DetailedStatusHandler, StatusHandler } from './statusHandler.js'
 import { OceanNode } from '../../../OceanNode.js'
 import { Command } from '../../../@types/commands.js'
@@ -123,6 +125,9 @@ export class CoreHandlersRegistry {
     this.registerCoreHandler(PROTOCOL_COMMANDS.ENCRYPT_FILE, new EncryptFileHandler(node))
     this.registerCoreHandler(PROTOCOL_COMMANDS.GET_DDO, new GetDdoHandler(node))
     this.registerCoreHandler(PROTOCOL_COMMANDS.QUERY, new QueryHandler(node))
+    for (const [item, command] of Object.entries(QUERY_ITEM_COMMANDS)) {
+      this.registerCoreHandler(command, new ItemQueryHandler(node, item as QueryItem))
+    }
     this.registerCoreHandler(PROTOCOL_COMMANDS.STATUS, new StatusHandler(node))
     this.registerCoreHandler(
       PROTOCOL_COMMANDS.DETAILED_STATUS,

@@ -9,86 +9,23 @@ import {
 import { CORE_LOGGER } from '../../../utils/logging/common.js'
 import { safeStringify } from '../../../utils/logging/redact.js'
 import type { Database } from '../../database/index.js'
+import { DdoStateKey, Found, QueryError } from '../../database/BaseDatabase.js'
 import {
-  DdoStateKey,
-  Found,
-  Group,
-  MAX_RESULT_WINDOW,
-  QueryError
-} from '../../database/BaseDatabase.js'
-import {
-  DDO_FIELDS,
   QueryRequest,
   assetConditions,
-  orderConditions,
   pageOf,
   parseQueryRequest,
   sortOf
 } from '../../database/assetQuery.js'
-import { searchEscrowEvents } from '../../database/escrowSearch.js'
-import { MAX_ESCROW_CLIENT_SCAN } from '../../../utils/constants.js'
-
-// the groups as the entries of an answer: the value under `name`, the assets under `countName`
-function entries(
-  groups: Group[],
-  name: string,
-  countName: string,
-  valueOf: (value: string) => unknown = String
-): Found<any> {
-  const results = groups.map(({ value, count, orders }) => ({
-    [name]: valueOf(value),
-    [countName]: count,
-    orders
-  }))
-  return { results, totalResults: results.length }
-}
 
 // The answer is { results, totalResults } for each type of query.
-export async function runQuery(
-  database: Database,
-  request: QueryRequest
-): Promise<Found<any>> {
+async function runQuery(database: Database, request: QueryRequest): Promise<Found<any>> {
   switch (request.type) {
     case 'orders':
-      return await database.order.find(orderConditions(request.filter), pageOf(request))
-    case 'tags':
-    case 'owners': {
-      const tags = request.type === 'tags'
-      const groups = await database.ddo.groups(
-        tags ? DDO_FIELDS.tags : DDO_FIELDS.owner,
-        assetConditions(request.filter),
-        request.size,
-        request.by
-      )
-      // tags keep `count`, as in 6.0.0
-      return entries(groups, tags ? 'tag' : 'owner', tags ? 'count' : 'assets')
-    }
-    case 'stats': {
-      const groups = await database.ddo.groups(
-        DDO_FIELDS.chainId,
-        assetConditions(request.filter),
-        MAX_RESULT_WINDOW,
-        'assets'
-      )
-      return entries(groups, 'chainId', 'count', Number)
-    }
-    case 'escrowEvents': {
-      const { by, order } = request.sort
-      const { complete, ...found } = await searchEscrowEvents(
-        database.escrow,
-        request.filter,
-        [{ paths: [by], order }],
-        pageOf(request)
-      )
-      // a total from part of the matches would look exact
-      if (!complete) {
-        throw new QueryError(
-          `More than ${MAX_ESCROW_CLIENT_SCAN} escrow events match the other filters, so the ` +
-            `node cannot check the amount range on all of them. Narrow the filter: chainId, ` +
-            `eventType or a block range.`
-        )
-      }
-      return found
+      return await database.order.find(request.filter, pageOf(request))
+    case 'tags': {
+      const tags = await database.ddo.tags(assetConditions(request.filter), request.size)
+      return { results: tags, totalResults: tags.length }
     }
     default:
       return await database.ddo.find(

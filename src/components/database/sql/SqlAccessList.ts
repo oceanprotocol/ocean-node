@@ -1,7 +1,7 @@
 import type { AccessListUser } from '../../../@types/AccessList.js'
 import type { OceanNodeDBConfig } from '../../../@types/OceanNode.js'
 import { DATABASE_LOGGER } from '../../../utils/logging/common.js'
-import { AbstractAccessListDatabase, Condition } from '../BaseDatabase.js'
+import { AbstractAccessListDatabase, Condition, Found, Page } from '../BaseDatabase.js'
 import type { SqlClient } from './SqlClient.js'
 import { SqlDocuments } from './SqlDocuments.js'
 import { orNull } from './orNull.js'
@@ -103,6 +103,15 @@ export class SqlAccessListDatabase extends AbstractAccessListDatabase {
       }
     )
     return lists ?? []
+  }
+
+  // the newest deployment first
+  query(conditions: Condition[], page: Page): Promise<Found> {
+    return this.lists.find(
+      conditions,
+      [{ paths: ['deploymentBlock'], order: 'desc' }],
+      page
+    )
   }
 
   delete(chainId: number, contractAddress: string) {

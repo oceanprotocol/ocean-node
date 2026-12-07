@@ -89,19 +89,27 @@ change it for the node and for the database before the first start. For the same
 remove the data volume of a database before you select that database again in the quickstart
 script: the script makes a new password, and the old volume keeps the old one.
 
-Frontends read DDOs through the node: `POST /api/query` (or the `query` command) to search,
-and `GET /api/ddo/:did` (or the `getDDO` command) for one DDO.
+Frontends read DDOs through the node: `POST /api/query/{item}` (or the command of the item)
+to search, and `GET /api/ddo/:did` (or the `getDDO` command) for one DDO.
 
 ## DDO search
 
-The query of the node is the same on all databases: a JSON object with a type, typed
-filters, a sort key and a page. It has the searches that the markets use, and nothing more.
-Each database runs it with its own fixed queries: there is no Elasticsearch query syntax, and
-an Elasticsearch body (with `query`, `from` or `index`) gives HTTP 400.
+The node has one query route for each item, `POST /api/query/{item}`, and one P2P command
+for each item (see [API.md](API.md#query-items)). The query is the same on all databases. It
+has the searches that the markets use, and nothing more. Each database runs it with its own
+fixed queries: there is no Elasticsearch query syntax, and an Elasticsearch body (with
+`query`, `from` or `index`) gives HTTP 400.
+
+### Query items
+
+The items are `assets`, `orders`, `tags`, `owners`, `stats`, `escrowEvents` and
+`accessLists`. Each item has its own request, and the node checks it before it runs the
+query. The request has no `type`: the item is in the path.
+
+`POST /api/query/assets`
 
 ```json
 {
-  "type": "assets",
   "filter": { "chainIds": [8996], "types": ["dataset"], "text": "weather" },
   "sort": { "by": "created", "order": "desc" },
   "page": 1,
@@ -109,14 +117,14 @@ an Elasticsearch body (with `query`, `from` or `index`) gives HTTP 400.
 }
 ```
 
-The answer is `{ "results": [...], "totalResults": 42 }`: one list for the DDOs of all
-versions (v4 and v5), sorted and paged over all of them.
+The answer is `{ "results": [...], "totalResults": 42 }`. For `assets` it is one list for the
+DDOs of all versions (v4 and v5), sorted and paged over all of them.
 
 | Field    | Value                                                                                                                                                                   |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `type`   | `assets` (the default), `orders`, `tags`, `owners`, `stats` or `escrowEvents`                                                                                           |
-| `filter` | The asset filters below. With `orders` and `escrowEvents`: the filters of their sections below                                                                          |
+| `filter` | `assets`, `tags`, `owners` and `stats`: the asset filters below. `orders`, `escrowEvents` and `accessLists`: the filters of their sections below                        |
 | `sort`   | `assets`: `by` is `created` (the event block), `orders`, `price`, `tokenSymbol` or `relevance`. `escrowEvents`: `by` is `block`. `order`: `asc` or `desc` (the default) |
+| `by`     | `tags` and `owners`: the rank, `assets` or `orders`                                                                                                                     |
 | `page`   | Starts at 1. `page` × `size` is 10000 at most. Not with `tags`, `owners` and `stats`                                                                                    |
 | `size`   | 0 to 10000, 1000 when absent. With `tags` and `owners`: the largest number of entries, 1 to 10000                                                                       |
 
@@ -149,16 +157,18 @@ hold. Each filter covers the field of a DDO v4 and of a DDO v5 (`credentialSubje
 | `trustedAlgorithmPublisher`                    | a compute service trusts the publisher (`"*"`: all publishers)                                                                 |
 | `indexedOnly`                                  | the DDO has `indexedMetadata`                                                                                                  |
 
-`type: "tags"` answers the distinct tags of the assets that match the filter. Each entry has
+`tags` answers the distinct tags of the assets that match the filter. Each entry has
 the number of assets and the sum of their orders:
 `{ "results": [{ "tag": "weather", "count": 2, "orders": 7 }], "totalResults": 1 }`.
-`type: "owners"` answers the owners in the same form, with `owner` in place of `tag` and
+`owners` answers the owners in the same form, with `owner` in place of `tag` and
 `assets` in place of `count`. `by` sets the rank: `assets` (the default of `tags`) or
 `orders` (the default of `owners`).
-`type: "stats"` answers the number of assets and the sum of their orders for each chain:
-`{ "results": [{ "chainId": 8996, "count": 4, "orders": 19 }], "totalResults": 1 }`.
+`stats` answers the number of assets and the sum of their orders for each chain:
+`{ "results": [{ "chainId": 8996, "count": 4, "orders": 19 }], "totalResults": 1 }`. For
+`tags`, `owners` and `stats`, `totalResults` is the number of entries in the answer, so `size`
+limits it.
 
-`type: "orders"` searches the orders, the newest first. The filter must have `consumer`,
+`orders` searches the orders, the newest first. The filter must have `consumer`,
 `payer`, `dids` or `datatokenAddresses`, so a query cannot list all orders. An order has no
 chain id. A DID is on one chain, but a datatoken or NFT address that two chains share gives
 the orders of both chains. A filter with only `consumer` or `payer` gives the orders of all
@@ -172,11 +182,23 @@ chains.
 | `types`                              | `startOrder`, `reuseOrder`                               |
 | `after`                              | the order time is at or after the value, in Unix seconds |
 
-`type: "escrowEvents"` searches the escrow events, with the filters of
-[getEscrowEvents](API.md#get-escrow-events). When `sort` is not set, the newest block comes
-first. With a range on an amount field, the node checks the range on at most 2000 events
-that match the other filters. When more match, the query answers 400: narrow the filter with
-`chainId`, `eventType` or a `block` range.
+`escrowEvents` searches the escrow events, with the filters of
+[getEscrowEvents](API.md#get-escrow-events); the ranges are in one `ranges` object, for
+example `{ "ranges": { "amount": { "min": "1000" } } }`. The addresses, the contract and
+`txId` match in any letter case. When `sort` is not set, the newest block comes first. The
+amounts, the expiry fields and the lock limits are uint256 values stored as text: with a
+range on one of them, the node checks the range on at most 2000 events that match the other
+filters. When more match, the query answers 400: narrow the filter with `chainId`,
+`eventType` or a `block` range.
+
+`accessLists` searches the access list contracts, the newest deployment first. Each result
+is a list with its users.
+
+| Filter              | Matches                                                |
+| ------------------- | ------------------------------------------------------ |
+| `wallet`            | a user of the list has this wallet, in any letter case |
+| `chainIds`          | the chain of the list is one of the values             |
+| `contractAddresses` | the contract address of the list is one of the values  |
 
 An address (owner, datatoken, NFT, consumer, payer) matches in any letter case. The databases
 differ in these points:
@@ -189,6 +211,28 @@ differ in these points:
 - The tags and owners of a `tags` or `owners` answer are in lower case on all databases, and
   a tag filter ignores the letter case. The other comparisons of SQLite and PostgreSQL also
   ignore the letter case; on Elasticsearch a type and an id must match exactly.
+
+### `POST /api/query` (deprecated)
+
+`POST /api/query` and the P2P command `query` keep the request and the answer of 6.0.0. The
+request is `{ type, filter, sort, page, size }`:
+
+- `type` is `assets` (the default), `orders` or `tags`.
+- The asset filters are those above without `ordersMin`, `priceMin` and `priceMax`.
+- The filter of `orders` is one `consumer` or one `payer`.
+- `tags` answers `{ "tag", "count" }`, with no `by`.
+- The text search only filters, so `relevance` gives the newest first on all databases.
+
+On Elasticsearch, the new DDO mapping (see the upgrade section below) also changes two
+answers of this route: tags are in lower case, so a `tags` answer and a tag filter ignore the
+letter case, and the `price` sort compares numbers. On all databases, a change of the
+metadata state now keeps the other NFT fields of a DDO, so an `owners` filter also finds a
+DDO after such a change.
+
+These routes and commands are deprecated in the same way, and keep the answer of 6.0.0:
+`GET /api/services/escrow/events` (`getEscrowEvents`), which `escrowEvents` replaces, and
+`GET /api/services/accesslists` and `GET /api/services/accesslists/:chainId/:contractAddress`
+(`searchAccessList`, `getAccessList`), which `accessLists` replaces.
 
 ## Upgrade from an older release, and a change of database
 
@@ -221,13 +265,13 @@ The price of a DDO is text, and Elasticsearch now keeps it as a number, so that 
 compares as one. The tags now ignore the letter case on Elasticsearch. Before the first
 start of this release, a node that uses Elasticsearch must also delete the DDO indices of
 the older release: `op_ddo_v4.1.0`, `op_ddo_v4.3.0`, `op_ddo_v4.5.0`, `op_ddo_v4.7.0`,
-`op_ddo_v5.0.0` and `op_ddo_short`. At its first start this release indexes all chains
-again, and the order count of each DDO comes back from the order store. If the node does not
-index the chains again, run `reindexChain` for each chain. Both start at the `startBlock` of
-a chain when it has one, so the assets of older blocks do not come back: remove the
-`startBlock` before the first start to keep them. When a DDO index of an older
-release stays, the node logs an error at its start: a price sort then fails, and a price
-range is wrong.
+`op_ddo_v5.0.0` and `op_ddo_short`. The node makes them again, empty, at its start. Then run
+`reindexChain` for each chain, unless the node indexes all chains again at its first start
+(the upgrade from a release before 6.0.0, above): the DDOs come back, and the order count of
+each DDO comes back from the order store. `reindexChain` starts at the `startBlock` of a
+chain when it has one, so the assets of older blocks do not come back: remove the
+`startBlock` first to keep them. When a DDO index of an older release stays, the node logs
+an error at its start: on that index a price sort fails and a price range is wrong.
 
 The DDO search of the older releases took an Elasticsearch query body. It now takes the
 query of the "DDO search" section on all databases, and answers `{ results, totalResults }`:

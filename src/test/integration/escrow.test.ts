@@ -32,7 +32,6 @@ import {
 import { waitForCondition } from './testUtils.js'
 import { getConfiguration } from '../../utils/config.js'
 import { homedir } from 'os'
-import { escrowConditions } from '../../components/database/escrowSearch.js'
 
 describe('Indexer stores Escrow contract events', () => {
   let database: Database
@@ -61,18 +60,13 @@ describe('Indexer stores Escrow contract events', () => {
   const mockSupportedNetworks: RPCS = getMockSupportedNetworks()
   let previousConfiguration: OverrideEnvConfig[]
 
-  // the events that match a filters map, in the order of their id
-  const searchEvents = async (filters: Record<string, any>, offset = 0, size = 250) =>
-    (await database.escrow.search(escrowConditions(filters), [], { offset, limit: size }))
-      .results
-
-  // searchEvents() returns [] (truthy) when empty, which would make waitForCondition
+  // search() returns [] (truthy) when empty, which would make waitForCondition
   // resolve on the first poll; return null until a matching row is indexed.
   const waitForEscrowEvents = (filters: Record<string, any>) =>
     waitForCondition(
       async () => {
-        const found = await searchEvents(filters)
-        return found.length ? found : null
+        const found = await database.escrow.search(filters)
+        return found && found.length ? found : null
       },
       DEFAULT_TEST_TIMEOUT * 3 - 5000
     )
@@ -405,11 +399,11 @@ describe('Indexer stores Escrow contract events', () => {
   it('respects offset and size pagination', async function () {
     if (!escrowAddress || !paymentToken) this.skip()
     // Deposit, Auth, Lock and ReLock are all indexed for this chain by now (>= 2 rows).
-    const page = await searchEvents({ chainId }, 0, 2)
-    assert(page.length === 2, 'size should cap the page to 2 rows')
+    const page = await database.escrow.search({ chainId }, 0, 2)
+    assert(page && page.length === 2, 'size should cap the page to 2 rows')
 
-    const next = await searchEvents({ chainId }, 1, 1)
-    assert(next.length === 1, 'offset + size should return a single row')
+    const next = await database.escrow.search({ chainId }, 1, 1)
+    assert(next && next.length === 1, 'offset + size should return a single row')
     expect(next[0].id).to.not.equal(page[0].id) // offset advanced past the first row
   })
 
@@ -417,13 +411,17 @@ describe('Indexer stores Escrow contract events', () => {
     if (!escrowAddress || !paymentToken) this.skip()
     this.timeout(DEFAULT_TEST_TIMEOUT)
 
-    const all = await searchEvents({ chainId }, 0, 250)
-    assert(all.length > 0, 'there should be indexed events')
+    const all = await database.escrow.search({ chainId }, 0, 250)
+    assert(all && all.length > 0, 'there should be indexed events')
     const minBlock = Math.min(...all.map((e: any) => Number(e.block)))
 
     // direct DB search with a range-object value
-    const fromMin = await searchEvents({ chainId, block: { min: minBlock } }, 0, 250)
-    assert(fromMin.length === all.length, 'min=lowest block returns all rows')
+    const fromMin = await database.escrow.search(
+      { chainId, block: { min: minBlock } },
+      0,
+      250
+    )
+    assert(fromMin && fromMin.length === all.length, 'min=lowest block returns all rows')
     assert(
       fromMin.every((e: any) => Number(e.block) >= minBlock),
       'every row is at or above the lower bound'
@@ -431,8 +429,12 @@ describe('Indexer stores Escrow contract events', () => {
 
     // a lower bound above every block returns nothing
     const maxBlock = Math.max(...all.map((e: any) => Number(e.block)))
-    const none = await searchEvents({ chainId, block: { min: maxBlock + 1 } }, 0, 250)
-    assert(none.length === 0, 'min above max block returns no rows')
+    const none = await database.escrow.search(
+      { chainId, block: { min: maxBlock + 1 } },
+      0,
+      250
+    )
+    assert(!none || none.length === 0, 'min above max block returns no rows')
 
     // and the same range is reachable through the command via `ranges`
     const response = await new EscrowEventsHandler(oceanNode).handle({
@@ -456,12 +458,12 @@ describe('Indexer stores Escrow contract events', () => {
     if (!escrowAddress || !paymentToken) this.skip()
     this.timeout(DEFAULT_TEST_TIMEOUT)
 
-    const subsidized = await searchEvents(
+    const subsidized = await database.escrow.search(
       { chainId, eventType: EVENTS.ESCROW_SUBSIDIZED },
       0,
       250
     )
-    if (subsidized.length === 0) this.skip()
+    if (!subsidized || subsidized.length === 0) this.skip()
     const target = subsidized[0].subsidyAmount as string
 
     // a range that includes the target value returns it

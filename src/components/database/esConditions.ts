@@ -33,12 +33,14 @@ const TEXT_BOOSTS: Record<string, number> = {
   'indexedMetadata.stats.symbol': 5
 }
 
-// The DDO mappings make these objects `nested`: a query on a field below one of them runs
-// in a `nested` query, or it never matches. The v5 trusted algorithms are not nested.
+// The DDO and access list mappings make these objects `nested`: a query on a field below
+// one of them runs in a `nested` query, or it never matches. The v5 trusted algorithms are
+// not nested.
 const NESTED_SCOPES = [
   'services',
   'services.compute.publisherTrustedAlgorithms',
-  'credentialSubject.services'
+  'credentialSubject.services',
+  'users'
 ]
 
 const MATCH_ALL: Query = { match_all: {} }
@@ -96,7 +98,7 @@ export function esCondition(c: Condition): Query {
   if ('exists' in c) {
     return onAnyPath(c.paths, (path) => inScopes(path, { exists: { field: path } }))
   }
-  // each word, as a word or the start of a word, in one of the fields; scored
+  // each word, as a word or the start of a word, in one of the fields; scored in `must`
   const fields = c.paths.map((path) =>
     TEXT_BOOSTS[path] ? `${path}^${TEXT_BOOSTS[path]}` : path
   )
@@ -112,9 +114,11 @@ export function esCondition(c: Condition): Query {
 const hasWords = (c: Condition): boolean =>
   'words' in c || ('either' in c && c.either.some(hasWords))
 
-// the text search goes in `must`, so it gives the score; the rest only filters
-export function esQuery(conditions: Condition[]): Query {
+// All conditions only filter, as in 6.0.0: in a filter, Elasticsearch gives no score. With
+// `scored`, the text search goes in `must`, so it gives the score.
+export function esQuery(conditions: Condition[], scored = false): Query {
   if (conditions.length === 0) return MATCH_ALL
+  if (!scored) return { bool: { filter: conditions.map(esCondition) } }
   const must = conditions.filter(hasWords).map(esCondition)
   const filter = conditions.filter((c) => !hasWords(c)).map(esCondition)
   return { bool: { must, filter } }

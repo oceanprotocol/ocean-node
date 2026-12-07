@@ -9,9 +9,13 @@ import {
   buildSqlIndexStores
 } from '../../../components/database/sql/SqlStores.js'
 import { DDOExample, ddov5 as ddov5Example } from '../../data/ddo.js'
+import {
+  AccessListFilter,
+  OrderFilter,
+  accessListConditions,
+  orderConditions
+} from '../../../components/database/itemQuery.js'
 import type { Condition, SortSpec } from '../../../components/database/BaseDatabase.js'
-import { DDO_FIELDS, orderConditions } from '../../../components/database/assetQuery.js'
-import { escrowConditions } from '../../../components/database/escrowSearch.js'
 
 // The contract of the index stores on a SQL database. Each test gets a new, empty database.
 const CONTRACT = '0xAbC0000000000000000000000000000000000001'
@@ -155,30 +159,24 @@ describe('SQL index stores', () => {
       await create('0xorder2', '0xOther', 200)
       await create('0xorder3', '0xConsumer', 300)
       const all = { offset: 0, limit: 10 }
-      const found = await stores.order.find(
-        orderConditions({ consumer: '0xconsumer' }),
-        all
-      )
+      const found = await stores.order.find({ consumer: '0xconsumer' }, all)
       expect(found.results.map((order) => order.orderId)).to.deep.equal([
         '0xorder3',
         '0xorder1'
       ])
       expect(found.totalResults).to.equal(2)
-      const page = await stores.order.find(orderConditions({ payer: '0xPayer' }), {
-        offset: 1,
-        limit: 1
-      })
+      const page = await stores.order.find({ payer: '0xPayer' }, { offset: 1, limit: 1 })
       expect(page.results.map((order) => order.orderId)).to.deep.equal(['0xorder2'])
       expect(page.totalResults).to.equal(3)
     })
 
-    it('combines the filters: datatoken, type, did and a time', async () => {
+    it('query combines the filters: datatoken, type, did and a time', async () => {
       await create('0xorder1', '0xConsumer', 100)
       await create('0xorder2', '0xConsumer', 200, 'reuseOrder')
       await create('0xorder3', '0xConsumer', 300, 'startOrder', '0xOtherToken')
-      const ids = async (filter: Parameters<typeof orderConditions>[0]) =>
+      const ids = async (filter: OrderFilter) =>
         (
-          await stores.order.find(orderConditions(filter), { offset: 0, limit: 10 })
+          await stores.order.query(orderConditions(filter), { offset: 0, limit: 10 })
         ).results.map((order) => order.orderId)
       expect(
         await ids({ consumer: '0xconsumer', datatokenAddresses: ['0xdatatoken'] })
@@ -191,7 +189,7 @@ describe('SQL index stores', () => {
         '0xorder2'
       ])
       // the valid order check of a market: the newest order of one datatoken
-      const newest = await stores.order.find(
+      const newest = await stores.order.query(
         orderConditions({ payer: '0xPayer', datatokenAddresses: ['0xDatatoken'] }),
         { offset: 0, limit: 1 }
       )
@@ -218,12 +216,8 @@ describe('SQL index stores', () => {
       amount: '1000000000000000000000',
       ...overrides
     })
-    const search = async (filters: Record<string, any>, offset = 0, size = 10) =>
-      (
-        await stores.escrow.search(escrowConditions(filters), [], { offset, limit: size })
-      ).results
-        .map((e) => e.id)
-        .sort()
+    const search = async (filters: Record<string, any>, offset?: number, size?: number) =>
+      (await stores.escrow.search(filters, offset, size)).map((e) => e.id).sort()
 
     beforeEach(async () => {
       await stores.escrow.create(event('a'))
@@ -258,6 +252,11 @@ describe('SQL index stores', () => {
         'c'
       ])
       expect(await search({ block: { gt: '100', lt: '1000' } })).to.deep.equal(['b'])
+      expect(await search({ chainId: [8996, { min: '1' }] })).to.deep.equal([
+        'a',
+        'b',
+        'c'
+      ])
     })
 
     it('gives one page of the result', async () => {
@@ -265,9 +264,9 @@ describe('SQL index stores', () => {
       expect(await search({}, 2, 2)).to.have.length(1)
     })
 
-    it('sorts by block, and answers the total', async () => {
+    it('query sorts by block, and answers the total', async () => {
       const byBlock = async (order: 'asc' | 'desc') => {
-        const found = await stores.escrow.search([], [{ paths: ['block'], order }], {
+        const found = await stores.escrow.query([], [{ paths: ['block'], order }], {
           offset: 0,
           limit: 2
         })
@@ -348,6 +347,37 @@ describe('SQL index stores', () => {
       const list = await stores.accessList.retrieve(8996, CONTRACT)
       expect(list.users.map((u: any) => u.tokenId)).to.deep.equal([2])
       expect(await stores.accessList.removeUserByTokenId(137, CONTRACT, 1)).to.equal(null)
+    })
+
+    it('query: the lists of a wallet, chains and contracts, the newest deployment first', async () => {
+      const OTHER = '0x0000000000000000000000000000000000000003'
+      await stores.accessList.create(8996, CONTRACT, true, 5, '0xdeploy')
+      await stores.accessList.create(137, OTHER, true, 9, '0xdeploy2')
+      await stores.accessList.addUser(8996, CONTRACT, user(1))
+      await stores.accessList.addUser(137, OTHER, user(1))
+      const query = async (filter: AccessListFilter) => {
+        const found = await stores.accessList.query(accessListConditions(filter), {
+          offset: 0,
+          limit: 10
+        })
+        return {
+          chains: found.results.map((list) => list.chainId),
+          total: found.totalResults
+        }
+      }
+      expect(await query({ wallet: WALLET })).to.deep.equal({
+        chains: [137, 8996],
+        total: 2
+      })
+      expect(await query({ wallet: WALLET, chainIds: [8996] })).to.deep.equal({
+        chains: [8996],
+        total: 1
+      })
+      expect(await query({ contractAddresses: [CONTRACT.toLowerCase()] })).to.deep.equal({
+        chains: [8996],
+        total: 1
+      })
+      expect(await query({ wallet: CONTRACT })).to.deep.equal({ chains: [], total: 0 })
     })
 
     it('finds the lists of a wallet, on all chains or on one', async () => {
@@ -455,19 +485,15 @@ describe('SQL index stores', () => {
     })
 
     it('gives the distinct tags of the DDOs that match', async () => {
-      const tags = (conditions: Condition[]) =>
-        stores.ddo.groups(DDO_FIELDS.tags, conditions, 10, 'assets')
-      expect(
-        (await tags([])).map(({ value, count }) => ({ value, count }))
-      ).to.deep.equal([
-        { value: 'defi', count: 1 },
-        { value: 'index', count: 1 },
-        { value: 'tvl', count: 1 },
-        { value: 'white-papers', count: 1 }
+      expect(await stores.ddo.tags([], 10)).to.deep.equal([
+        { tag: 'defi', count: 1 },
+        { tag: 'index', count: 1 },
+        { tag: 'tvl', count: 1 },
+        { tag: 'white-papers', count: 1 }
       ])
       expect(
-        (await tags([{ paths: ['chainId'], anyOf: [V5_CHAIN] }])).map((g) => g.value)
-      ).to.deep.equal(['white-papers'])
+        await stores.ddo.tags([{ paths: ['chainId'], anyOf: [V5_CHAIN] }], 10)
+      ).to.deep.equal([{ tag: 'white-papers', count: 1 }])
     })
 
     it('an update replaces the DDO', async () => {

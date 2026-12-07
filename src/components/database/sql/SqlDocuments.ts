@@ -153,8 +153,26 @@ export class SqlDocuments {
     return { results: rows.map(toDocument), totalResults }
   }
 
-  // each distinct value (lower case) of the matches: documents, and the sum of `sumPaths`
+  // the distinct values of a field (in lower case) in the documents that meet all
+  // conditions, with the number of documents for each, the most frequent first
   async valueCounts(
+    paths: string[],
+    conditions: Condition[],
+    limit: number
+  ): Promise<{ value: string; count: number }[]> {
+    const where = this.where(conditions)
+    const rows = await this.db.all<{ value: string; count: number }>(
+      `SELECT f."str" AS "value", COUNT(DISTINCT f."id") AS "count" FROM ${this.fields} f
+       WHERE f."path" IN (${placeholders(paths.length)})
+         AND f."id" IN (SELECT d."id" FROM ${this.table} d WHERE ${where.sql})
+       GROUP BY f."str" ORDER BY "count" DESC, "value" ASC LIMIT ?`,
+      [...paths, ...where.params, limit]
+    )
+    return rows.map((row) => ({ value: row.value, count: Number(row.count) }))
+  }
+
+  // each distinct value (lower case) of the matches: documents, and the sum of `sumPaths`
+  async groups(
     paths: string[],
     conditions: Condition[],
     limit: number,

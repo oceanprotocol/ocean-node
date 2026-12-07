@@ -29,7 +29,7 @@ import { fetchTransactionReceipt } from '../../core/utils/validateOrders.js'
 import { withRetrial, isProviderError } from '../utils.js'
 import { OceanNodeConfig } from '../../../@types/OceanNode.js'
 import { Database } from '../../../components/database/index.js'
-import { orderConditions } from '../../database/assetQuery.js'
+import { orderConditions } from '../../database/itemQuery.js'
 
 /**
  * Byte cap for the DDO response body `decryptDDO` reads.
@@ -98,7 +98,7 @@ export abstract class BaseEventProcessor {
   // apart two chains with the same datatoken address
   protected async orderCount(did: string, datatokenAddress: string): Promise<number> {
     const { order } = await this.getDatabase()
-    const { totalResults } = await order.find(
+    const { totalResults } = await order.query(
       orderConditions({ dids: [did], datatokenAddresses: [datatokenAddress] }),
       { offset: 0, limit: 0 }
     )

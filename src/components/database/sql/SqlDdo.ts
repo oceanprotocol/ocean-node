@@ -8,7 +8,8 @@ import {
   Found,
   Group,
   Page,
-  SortSpec
+  SortSpec,
+  TagCount
 } from '../BaseDatabase.js'
 import { DDO_FIELDS } from '../assetQuery.js'
 import { DDO_SCHEMA_NAMES, ddoSchemaName } from '../ddoSchemas.js'
@@ -37,6 +38,17 @@ export class SqlDdoDatabase extends AbstractDdoDatabase {
     return this.ddos.find(conditions, sort, page)
   }
 
+  // SQL has no text score: the same search as find
+  query(conditions: Condition[], sort: SortSpec[], page: Page): Promise<Found> {
+    return this.ddos.find(conditions, sort, page)
+  }
+
+  // the field table keeps text in lower case, so the tags are in lower case
+  async tags(conditions: Condition[], limit: number): Promise<TagCount[]> {
+    const counts = await this.ddos.valueCounts(DDO_FIELDS.tags, conditions, limit)
+    return counts.map(({ value, count }) => ({ tag: value, count }))
+  }
+
   // the field table keeps text in lower case, so the values are in lower case
   async groups(
     paths: string[],
@@ -45,7 +57,7 @@ export class SqlDdoDatabase extends AbstractDdoDatabase {
     by: 'assets' | 'orders'
   ): Promise<Group[]> {
     const rankBy = by === 'orders' ? 'sum' : 'count'
-    const counts = await this.ddos.valueCounts(
+    const counts = await this.ddos.groups(
       paths,
       conditions,
       limit,

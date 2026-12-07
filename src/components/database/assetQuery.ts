@@ -7,9 +7,6 @@ import {
   Scalar,
   SortSpec
 } from './BaseDatabase.js'
-import { validateEscrowRanges } from './escrowSearch.js'
-import type { RangeFilter } from '../../@types/commands.js'
-import { ESCROW_EVENTS } from '../../utils/constants.js'
 
 // The query of the node: a typed request that every database runs with its own fixed
 // queries. It has the searches that the markets use, and nothing more. See the "DDO
@@ -72,9 +69,9 @@ export const RELEVANCE = 'relevance'
 // the nft state that the markets hide unless the query includes it
 const UNLISTED_STATE = 5
 // the page size when the request has none
-const QUERY_PAGE_SIZE = 1000
+export const QUERY_PAGE_SIZE = 1000
 
-const strings = z.array(z.string())
+export const strings = z.array(z.string())
 
 // the fields of an `anyOf` group
 const ANY_OF_FIELDS = {
@@ -83,6 +80,7 @@ const ANY_OF_FIELDS = {
   datatokenAddresses: DDO_FIELDS.datatokenAddress
 }
 
+// the asset filter of 6.0.0, as POST /api/query takes it
 const assetFilter = z
   .object({
     chainIds: z.array(z.number().int()).optional(),
@@ -113,9 +111,6 @@ const assetFilter = z
     includePurgatory: z.boolean().optional(),
     priceTypes: strings.optional(),
     excludePriceTypes: strings.optional(),
-    ordersMin: z.number().int().min(0).optional(),
-    priceMin: z.number().min(0).optional(),
-    priceMax: z.number().min(0).optional(),
     createdAfter: z
       .string()
       .refine((value) => !Number.isNaN(Date.parse(value)), 'must be an ISO date')
@@ -131,9 +126,16 @@ const assetFilter = z
   })
   .strict()
 
-export type AssetFilter = z.infer<typeof assetFilter>
+// the asset filter of the query items: 6.0.0 and the order and price filters
+export const itemAssetFilter = assetFilter.extend({
+  ordersMin: z.number().int().min(0).optional(),
+  priceMin: z.number().min(0).optional(),
+  priceMax: z.number().min(0).optional()
+})
 
-const paging = {
+export type AssetFilter = z.infer<typeof itemAssetFilter>
+
+export const paging = {
   // starts at 1
   page: z.number().int().min(1).default(1),
   size: z.number().int().min(0).max(MAX_RESULT_WINDOW).default(QUERY_PAGE_SIZE)
@@ -154,102 +156,37 @@ const assetsRequest = z
   })
   .strict()
 
-// an orders query names an account or an asset, so it cannot list all orders
-const orderFilter = z
+const ordersRequest = z
   .object({
-    consumer: z.string().optional(),
-    payer: z.string().optional(),
-    dids: strings.optional(),
-    datatokenAddresses: strings.optional(),
-    nftAddresses: strings.optional(),
-    types: z.array(z.enum(['startOrder', 'reuseOrder'])).optional(),
-    // Unix seconds
-    after: z.number().int().min(0).optional()
+    type: z.literal('orders'),
+    filter: z.union([
+      z.object({ consumer: z.string() }).strict(),
+      z.object({ payer: z.string() }).strict()
+    ]),
+    ...paging
   })
   .strict()
-  .refine(
-    (f) =>
-      [f.consumer, f.payer, f.dids, f.datatokenAddresses].some((v) => v !== undefined),
-    'must have consumer, payer, dids or datatokenAddresses'
-  )
-
-export type OrderFilter = z.infer<typeof orderFilter>
-
-const ordersRequest = z
-  .object({ type: z.literal('orders'), filter: orderFilter, ...paging })
-  .strict()
-
-// a query that groups the DDOs that match by the value of a field
-const grouping = {
-  filter: assetFilter.default({}),
-  // the largest number of entries in the answer
-  size: z.number().int().min(1).max(MAX_RESULT_WINDOW).default(QUERY_PAGE_SIZE)
-}
-const rankBy = (rank: 'assets' | 'orders') => z.enum(['assets', 'orders']).default(rank)
 
 const tagsRequest = z
-  .object({ type: z.literal('tags'), ...grouping, by: rankBy('assets') })
-  .strict()
-
-const ownersRequest = z
-  .object({ type: z.literal('owners'), ...grouping, by: rankBy('orders') })
-  .strict()
-
-// the number of DDOs and the sum of their orders, for each chain
-const statsRequest = z
-  .object({ type: z.literal('stats'), filter: assetFilter.default({}) })
-  .strict()
-
-// the escrow events of the indexed chains
-const escrowFilter = z
   .object({
-    chainId: z.number().int().optional(),
-    eventType: z.enum(ESCROW_EVENTS as [string, ...string[]]).optional(),
-    payer: z.string().optional(),
-    payee: z.string().optional(),
-    token: z.string().optional(),
-    provider: z.string().optional(),
-    contract: z.string().optional(),
-    jobId: z.string().optional(),
-    txId: z.string().optional(),
-    reclaimable: z.boolean().optional(),
-    // validateEscrowRanges checks the fields and the bounds
-    ranges: z.record(z.string(), z.custom<RangeFilter>()).optional()
-  })
-  .strict()
-  .superRefine((filter, ctx) => {
-    const { valid, reason } = validateEscrowRanges(filter.ranges)
-    if (!valid) ctx.addIssue({ code: 'custom', message: reason, path: ['ranges'] })
-  })
-
-const escrowEventsRequest = z
-  .object({
-    type: z.literal('escrowEvents'),
-    filter: escrowFilter.default({}),
-    sort: z
-      .object({
-        by: z.enum(['block']),
-        order: z.enum(['asc', 'desc']).default('desc')
-      })
-      .strict()
-      .default({ by: 'block', order: 'desc' }),
-    ...paging
+    type: z.literal('tags'),
+    filter: assetFilter.default({}),
+    // the largest number of tags in the answer
+    size: z.number().int().min(1).max(MAX_RESULT_WINDOW).default(QUERY_PAGE_SIZE)
   })
   .strict()
 
 const queryRequest = z.discriminatedUnion('type', [
   assetsRequest,
   ordersRequest,
-  tagsRequest,
-  ownersRequest,
-  statsRequest,
-  escrowEventsRequest
+  tagsRequest
 ])
 
 export type QueryRequest = z.infer<typeof queryRequest>
 export type AssetsRequest = z.infer<typeof assetsRequest>
 
-// the request of a caller, checked; throws QueryError (HTTP 400)
+// The request of POST /api/query and of the `query` command (deprecated; kept as in 6.0.0),
+// checked; throws QueryError (HTTP 400). The query items use itemQuery.ts.
 export function parseQueryRequest(body: unknown): QueryRequest {
   if (!isObject(body)) throw new QueryError('The query must be a JSON object')
   if ('query' in body || 'from' in body || 'index' in body) {
@@ -345,26 +282,6 @@ export function assetConditions(filter: AssetFilter): Condition[] {
   return conditions
 }
 
-// the conditions of an orders filter; unset fields add none
-export function orderConditions(filter: OrderFilter): Condition[] {
-  const one = (value: string | undefined) => (value === undefined ? undefined : [value])
-  const lists: Record<string, Scalar[] | undefined> = {
-    consumer: one(filter.consumer),
-    payer: one(filter.payer),
-    did: filter.dids,
-    datatokenAddress: filter.datatokenAddresses,
-    nftAddress: filter.nftAddresses,
-    type: filter.types
-  }
-  const conditions: Condition[] = Object.entries(lists)
-    .filter(([, values]) => values !== undefined)
-    .map(([path, values]) => ({ paths: [path], anyOf: values }))
-  if (filter.after !== undefined) {
-    conditions.push({ paths: ['timestamp'], range: { gte: filter.after } })
-  }
-  return conditions
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
+export function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
