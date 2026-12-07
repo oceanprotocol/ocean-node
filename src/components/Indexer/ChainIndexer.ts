@@ -546,9 +546,10 @@ export class ChainIndexer {
    * range is re-swept idempotently rather than skipped); otherwise we anchor to the resume point. When
    * nothing is stored, the baseline (the resume point) is PERSISTED first and adopted in memory ONLY if
    * the write persisted — so a swallowed write failure is retried next tick instead of masking an
-   * unpersisted cursor. That retry uses the PINNED baseline target (subsidyBaselineTarget), not the
-   * live core cursor, so a failed write followed by core advancing does not drift the baseline forward
-   * and skip the un-swept range. The read is raced against stop(); a genuine read failure leaves the
+   * unpersisted cursor. The baseline target (subsidyBaselineTarget) is PINNED on the first call this
+   * run, before the read, and every retry uses it rather than the live core cursor — so neither a
+   * failed read nor a failed write, followed by core advancing, can drift the baseline forward and
+   * skip the earlier range. The read is raced against stop(); a genuine read failure leaves the
    * cursor unset to retry. The baseline is the resume point, so an upgraded node does not re-sweep
    * pre-upgrade history. (Residual, by design: if the baseline is NEVER persisted for an entire run AND
    * the process restarts, the pin is lost and the next run re-pins to the then-current resume point.
@@ -558,6 +559,14 @@ export class ChainIndexer {
    */
   private async loadOrInitSubsidyCursor(coreStartBlock: number): Promise<void> {
     const chainId = this.blockchain.getSupportedChain()
+    // Pin the baseline target the FIRST time this run reaches here — BEFORE the read. Doing it ahead
+    // of the read means even a failed read (which returns early, below) still captures the earliest
+    // resume point, so a later tick cannot drift the baseline up to the meanwhile-advanced core
+    // cursor and skip the earlier range. It is only consumed when nothing is stored; a successful
+    // read of a stored cursor takes the resume branch and ignores it.
+    if (this.subsidyBaselineTarget === null) {
+      this.subsidyBaselineTarget = coreStartBlock
+    }
     let persisted: number | null
     try {
       persisted = await this.raceStop(
@@ -578,12 +587,9 @@ export class ChainIndexer {
       this.subsidyCursor = persisted < coreStartBlock ? persisted : coreStartBlock
       return
     }
-    // Nothing stored. Pin the baseline target the FIRST time we get here this run, so that if this
-    // write fails and the core cursor advances meanwhile, a later tick still persists the ORIGINAL
-    // resume point (not the advanced core cursor) — otherwise the un-swept range would be skipped.
-    if (this.subsidyBaselineTarget === null) {
-      this.subsidyBaselineTarget = coreStartBlock
-    }
+    // Nothing stored: persist the pinned baseline (captured above, before the read) and adopt it in
+    // memory only if the write succeeded. A failed write leaves the cursor unset to retry next tick,
+    // from this SAME pinned block — never the meanwhile-advanced core cursor.
     const target = this.subsidyBaselineTarget
     const stored = await this.db.indexer.updateSubsidyCursor(chainId, target)
     if (stored) {

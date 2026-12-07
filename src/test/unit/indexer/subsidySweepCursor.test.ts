@@ -17,11 +17,16 @@ function makeIndexer(opts: {
   persistOk?: boolean
   // per-call persist outcome (overrides persistOk); lets a test fail the first write then succeed
   persist?: (block: number) => boolean
+  // when it returns true, the cursor READ rejects (lets a test fail the first read then recover)
+  readError?: () => boolean
 }) {
   const updates: Array<{ chainId: number; block: number }> = []
   const db = {
     indexer: {
-      retrieveSubsidyCursor: (_chainId: number) => Promise.resolve(opts.storedCursor),
+      retrieveSubsidyCursor: (_chainId: number) =>
+        opts.readError && opts.readError()
+          ? Promise.reject(new Error('subsidy cursor read failed'))
+          : Promise.resolve(opts.storedCursor),
       updateSubsidyCursor: (chainId: number, block: number) => {
         updates.push({ chainId, block })
         const ok = opts.persist ? opts.persist(block) : opts.persistOk !== false
@@ -142,6 +147,41 @@ describe('ChainIndexer subsidy sweep — durable cursor restart', () => {
     })
 
     // And the sweep then covers the earlier range [101, 150], not just [151, ...].
+    await run.sweep(150)
+    expect(filters[0].fromBlock, 'sweeps from the pinned baseline + 1').to.equal(101)
+  })
+
+  it('a failed initial cursor READ does not let the baseline drift to the advanced core cursor', async () => {
+    let failRead = true // first read rejects, then recovers (returns "nothing stored")
+    const filters: any[] = []
+    const run = makeIndexer({
+      storedCursor: null,
+      readError: () => failRead,
+      getLogs: (f) => {
+        filters.push(f)
+        return Promise.resolve([])
+      }
+    })
+
+    // Tick 1: resume point 100; the read FAILS, so loadOrInit returns with the cursor unset — but
+    // the baseline target is pinned (before the read) to 100.
+    await run.loadOrInit(100)
+    expect(run.cursor()).to.equal(null)
+    expect(run.updates, 'no write attempted when the read failed').to.deep.equal([])
+
+    // Core advances to 150 and the read recovers (nothing stored). Tick 2 calls loadOrInit with the
+    // ADVANCED core cursor (150), but the pinned baseline is still 100.
+    failRead = false
+    await run.loadOrInit(150)
+    expect(
+      run.cursor(),
+      'anchors to the pinned original resume point, not the advanced core cursor'
+    ).to.equal(100)
+    expect(run.updates[run.updates.length - 1]).to.deep.equal({
+      chainId: CHAIN,
+      block: 100
+    })
+
     await run.sweep(150)
     expect(filters[0].fromBlock, 'sweeps from the pinned baseline + 1').to.equal(101)
   })
