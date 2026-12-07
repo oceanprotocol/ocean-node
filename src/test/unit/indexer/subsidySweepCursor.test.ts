@@ -15,6 +15,8 @@ function makeIndexer(opts: {
   getLogs: (filter: any) => Promise<any[]>
   storedCursor: number | null
   persistOk?: boolean
+  // per-call persist outcome (overrides persistOk); lets a test fail the first write then succeed
+  persist?: (block: number) => boolean
 }) {
   const updates: Array<{ chainId: number; block: number }> = []
   const db = {
@@ -22,7 +24,8 @@ function makeIndexer(opts: {
       retrieveSubsidyCursor: (_chainId: number) => Promise.resolve(opts.storedCursor),
       updateSubsidyCursor: (chainId: number, block: number) => {
         updates.push({ chainId, block })
-        return Promise.resolve(opts.persistOk !== false)
+        const ok = opts.persist ? opts.persist(block) : opts.persistOk !== false
+        return Promise.resolve(ok)
       }
     }
   } as any
@@ -106,5 +109,40 @@ describe('ChainIndexer subsidy sweep — durable cursor restart', () => {
     // The sweep then no-ops (no getLogs) because the cursor is still unset.
     await run.sweep(150)
     expect(filters.length, 'sweep skips while the baseline is unpersisted').to.equal(0)
+  })
+
+  it('a failed baseline write does not let the target drift to the advanced core cursor', async () => {
+    let allowWrite = false // first write fails, then the DB recovers
+    const filters: any[] = []
+    const run = makeIndexer({
+      storedCursor: null,
+      persist: () => allowWrite,
+      getLogs: (f) => {
+        filters.push(f)
+        return Promise.resolve([])
+      }
+    })
+
+    // Tick 1: resume point is 100; the baseline write FAILS, so the cursor stays unset.
+    await run.loadOrInit(100)
+    expect(run.cursor()).to.equal(null)
+    expect(run.updates).to.deep.equal([{ chainId: CHAIN, block: 100 }])
+
+    // Core advances to 150 and the DB recovers. Tick 2 calls loadOrInit with the ADVANCED core
+    // cursor (150) as coreStartBlock — but the pinned baseline target is still the original 100.
+    allowWrite = true
+    await run.loadOrInit(150)
+    expect(
+      run.cursor(),
+      'anchors to the pinned original resume point, not the advanced core cursor'
+    ).to.equal(100)
+    expect(run.updates[run.updates.length - 1]).to.deep.equal({
+      chainId: CHAIN,
+      block: 100
+    })
+
+    // And the sweep then covers the earlier range [101, 150], not just [151, ...].
+    await run.sweep(150)
+    expect(filters[0].fromBlock, 'sweeps from the pinned baseline + 1').to.equal(101)
   })
 })

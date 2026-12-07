@@ -78,6 +78,11 @@ export class ChainIndexer {
   // yet covered when the process stopped is resumed rather than skipped — closing the mid-chunk
   // discovery gap across a restart. In memory it is null until the first sweep loads/anchors it.
   private subsidyCursor: number | null = null
+  // The resume point this run will use as the subsidy baseline when NO cursor is stored yet, pinned
+  // the first time a baseline is needed. Pinning it means a failed baseline write does not let the
+  // target drift up to the (meanwhile advanced) core cursor on a later tick — which would skip the
+  // un-swept range. null until first needed; reset each run (see loadOrInitSubsidyCursor).
+  private subsidyBaselineTarget: number | null = null
 
   constructor(
     blockchain: Blockchain,
@@ -318,9 +323,10 @@ export class ChainIndexer {
     let lockProcessing = false
     // Reset per run so a chain-indexer restart re-emits CRAWLING_STARTED and re-advertises.
     this.crawlingStarted = false
-    // Clear the in-memory subsidy cursor; the first sweep reloads it from the store (or anchors it
-    // to the core resume point) — see sweepSubsidyEvents.
+    // Clear the in-memory subsidy cursor and its pinned baseline target; loadOrInitSubsidyCursor
+    // reloads the cursor from the store (or anchors it to the core resume point) — see below.
     this.subsidyCursor = null
+    this.subsidyBaselineTarget = null
 
     while (!this.stopSignal) {
       if (!lockProcessing) {
@@ -540,8 +546,15 @@ export class ChainIndexer {
    * range is re-swept idempotently rather than skipped); otherwise we anchor to the resume point. When
    * nothing is stored, the baseline (the resume point) is PERSISTED first and adopted in memory ONLY if
    * the write persisted — so a swallowed write failure is retried next tick instead of masking an
-   * unpersisted cursor. The read is raced against stop(); a genuine read failure leaves the cursor unset
-   * to retry. The baseline is the resume point, so an upgraded node does not re-sweep pre-upgrade history.
+   * unpersisted cursor. That retry uses the PINNED baseline target (subsidyBaselineTarget), not the
+   * live core cursor, so a failed write followed by core advancing does not drift the baseline forward
+   * and skip the un-swept range. The read is raced against stop(); a genuine read failure leaves the
+   * cursor unset to retry. The baseline is the resume point, so an upgraded node does not re-sweep
+   * pre-upgrade history. (Residual, by design: if the baseline is NEVER persisted for an entire run AND
+   * the process restarts, the pin is lost and the next run re-pins to the then-current resume point.
+   * This needs at least one successful write to the same store the core cursor uses — for SQL the very
+   * same `indexer` table — so when core writes are succeeding this is effectively unreachable; blocking
+   * core on a subsidy write instead would break the required core/subsidy isolation.)
    */
   private async loadOrInitSubsidyCursor(coreStartBlock: number): Promise<void> {
     const chainId = this.blockchain.getSupportedChain()
@@ -565,15 +578,22 @@ export class ChainIndexer {
       this.subsidyCursor = persisted < coreStartBlock ? persisted : coreStartBlock
       return
     }
-    const stored = await this.db.indexer.updateSubsidyCursor(chainId, coreStartBlock)
+    // Nothing stored. Pin the baseline target the FIRST time we get here this run, so that if this
+    // write fails and the core cursor advances meanwhile, a later tick still persists the ORIGINAL
+    // resume point (not the advanced core cursor) — otherwise the un-swept range would be skipped.
+    if (this.subsidyBaselineTarget === null) {
+      this.subsidyBaselineTarget = coreStartBlock
+    }
+    const target = this.subsidyBaselineTarget
+    const stored = await this.db.indexer.updateSubsidyCursor(chainId, target)
     if (stored) {
-      this.subsidyCursor = coreStartBlock
+      this.subsidyCursor = target
     } else {
       INDEXER_LOGGER.throttled(
         `indexer-subsidy-cursor-init-${chainId}`,
         LOG_LEVELS_STR.LEVEL_WARN,
-        `Chain ${chainId}: could not persist the initial subsidy baseline (${coreStartBlock}); ` +
-          `leaving it unset, will retry (core indexing unaffected).`
+        `Chain ${chainId}: could not persist the initial subsidy baseline (${target}); ` +
+          `leaving it unset, will retry from that same block (core indexing unaffected).`
       )
     }
   }
