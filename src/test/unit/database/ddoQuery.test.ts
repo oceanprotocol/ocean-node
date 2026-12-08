@@ -186,7 +186,8 @@ const D = v5(
       name: 'Unlisted weather set',
       description: { value: 'Unlisted' },
       author: 'OPF',
-      tags: ['weather'],
+      // a capital letter outside A-Z
+      tags: ['weather', 'Énergie'],
       created: '2026-04-10T00:00:00Z'
     },
     services: [
@@ -214,8 +215,8 @@ const E = {
     name: 'Weather stations',
     description: 'Daily weather station readings',
     author: 'Met',
-    // the same tag in another letter case
-    tags: ['Weather'],
+    // the same tag two times, in two letter cases: it counts the asset one time
+    tags: ['Weather', 'weather'],
     created: '2025-12-01T00:00:00Z'
   },
   services: [{ type: 'access', datatokenAddress: address('d6'), serviceEndpoint: NODE1 }],
@@ -281,6 +282,16 @@ const CASES: Case[] = [
     name: 'search box: the start of a tag, in another letter case',
     body: { filter: onChain({ text: 'Clim' }) },
     ids: [A.id]
+  },
+  {
+    name: 'search box: the start of a tag with a letter outside A-Z',
+    body: { filter: onChain({ text: 'éner', includeUnlisted: true }) },
+    ids: [D.id]
+  },
+  {
+    name: 'a tag with a letter outside A-Z, in another letter case',
+    body: { filter: onChain({ tags: ['énergie'], includeUnlisted: true }) },
+    ids: [D.id]
   },
   {
     name: 'search box with relevance sort',

@@ -27,9 +27,11 @@ const ADDRESS_PATHS = new Set([
   'payer'
 ])
 
-// The tags are keyword fields, and a tag matches in any letter case. `terms` cannot ignore
-// the case, so each tag is a `term`.
+// A tag matches in any letter case, and a DDO counts one time for each tag. The tags are
+// keyword fields that keep the letter case, so a DDO search reads them in lower case through
+// a runtime field: `<path>Lower`.
 const TAG_PATHS = new Set(DDO_FIELDS.tags)
+const lowerTags = (path: string) => `${path}Lower`
 
 // The DDO keeps its price as text, with the exact value in `.keyword`. This runtime field of
 // the same name reads it as a number, so a DDO search sorts and compares prices as numbers.
@@ -46,7 +48,21 @@ export const DDO_RUNTIME_FIELDS: estypes.MappingRuntimeFields = {
           }
         }`
     }
-  }
+  },
+  ...Object.fromEntries(
+    DDO_FIELDS.tags.map((path) => [
+      lowerTags(path),
+      {
+        type: 'keyword',
+        script: {
+          source: `
+            if (doc.containsKey('${path}')) {
+              for (def tag : doc['${path}']) { emit(tag.toLowerCase()); }
+            }`
+        }
+      }
+    ])
+  )
 }
 
 // a match in these text fields counts more in the score
@@ -71,6 +87,7 @@ const MATCH_NONE: Query = { match_none: {} }
 
 // the field that holds the exact value of a path
 export function exact(path: string): string {
+  if (TAG_PATHS.has(path)) return lowerTags(path)
   return DYNAMIC_TEXT.has(path) ? `${path}.keyword` : path
 }
 
@@ -89,16 +106,9 @@ function inScopes(path: string, query: Query): Query {
 }
 
 function exactValues(path: string, values: Scalar[]): Scalar[] {
+  if (TAG_PATHS.has(path)) return values.map((value) => String(value).toLowerCase())
   if (!ADDRESS_PATHS.has(path)) return values
   return [...new Set(values.flatMap((value) => addressCasingVariants(String(value))))]
-}
-
-// one of the values, in any letter case
-function anyCase(path: string, values: Scalar[]): Query {
-  const term = (value: Scalar): Query => ({
-    term: { [path]: { value, case_insensitive: true } }
-  })
-  return { bool: { should: values.map(term), minimum_should_match: 1 } }
 }
 
 // one path of the field must hold
@@ -115,12 +125,7 @@ export function esCondition(c: Condition): Query {
     return { bool: { should: c.either.map(esCondition), minimum_should_match: 1 } }
   }
   const terms = (values: Scalar[]) => (path: string) =>
-    inScopes(
-      path,
-      TAG_PATHS.has(path)
-        ? anyCase(path, values)
-        : { terms: { [exact(path)]: exactValues(path, values) } }
-    )
+    inScopes(path, { terms: { [exact(path)]: exactValues(path, values) } })
   if ('anyOf' in c) {
     return c.anyOf.length === 0 ? MATCH_NONE : onAnyPath(c.paths, terms(c.anyOf))
   }
@@ -144,9 +149,7 @@ export function esCondition(c: Condition): Query {
     bool: {
       should: [
         { multi_match: { query: word, fields, type: 'phrase_prefix', lenient: true } },
-        ...tags.map((path) => ({
-          prefix: { [path]: { value: word, case_insensitive: true } }
-        }))
+        ...tags.map((path) => ({ prefix: { [exact(path)]: word.toLowerCase() } }))
       ],
       minimum_should_match: 1
     }

@@ -715,15 +715,19 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     return searchPage(await this.client(), request, page)
   }
 
-  // one terms aggregation for each place of the tags (v4 and v5), merged in lower case
+  // one terms aggregation for each place of the tags (v4 and v5), added together
   async tags(conditions: Condition[], limit: number): Promise<TagCount[]> {
     const client = await this.client()
     const aggs = Object.fromEntries(
-      DDO_FIELDS.tags.map((field, i) => [`tags${i}`, { terms: { field, size: limit } }])
+      DDO_FIELDS.tags.map((field, i) => [
+        `tags${i}`,
+        { terms: { field: exact(field), size: limit } }
+      ])
     )
     const result = await client.search({
       index: this.indices(),
       ignore_unavailable: true,
+      runtime_mappings: DDO_RUNTIME_FIELDS,
       query: esQuery(conditions),
       size: 0,
       aggs
@@ -731,8 +735,7 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     const counts = new Map<string, number>()
     for (const agg of Object.values(result.aggregations ?? {}) as any[]) {
       for (const bucket of agg.buckets ?? []) {
-        const tag = String(bucket.key).toLowerCase()
-        counts.set(tag, (counts.get(tag) ?? 0) + bucket.doc_count)
+        counts.set(bucket.key, (counts.get(bucket.key) ?? 0) + bucket.doc_count)
       }
     }
     return [...counts]
