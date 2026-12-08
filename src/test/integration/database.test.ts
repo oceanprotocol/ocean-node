@@ -14,8 +14,6 @@ import {
 } from '../../components/database/itemQuery.js'
 import type { AccessListsFilter } from '../../@types/Query.js'
 import { escrowConditions } from '../../components/database/escrowSearch.js'
-import { DATABASE_LOGGER } from '../../utils/logging/common.js'
-import sinon from 'sinon'
 
 const elasticConfig: OceanNodeDBConfig = {
   dbType: 'elasticsearch',
@@ -61,16 +59,6 @@ describeOnElasticsearch('**********         DdoDatabase CRUD', () => {
     assert(ddoSchemas.length > 1)
     for (const ddoSchema of ddoSchemas) {
       assert(ddoSchema.index)
-    }
-  })
-
-  it('the new DDO indices keep the price as a number: no error', async () => {
-    const error = sinon.stub(DATABASE_LOGGER, 'error')
-    try {
-      await (database.ddo as any).checkPriceMapping()
-      expect(error.called).to.equal(false)
-    } finally {
-      error.restore()
     }
   })
 

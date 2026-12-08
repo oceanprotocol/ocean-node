@@ -20,7 +20,7 @@ import {
   TagCount
 } from './BaseDatabase.js'
 import { DDO_FIELDS } from './assetQuery.js'
-import { esQuery, esSort, exact, totalOf } from './esConditions.js'
+import { DDO_RUNTIME_FIELDS, esQuery, esSort, exact, totalOf } from './esConditions.js'
 import { AccessListUser } from '../../@types/AccessList.js'
 import { EscrowEvent } from '../../@types/Escrow.js'
 import { buildElasticQuery, escrowPage } from './escrowSearch.js'
@@ -653,29 +653,7 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     for (const schema of elasticSchemas.ddoSchemas) {
       await ensureIndex(config, schema)
     }
-    const store = new ElasticsearchDdoDatabase(config)
-    await store.checkPriceMapping()
-    return store
-  }
-
-  // an index of an older release keeps the price as text (docs/database.md, upgrade)
-  private async checkPriceMapping(): Promise<void> {
-    const client = await this.client()
-    const field = DDO_FIELDS.price[0]
-    const answer = await client.indices.getFieldMapping({
-      index: this.indices(),
-      fields: field
-    })
-    const textPrice = Object.keys(answer).filter((index) => {
-      const mapping: any = answer[index].mappings[field]?.mapping
-      return mapping?.price?.type !== 'double'
-    })
-    if (textPrice.length > 0) {
-      DATABASE_LOGGER.error(
-        `The DDO indices ${textPrice.join(', ')} keep the price as text: delete them, ` +
-          `see the upgrade section of docs/database.md`
-      )
-    }
+    return new ElasticsearchDdoDatabase(config)
   }
 
   private client(): Promise<Client> {
@@ -730,6 +708,7 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     const result = await client.search({
       index: this.indices(),
       ignore_unavailable: true,
+      runtime_mappings: DDO_RUNTIME_FIELDS,
       query: esQuery(conditions),
       sort: esSort(sort, 'id'),
       track_total_hits: true,
@@ -745,18 +724,19 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     const result = await client.search({
       index: this.indices(),
       ignore_unavailable: true,
+      runtime_mappings: DDO_RUNTIME_FIELDS,
       query: esQuery(conditions, true),
       sort: esSort(sort, 'id'),
       track_total_hits: true,
       from: page.offset,
       size: page.limit
     })
-    // an index that fails the search (an old price mapping) must not give a short answer
+    // an index that fails the search must not give a short answer
     assertCompleteSearch(result, this.indices())
     return foundOf(result)
   }
 
-  // one terms aggregation for each place of the tags (v4 and v5), added together
+  // one terms aggregation for each place of the tags (v4 and v5), merged in lower case
   async tags(conditions: Condition[], limit: number): Promise<TagCount[]> {
     const client = await this.client()
     const aggs = Object.fromEntries(
@@ -772,7 +752,8 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     const counts = new Map<string, number>()
     for (const agg of Object.values(result.aggregations ?? {}) as any[]) {
       for (const bucket of agg.buckets ?? []) {
-        counts.set(bucket.key, (counts.get(bucket.key) ?? 0) + bucket.doc_count)
+        const tag = String(bucket.key).toLowerCase()
+        counts.set(tag, (counts.get(tag) ?? 0) + bucket.doc_count)
       }
     }
     return [...counts]

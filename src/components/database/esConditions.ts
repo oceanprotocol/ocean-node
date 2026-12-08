@@ -26,6 +26,28 @@ const ADDRESS_PATHS = new Set([
   'payer'
 ])
 
+// A tag matches in any letter case. `terms` cannot ignore the case, so each tag is a `term`.
+const ANY_CASE_PATHS = new Set(['metadata.tags', 'credentialSubject.metadata.tags'])
+
+// The DDO keeps its price as text, so Elasticsearch maps it as text, with the exact value in
+// `.keyword`. A DDO search reads the price as a number through this runtime field of the
+// same name: it sorts and compares as a number on every index, with no change of the
+// mapping. A price that is not a number is skipped.
+const PRICE = 'indexedMetadata.stats.prices.price'
+export const DDO_RUNTIME_FIELDS: estypes.MappingRuntimeFields = {
+  [PRICE]: {
+    type: 'double',
+    script: {
+      source: `
+        if (doc.containsKey('${PRICE}.keyword')) {
+          for (def price : doc['${PRICE}.keyword']) {
+            try { emit(Double.parseDouble(price)); } catch (NumberFormatException e) {}
+          }
+        }`
+    }
+  }
+}
+
 // a match in these text fields counts more in the score
 const TEXT_BOOSTS: Record<string, number> = {
   'metadata.name': 10,
@@ -70,6 +92,14 @@ function exactValues(path: string, values: Scalar[]): Scalar[] {
   return [...new Set(values.flatMap((value) => addressCasingVariants(String(value))))]
 }
 
+// one of the values, in any letter case
+function anyCase(path: string, values: Scalar[]): Query {
+  const term = (value: Scalar): Query => ({
+    term: { [path]: { value, case_insensitive: true } }
+  })
+  return { bool: { should: values.map(term), minimum_should_match: 1 } }
+}
+
 // one path of the field must hold
 function onAnyPath(paths: string[], make: (path: string) => Query): Query {
   return paths.length === 1
@@ -84,7 +114,12 @@ export function esCondition(c: Condition): Query {
     return { bool: { should: c.either.map(esCondition), minimum_should_match: 1 } }
   }
   const terms = (values: Scalar[]) => (path: string) =>
-    inScopes(path, { terms: { [exact(path)]: exactValues(path, values) } })
+    inScopes(
+      path,
+      ANY_CASE_PATHS.has(path)
+        ? anyCase(path, values)
+        : { terms: { [exact(path)]: exactValues(path, values) } }
+    )
   if ('anyOf' in c) {
     return c.anyOf.length === 0 ? MATCH_NONE : onAnyPath(c.paths, terms(c.anyOf))
   }

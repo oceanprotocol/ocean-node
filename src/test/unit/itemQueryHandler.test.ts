@@ -15,7 +15,6 @@ import { DDO_FIELDS, assetConditions } from '../../components/database/assetQuer
 import type { QueryItem } from '../../components/database/itemQuery.js'
 import { queryRoutes } from '../../components/httpRoutes/query.js'
 import { streamToString } from '../../utils/util.js'
-import { DATABASE_LOGGER } from '../../utils/logging/common.js'
 
 const DDO = { id: 'did:op:1' }
 const LOCKS = ['3', '5', '7'].map((amount, i) => ({ id: `e${i}`, amount }))
@@ -265,27 +264,6 @@ describe('Elasticsearch stores: the methods of the query items', () => {
     // the values each aggregation keeps are the top of the same rank
     const order = (call: number) => search.getCall(call).args[0].aggs.values0.terms.order
     expect([order(0), order(1)]).to.deep.equal([{ _count: 'desc' }, { orders: 'desc' }])
-  })
-
-  it('logs an error for a DDO index that keeps the price as text', async () => {
-    const price = (type: string) => ({
-      mappings: {
-        'indexedMetadata.stats.prices.price': { mapping: { price: { type } } }
-      }
-    })
-    const getFieldMapping = sinon.stub().resolves({
-      'op_ddo_v4.1.0': price('double'),
-      'op_ddo_v5.0.0': price('text'),
-      op_ddo_short: { mappings: {} }
-    })
-    ;(ddoDb as any).client.resolves({ indices: { getFieldMapping } })
-    const error = sinon.stub(DATABASE_LOGGER, 'error')
-    await (ddoDb as any).checkPriceMapping()
-    expect(error.calledOnce).to.equal(true)
-    const message = error.firstCall.args[0]
-    expect(message).to.contain('op_ddo_v5.0.0, op_ddo_short')
-    expect(message).to.not.contain('op_ddo_v4.1.0')
-    expect(message).to.contain('docs/database.md')
   })
 })
 

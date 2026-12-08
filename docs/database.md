@@ -233,11 +233,10 @@ request is `{ type, filter, sort, page, size }`:
 - `tags` answers `{ "tag", "count" }`, with no `by`.
 - The text search only filters, so `relevance` gives the newest first on all databases.
 
-On Elasticsearch, the new DDO mapping (see the upgrade section below) also changes two
-answers of this route: tags are in lower case, so a `tags` answer and a tag filter ignore the
-letter case, and the `price` sort compares numbers. On all databases, a change of the
-metadata state now keeps the other NFT fields of a DDO, so an `owners` filter also finds a
-DDO after such a change.
+On Elasticsearch, two answers of this route change: the tags of a `tags` answer are in lower
+case and a tag filter ignores the letter case, as on SQLite and PostgreSQL, and the `price`
+sort compares numbers. On all databases, a change of the metadata state now keeps the other
+NFT fields of a DDO, so an `owners` filter also finds a DDO after such a change.
 
 These routes and commands are deprecated in the same way, and keep the answer of 6.0.0:
 `GET /api/services/escrow/events` (`getEscrowEvents`), which `escrowEvents` replaces, and
@@ -270,18 +269,6 @@ its logs. The node state
 of the older release is in SQLite, so the node settings on Elasticsearch hold no index
 version: at the first start the node indexes all chains again, and makes these indices
 again.
-
-The price of a DDO is text, and Elasticsearch now keeps it as a number, so that it sorts and
-compares as one. The tags now ignore the letter case on Elasticsearch. Before the first
-start of this release, a node that uses Elasticsearch must also delete the DDO indices of
-the older release: `op_ddo_v4.1.0`, `op_ddo_v4.3.0`, `op_ddo_v4.5.0`, `op_ddo_v4.7.0`,
-`op_ddo_v5.0.0` and `op_ddo_short`. The node makes them again, empty, at its start. Then run
-`reindexChain` for each chain, unless the node indexes all chains again at its first start
-(the upgrade from a release before 6.0.0, above): the DDOs come back, and the order count of
-each DDO comes back from the order store. `reindexChain` starts at the `startBlock` of a
-chain when it has one, so the assets of older blocks do not come back: remove the
-`startBlock` first to keep them. When a DDO index of an older release stays, the node logs
-an error at its start: on that index a price sort fails and a price range is wrong.
 
 The DDO search of the older releases took an Elasticsearch query body. It now takes the
 query of the "DDO search" section on all databases, and answers `{ results, totalResults }`:

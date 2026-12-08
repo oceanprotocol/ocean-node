@@ -27,11 +27,6 @@ export type ElasticsearchSchemas = {
   escrowSchema: ElasticsearchSchema
 }
 
-// the price is a text in the DDO: mapped as a number, it sorts and compares as one
-const indexedPrice = {
-  stats: { properties: { prices: { properties: { price: { type: 'double' } } } } }
-}
-
 // not part of the DDO spec, so its mappings stay here rather than in @oceanprotocol/ddo-js
 const ddoShortSchema: ElasticsearchSchema = {
   index: DDO_SHORT_SCHEMA,
@@ -50,8 +45,7 @@ const ddoShortSchema: ElasticsearchSchema = {
               properties: {
                 state: { type: 'integer' }
               }
-            },
-            ...indexedPrice
+            }
           }
         }
       }
@@ -76,30 +70,17 @@ const searchableCompute = {
   }
 }
 
-// owner addresses and tags match whatever casing they were written with
-const lowercaseNormalizerSettings = {
-  analysis: {
-    normalizer: {
-      lowercase: { type: 'custom', filter: ['lowercase'] }
-    }
-  }
-}
-
-// the node's own mappings on a DDO index of @oceanprotocol/ddo-js
-function withNodeMappings(schema: ElasticsearchSchema): ElasticsearchSchema {
+function withSearchableCompute(schema: ElasticsearchSchema): ElasticsearchSchema {
+  if (schema.index !== V5_DDO_SCHEMA) return schema
   const copy: any = structuredClone(schema)
-  const { properties } = copy.body.mappings
-  properties.indexedMetadata = { properties: indexedPrice }
-  copy.body.settings = lowercaseNormalizerSettings
-  const doc = properties.credentialSubject?.properties ?? properties
-  doc.metadata.properties.tags = { type: 'keyword', normalizer: 'lowercase' }
-  if (schema.index === V5_DDO_SCHEMA) doc.services.properties.compute = searchableCompute
+  copy.body.mappings.properties.credentialSubject.properties.services.properties.compute =
+    searchableCompute
   return copy
 }
 
 export const elasticSchemas: ElasticsearchSchemas = {
   ddoSchemas: [
-    ...(ddoElasticMappings as ElasticsearchSchema[]).map(withNodeMappings),
+    ...(ddoElasticMappings as ElasticsearchSchema[]).map(withSearchableCompute),
     ddoShortSchema
   ],
   nonceSchemas: {
@@ -253,6 +234,15 @@ const metricsNumericFields = Object.fromEntries(
     'sampledContainers'
   ].map((field) => [field, { type: 'double' }])
 )
+
+// owner addresses match whatever casing they were written with
+const lowercaseNormalizerSettings = {
+  analysis: {
+    normalizer: {
+      lowercase: { type: 'custom', filter: ['lowercase'] }
+    }
+  }
+}
 
 // Node state: config, auth tokens, buckets, metrics, C2D jobs, service jobs and locks.
 export const stateSchemas: {
