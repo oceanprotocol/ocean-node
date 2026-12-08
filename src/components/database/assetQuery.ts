@@ -127,8 +127,6 @@ export const assetFilter = z
   })
   .strict()
 
-export type AssetFilter = z.infer<typeof assetFilter>
-
 export const paging = {
   // starts at 1
   page: z.number().int().min(1).default(1),
@@ -216,7 +214,6 @@ export function sortOf(sort: AssetsRequest['sort']): SortSpec[] {
 }
 
 // the conditions of an asset filter; unset fields add none
-// the conditions of an asset filter: of the 6.0.0 query or of a query item
 export function assetConditions(filter: AssetsFilter): Condition[] {
   const f = DDO_FIELDS
   const conditions: Condition[] = []

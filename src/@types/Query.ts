@@ -4,8 +4,6 @@ import type { RangeFilter } from './commands.js'
 // itemQuery.ts check a request against them. See the "Query items" section of
 // docs/database.md for each filter.
 
-type AssetType = 'dataset' | 'algorithm'
-
 // assets: the 6.0.0 asset filters and the order and price filters
 export interface AssetsFilter {
   chainIds?: number[]
@@ -15,7 +13,7 @@ export interface AssetsFilter {
   excludeNftAddresses?: string[]
   owners?: string[]
   anyOf?: { ids?: string[]; owners?: string[]; datatokenAddresses?: string[] }[]
-  types?: AssetType[]
+  types?: ('dataset' | 'algorithm')[]
   serviceTypes?: ('access' | 'compute')[]
   datatokenAddresses?: string[]
   tags?: string[]
@@ -38,26 +36,13 @@ export interface AssetsFilter {
 }
 
 // tags: the top tags of the market
-export interface TagsFilter {
-  chainIds?: number[]
-  owners?: string[]
-  types?: AssetType[]
-  ordersMin?: number
-}
+export type TagsFilter = Pick<AssetsFilter, 'chainIds' | 'owners' | 'types' | 'ordersMin'>
 
 // owners: the publishers with most sales
-export interface OwnersFilter {
-  chainIds?: number[]
-  types?: AssetType[]
-  ordersMin?: number
-}
+export type OwnersFilter = Pick<AssetsFilter, 'chainIds' | 'types' | 'ordersMin'>
 
 // stats: the totals of the market footer and of a profile
-export interface StatsFilter {
-  chainIds?: number[]
-  owners?: string[]
-  types?: AssetType[]
-}
+export type StatsFilter = Pick<AssetsFilter, 'chainIds' | 'owners' | 'types'>
 
 // orders: it names an account or an asset (consumer, payer, dids or datatokenAddresses)
 export interface OrdersFilter {

@@ -88,7 +88,6 @@ const orderFilter = z
     datatokenAddresses: strings.optional(),
     nftAddresses: strings.optional(),
     types: z.array(z.enum(['startOrder', 'reuseOrder'])).optional(),
-    // Unix seconds
     after: z.number().int().min(0).optional()
   } satisfies Fields<OrdersFilter>)
   .strict()
@@ -155,7 +154,6 @@ const escrowEvents = z
 // the access list contracts of the indexed chains
 const accessListFilter = z
   .object({
-    // the lists that hold this wallet
     wallet: z.string().optional(),
     chainIds: z.array(z.number().int()).optional(),
     contractAddresses: strings.optional()
