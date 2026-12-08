@@ -413,23 +413,14 @@ export class ElasticsearchOrderDatabase extends AbstractOrderDatabase {
     return foundOf(result)
   }
 
-  // the newest orders first; the orders of one second in the order of their id
+  // orders of one second: by id, for a stable page
   async query(conditions: Condition[], page: Page): Promise<Found> {
-    const client = await this.client()
-    const result = await client.search({
-      index: this.index,
-      query: esQuery(conditions),
-      sort: [
-        { timestamp: { order: 'desc' } },
-        { 'orderId.keyword': { order: 'asc', unmapped_type: 'keyword' } }
-      ],
-      track_total_hits: true,
-      from: page.offset,
-      size: page.limit
-    })
-    // a partial total would give a low order count
-    assertCompleteSearch(result, this.index)
-    return foundOf(result)
+    const sort: estypes.Sort = [
+      { timestamp: { order: 'desc' } },
+      { 'orderId.keyword': { order: 'asc', unmapped_type: 'keyword' } }
+    ]
+    const request = { index: this.index, query: esQuery(conditions), sort }
+    return searchPage(await this.client(), request, page)
   }
 
   async create(
@@ -612,17 +603,12 @@ export class ElasticsearchEscrowDatabase extends AbstractEscrowDatabase {
   }
 
   async query(conditions: Condition[], sort: SortSpec[], page: Page): Promise<Found> {
-    const client = await this.client()
-    const result = await client.search({
+    const request = {
       index: this.index,
       query: esQuery(conditions),
-      sort: esSort(sort, 'id'),
-      track_total_hits: true,
-      from: page.offset,
-      size: page.limit
-    })
-    assertCompleteSearch(result, this.index)
-    return foundOf(result)
+      sort: esSort(sort, 'id')
+    }
+    return searchPage(await this.client(), request, page)
   }
 
   async delete(id: string) {
@@ -718,22 +704,15 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     return foundOf(result)
   }
 
-  // as find, but the text search gives the score
   async query(conditions: Condition[], sort: SortSpec[], page: Page): Promise<Found> {
-    const client = await this.client()
-    const result = await client.search({
+    const request = {
       index: this.indices(),
       ignore_unavailable: true,
       runtime_mappings: DDO_RUNTIME_FIELDS,
       query: esQuery(conditions, true),
-      sort: esSort(sort, 'id'),
-      track_total_hits: true,
-      from: page.offset,
-      size: page.limit
-    })
-    // an index that fails the search must not give a short answer
-    assertCompleteSearch(result, this.indices())
-    return foundOf(result)
+      sort: esSort(sort, 'id')
+    }
+    return searchPage(await this.client(), request, page)
   }
 
   // one terms aggregation for each place of the tags (v4 and v5), merged in lower case
@@ -786,6 +765,7 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     const result = await client.search({
       index: this.indices(),
       ignore_unavailable: true,
+      runtime_mappings: DDO_RUNTIME_FIELDS,
       query: esQuery(conditions),
       size: 0,
       aggs
@@ -1345,23 +1325,14 @@ export class ElasticsearchAccessListDatabase extends AbstractAccessListDatabase 
     }
   }
 
-  // the newest deployment first; the users are a nested field
   async query(conditions: Condition[], page: Page): Promise<Found> {
-    const client = await this.client()
-    const result = await client.search({
-      index: this.index,
-      query: esQuery(conditions),
-      sort: [
-        { deploymentBlock: { order: 'desc' } },
-        { chainId: { order: 'asc' } },
-        { contractAddress: { order: 'asc' } }
-      ],
-      track_total_hits: true,
-      from: page.offset,
-      size: page.limit
-    })
-    assertCompleteSearch(result, this.index)
-    return foundOf(result)
+    const sort: estypes.Sort = [
+      { deploymentBlock: { order: 'desc' } },
+      { chainId: { order: 'asc' } },
+      { contractAddress: { order: 'asc' } }
+    ]
+    const request = { index: this.index, query: esQuery(conditions), sort }
+    return searchPage(await this.client(), request, page)
   }
 
   async delete(chainId: number, contractAddress: string) {
@@ -1395,7 +1366,6 @@ export function normalizeDocumentId(dbResult: any, _id?: any): any {
   return dbResult
 }
 
-// the hits of a search as one page, and the total of the matches
 function foundOf(result: estypes.SearchResponse): Found {
   return {
     results: result.hits.hits.map((hit: any) =>
@@ -1403,4 +1373,20 @@ function foundOf(result: estypes.SearchResponse): Found {
     ),
     totalResults: totalOf(result.hits.total)
   }
+}
+
+// one page and the total of the matches; a partial answer fails, so no total is low
+async function searchPage(
+  client: Client,
+  request: estypes.SearchRequest & { index: estypes.Indices },
+  page: Page
+): Promise<Found> {
+  const result = await client.search({
+    ...request,
+    track_total_hits: true,
+    from: page.offset,
+    size: page.limit
+  })
+  assertCompleteSearch(result, request.index)
+  return foundOf(result)
 }

@@ -180,7 +180,6 @@ export class SqlDocuments {
     rankBy: 'count' | 'sum'
   ): Promise<{ value: string; count: number; sum: number }[]> {
     const where = this.where(conditions)
-    const rank = rankBy === 'sum' ? '"sum"' : '"count"'
     const rows = await this.db.all<{ value: string; count: number; sum: number }>(
       `WITH m AS (SELECT d."id" FROM ${this.table} d WHERE ${where.sql})
        SELECT g."value", COUNT(*) AS "count", COALESCE(SUM(s."total"), 0) AS "sum"
@@ -191,7 +190,7 @@ export class SqlDocuments {
                   WHERE f."path" IN (${placeholders(sumPaths.length)})
                     AND f."id" IN (SELECT "id" FROM m) GROUP BY f."id") s
          ON s."id" = g."id"
-       GROUP BY g."value" ORDER BY ${rank} DESC, g."value" ASC LIMIT ?`,
+       GROUP BY g."value" ORDER BY "${rankBy}" DESC, g."value" ASC LIMIT ?`,
       [...where.params, ...paths, ...sumPaths, limit]
     )
     return rows.map((row) => ({

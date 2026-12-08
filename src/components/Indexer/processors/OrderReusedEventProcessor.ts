@@ -2,8 +2,13 @@ import { DDOManager } from '@oceanprotocol/ddo-js'
 import { ethers, Signer, FallbackProvider } from 'ethers'
 import { EVENTS } from '../../../utils/constants.js'
 import { INDEXER_LOGGER } from '../../../utils/logging/common.js'
-import { getDtContract, retrieveDdoByNft, getPricesByDt } from '../utils.js'
-import { BaseEventProcessor, IndexerRetryError } from './BaseProcessor.js'
+import {
+  IndexerRetryError,
+  getDtContract,
+  retrieveDdoByNft,
+  getPricesByDt
+} from '../utils.js'
+import { BaseEventProcessor } from './BaseProcessor.js'
 import ERC20Template from '@oceanprotocol/contracts/artifacts/contracts/templates/ERC20TemplateEnterprise.sol/ERC20TemplateEnterprise.json' with { type: 'json' }
 
 export class OrderReusedEventProcessor extends BaseEventProcessor {
@@ -88,8 +93,7 @@ export class OrderReusedEventProcessor extends BaseEventProcessor {
           )
           return
         }
-        const existingStats = ddoInstance.getAssetFields().indexedMetadata.stats
-        existingStats.push({
+        stats.push({
           datatokenAddress: event.address,
           name: await datatokenContract.name(),
           symbol: await datatokenContract.symbol(),
@@ -98,11 +102,7 @@ export class OrderReusedEventProcessor extends BaseEventProcessor {
           prices: await getPricesByDt(datatokenContract, signer)
         })
 
-        ddoInstance.updateFields({
-          indexedMetadata: {
-            stats: existingStats
-          }
-        })
+        ddoInstance.updateFields({ indexedMetadata: { stats } })
       }
 
       const savedDDO = await this.createOrUpdateDDO(ddoInstance, EVENTS.ORDER_REUSED)

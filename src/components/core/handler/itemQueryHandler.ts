@@ -1,6 +1,6 @@
 import { Readable } from 'stream'
 import { CommandHandler } from './handler.js'
-import { ItemQueryCommand } from '../../../@types/commands.js'
+import { QueryCommand } from '../../../@types/commands.js'
 import { P2PCommandResponse } from '../../../@types/OceanNode.js'
 import type { OceanNode } from '../../../OceanNode.js'
 import {
@@ -26,7 +26,6 @@ import {
 } from '../../database/itemQuery.js'
 import { searchEscrowEvents } from '../../database/escrowSearch.js'
 
-// the P2P command of each item
 export const QUERY_ITEM_COMMANDS: Record<QueryItem, string> = {
   assets: PROTOCOL_COMMANDS.QUERY_ASSETS,
   orders: PROTOCOL_COMMANDS.QUERY_ORDERS,
@@ -56,7 +55,6 @@ type Run = {
   [I in QueryItem]: (db: Database, request: ItemRequests[I]) => Promise<Found<any>>
 }
 
-// the answer of each item: { results, totalResults }
 const RUN: Run = {
   assets: (db, r) => db.ddo.query(assetConditions(r.filter), sortOf(r.sort), pageOf(r)),
   orders: (db, r) => db.order.query(orderConditions(r.filter), pageOf(r)),
@@ -111,11 +109,11 @@ export class ItemQueryHandler extends CommandHandler {
     super(node)
   }
 
-  validate(command: ItemQueryCommand): ValidateParams {
+  validate(command: QueryCommand): ValidateParams {
     return validateCommandParameters(command, ['query'])
   }
 
-  async handle(task: ItemQueryCommand): Promise<P2PCommandResponse> {
+  async handle(task: QueryCommand): Promise<P2PCommandResponse> {
     const validationResponse = await this.verifyParamsAndRateLimits(task)
     if (this.shouldDenyTaskHandling(validationResponse)) {
       return validationResponse

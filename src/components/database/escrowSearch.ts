@@ -217,25 +217,19 @@ export function buildElasticQuery(filters: Record<string, any>): Record<string, 
   return must.length ? { bool: { must } } : { match_all: {} }
 }
 
-// The search of the `escrowEvents` query item. The getEscrowEvents command keeps the
-// search above (escrowPage, buildElasticQuery), as in 6.0.0.
-
-const lower = (value: unknown) =>
-  typeof value === 'string' ? value.toLowerCase() : undefined
-
 // the equality filters as store conditions; the addresses are stored in lower case
 function equalityConditions(filter: EscrowEventsFilter): Condition[] {
   return escrowConditions({
     chainId: filter.chainId,
     eventType: filter.eventType,
-    payer: lower(filter.payer),
-    payee: lower(filter.payee),
-    token: lower(filter.token),
-    provider: lower(filter.provider),
-    contract: lower(filter.contract),
+    payer: filter.payer?.toLowerCase(),
+    payee: filter.payee?.toLowerCase(),
+    token: filter.token?.toLowerCase(),
+    provider: filter.provider?.toLowerCase(),
+    contract: filter.contract?.toLowerCase(),
     jobId: filter.jobId,
-    txHash: lower(filter.txId),
-    reclaimable: typeof filter.reclaimable === 'boolean' ? filter.reclaimable : undefined
+    txHash: filter.txId?.toLowerCase(),
+    reclaimable: filter.reclaimable
   })
 }
 

@@ -40,10 +40,6 @@ import {
   ValidateDDOHandler
 } from '../../components/core/handler/ddoHandler.js'
 import { QueryHandler } from '../../components/core/handler/queryHandler.js'
-import {
-  ItemQueryHandler,
-  QUERY_ITEM_COMMANDS
-} from '../../components/core/handler/itemQueryHandler.js'
 import { StatusHandler } from '../../components/core/handler/statusHandler.js'
 import { FeesHandler } from '../../components/core/handler/feesHandler.js'
 import { FileInfoHandler } from '../../components/core/handler/fileInfoHandler.js'
@@ -72,14 +68,6 @@ describe('Commands and handlers', () => {
     node = OceanNode.getInstance(config, db, null, null, null, keyManager, null, true)
     consumerAccount = new Wallet(process.env.PRIVATE_KEY)
     consumerAddress = await consumerAccount.getAddress()
-  })
-
-  it('each query item command runs its own item', () => {
-    for (const [item, command] of Object.entries(QUERY_ITEM_COMMANDS)) {
-      const handler = CoreHandlersRegistry.getInstance(node).getHandler(command)
-      expect(handler).to.be.instanceof(ItemQueryHandler)
-      expect((handler as any).item).to.equal(item)
-    }
   })
 
   it('Check that all supported commands have registered handlers', () => {

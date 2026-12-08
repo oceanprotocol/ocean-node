@@ -235,8 +235,8 @@ request is `{ type, filter, sort, page, size }`:
 
 On Elasticsearch, two answers of this route change: the tags of a `tags` answer are in lower
 case and a tag filter ignores the letter case, as on SQLite and PostgreSQL, and the `price`
-sort compares numbers. On all databases, a change of the metadata state now keeps the other
-NFT fields of a DDO, so an `owners` filter also finds a DDO after such a change.
+sort compares numbers. On all databases, a change of the metadata state keeps the other NFT
+fields of a DDO, so an `owners` filter also finds a DDO after such a change.
 
 These routes and commands are deprecated in the same way, and keep the answer of 6.0.0:
 `GET /api/services/escrow/events` (`getEscrowEvents`), which `escrowEvents` replaces, and

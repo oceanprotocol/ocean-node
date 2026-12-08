@@ -123,11 +123,6 @@ export interface QueryCommand extends Command {
   pageNumber?: number
 }
 
-// a query item command (queryAssets, queryOrders, ...): `query` is the request of the item
-export interface ItemQueryCommand extends Command {
-  query: Record<string, any>
-}
-
 // A numeric range filter. Bounds are given as strings or numbers so uint256 values
 // (which overflow JS `number`) can be passed losslessly; they are compared with BigInt.
 export interface RangeFilter {

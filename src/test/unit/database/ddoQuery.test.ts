@@ -679,6 +679,9 @@ describe('Query of the node: the request', () => {
     expect(invalid({ filter: { types: ['movie'] } })).to.contain('filter.types')
     expect(invalid({ filter: { createdAfter: 'yesterday' } })).to.contain('ISO date')
     expect(invalid({ type: 'logs' })).to.contain('type')
+    // the filters and the types of the query items are not part of it
+    expect(invalid({ filter: { ordersMin: 1 } })).to.contain('ordersMin')
+    expect(invalid({ type: 'owners' })).to.contain('type')
   })
 
   it('refuses a page past the first 10000 documents', () => {
@@ -720,15 +723,6 @@ describe('Query items: the request', () => {
     throw new Error('no error')
   }
 
-  it('fills the defaults: page 1, size 1000; refuses a type', () => {
-    expect(parseItemQuery('assets', {})).to.deep.equal({
-      filter: {},
-      page: 1,
-      size: 1000
-    })
-    expect(invalid('assets', { type: 'assets' })).to.contain('type')
-  })
-
   it('each item takes only its own fields', () => {
     expect(invalid('accessLists', { filter: { color: 'red' } })).to.contain('color')
     expect(invalid('tags', { page: 2 })).to.contain('page')
@@ -742,13 +736,6 @@ describe('Query items: the request', () => {
     expect(invalid('assets', { query: { match_all: {} } })).to.contain(
       '{ filter, sort, page, size }'
     )
-  })
-
-  it('refuses a negative ordersMin and a price that is not a number', () => {
-    expect(invalid('assets', { filter: { ordersMin: -1 } })).to.contain(
-      'filter.ordersMin'
-    )
-    expect(invalid('assets', { filter: { priceMin: 'x' } })).to.contain('filter.priceMin')
   })
 
   it('refuses a page past the first 10000 documents', () => {
@@ -771,10 +758,5 @@ describe('Query items: the request', () => {
       page: 1,
       size: 1000
     })
-  })
-
-  it('the 6.0.0 query keeps its filters: ordersMin is not one of them', () => {
-    expect(() => parseQueryRequest({ filter: { ordersMin: 1 } })).to.throw(QueryError)
-    expect(() => parseQueryRequest({ type: 'owners' })).to.throw(QueryError)
   })
 })

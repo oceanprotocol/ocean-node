@@ -1,8 +1,7 @@
 import type { RangeFilter } from './commands.js'
 
-// The filters of the query items (POST /api/query/{item}), one for each item. The schemas of
-// itemQuery.ts check a request against them. See the "Query items" section of
-// docs/database.md for each filter.
+// The filters of POST /api/query/{item}, one for each item. See "Query items" in
+// docs/database.md.
 
 // assets: the 6.0.0 asset filters and the order and price filters
 export interface AssetsFilter {

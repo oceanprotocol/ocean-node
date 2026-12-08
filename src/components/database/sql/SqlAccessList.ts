@@ -105,7 +105,6 @@ export class SqlAccessListDatabase extends AbstractAccessListDatabase {
     return lists ?? []
   }
 
-  // the newest deployment first
   query(conditions: Condition[], page: Page): Promise<Found> {
     return this.lists.find(
       conditions,

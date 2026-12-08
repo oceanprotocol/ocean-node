@@ -1,6 +1,7 @@
 import type { estypes } from '@elastic/elasticsearch'
 import { addressCasingVariants } from '../../utils/evmAddress.js'
 import type { Condition, Scalar, SortSpec } from './BaseDatabase.js'
+import { DDO_FIELDS } from './assetQuery.js'
 
 type Query = estypes.QueryDslQueryContainer
 
@@ -28,13 +29,12 @@ const ADDRESS_PATHS = new Set([
 
 // The tags are keyword fields, and a tag matches in any letter case. `terms` cannot ignore
 // the case, so each tag is a `term`.
-const TAG_PATHS = new Set(['metadata.tags', 'credentialSubject.metadata.tags'])
+const TAG_PATHS = new Set(DDO_FIELDS.tags)
 
-// The DDO keeps its price as text, so Elasticsearch maps it as text, with the exact value in
-// `.keyword`. A DDO search reads the price as a number through this runtime field of the
-// same name: it sorts and compares as a number on every index, with no change of the
-// mapping. A price that is not a number is skipped.
-const PRICE = 'indexedMetadata.stats.prices.price'
+// The DDO keeps its price as text, with the exact value in `.keyword`. This runtime field of
+// the same name reads it as a number, so a DDO search sorts and compares prices as numbers.
+// A price that is not a number is skipped.
+const PRICE = DDO_FIELDS.price[0]
 export const DDO_RUNTIME_FIELDS: estypes.MappingRuntimeFields = {
   [PRICE]: {
     type: 'double',
@@ -157,8 +157,7 @@ export function esCondition(c: Condition): Query {
 const hasWords = (c: Condition): boolean =>
   'words' in c || ('either' in c && c.either.some(hasWords))
 
-// All conditions only filter, as in 6.0.0: in a filter, Elasticsearch gives no score. With
-// `scored`, the text search goes in `must`, so it gives the score.
+// In a filter Elasticsearch gives no score; with `scored`, the text search goes in `must`.
 export function esQuery(conditions: Condition[], scored = false): Query {
   if (conditions.length === 0) return MATCH_ALL
   if (!scored) return { bool: { filter: conditions.map(esCondition) } }

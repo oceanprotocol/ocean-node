@@ -7,7 +7,7 @@ import {
   MetadataEventProcessor,
   OrderStartedEventProcessor
 } from '../../../components/Indexer/processors/index.js'
-import { IndexerRetryError } from '../../../components/Indexer/processors/BaseProcessor.js'
+import { IndexerRetryError, isProviderError } from '../../../components/Indexer/utils.js'
 import { EVENTS } from '../../../utils/constants.js'
 import { OceanNodeConfig } from '../../../@types/OceanNode.js'
 import { DDOManager } from '@oceanprotocol/ddo-js'
@@ -104,7 +104,6 @@ describe('Indexer processor: the order counts of new stats', () => {
       .indexedMetadata.stats.map((stat: any) => stat.orders)
     // a second entry of one datatoken (another exchange) keeps 0: the sum stays right
     expect(orders).to.deep.equal([3, 0, 5])
-    // the DID keeps apart two chains with the same datatoken address
     expect(query.firstCall.args[0]).to.deep.include({
       paths: ['did'],
       anyOf: [ddo.getDid()]
@@ -183,5 +182,7 @@ describe('Indexer processor: a database error in the order count', () => {
     expect(() => (processor as any).rethrowIfProviderError(error)).to.throw(
       IndexerRetryError
     )
+    // the reindex queue keeps the task of the same error
+    expect(isProviderError(error)).to.equal(true)
   })
 })

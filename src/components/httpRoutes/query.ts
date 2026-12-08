@@ -6,13 +6,11 @@ import {
 } from '../core/handler/itemQueryHandler.js'
 import { isQueryItem } from '../database/itemQuery.js'
 import { QUERY_API_PATH } from '../../utils/constants.js'
-import { streamToObject } from '../../utils/util.js'
 import { HTTP_LOGGER } from '../../utils/logging/common.js'
 import { LOG_LEVELS_STR } from '../../utils/logging/Logger.js'
 
 export const queryRoutes = express.Router()
 
-// POST /api/query/{item}: one query item, with the request of the item
 queryRoutes.post(
   `${QUERY_API_PATH}/:item`,
   async (req: Request<{ item: string }>, res: Response): Promise<void> => {
@@ -32,7 +30,8 @@ queryRoutes.post(
         caller: req.caller
       })
       if (result.status.httpStatus === 200 && result.stream) {
-        res.json(await streamToObject(result.stream as Readable))
+        res.type('application/json')
+        ;(result.stream as Readable).pipe(res)
       } else {
         // the error can repeat a field name of the request: not HTML
         res.status(result.status.httpStatus).type('text/plain').send(result.status.error)

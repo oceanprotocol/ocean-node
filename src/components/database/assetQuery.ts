@@ -70,7 +70,7 @@ export const RELEVANCE = 'relevance'
 // the nft state that the markets hide unless the query includes it
 const UNLISTED_STATE = 5
 // the page size when the request has none
-export const QUERY_PAGE_SIZE = 1000
+const QUERY_PAGE_SIZE = 1000
 
 export const strings = z.array(z.string())
 
@@ -133,7 +133,7 @@ export const paging = {
   size: z.number().int().min(0).max(MAX_RESULT_WINDOW).default(QUERY_PAGE_SIZE)
 }
 
-const assetsRequest = z
+export const assetsRequest = z
   .object({
     type: z.literal('assets'),
     filter: assetFilter.default({}),
@@ -159,7 +159,7 @@ const ordersRequest = z
   })
   .strict()
 
-const tagsRequest = z
+export const tagsRequest = z
   .object({
     type: z.literal('tags'),
     filter: assetFilter.default({}),
@@ -178,7 +178,7 @@ export type QueryRequest = z.infer<typeof queryRequest>
 export type AssetsRequest = z.infer<typeof assetsRequest>
 
 // The request of POST /api/query and of the `query` command (deprecated; kept as in 6.0.0),
-// checked; throws QueryError (HTTP 400). The query items use itemQuery.ts.
+// checked; throws QueryError (HTTP 400).
 export function parseQueryRequest(body: unknown): QueryRequest {
   if (!isObject(body)) throw new QueryError('The query must be a JSON object')
   if ('query' in body || 'from' in body || 'index' in body) {

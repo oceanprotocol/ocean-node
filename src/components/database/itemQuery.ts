@@ -1,13 +1,12 @@
 import { z } from 'zod'
 import { Condition, MAX_RESULT_WINDOW, QueryError, Scalar } from './BaseDatabase.js'
 import {
-  QUERY_PAGE_SIZE,
-  RELEVANCE,
-  SORT_FIELDS,
   assetFilter,
+  assetsRequest,
   isObject,
   paging,
-  strings
+  strings,
+  tagsRequest
 } from './assetQuery.js'
 import { validateEscrowRanges } from './escrowSearch.js'
 import type { RangeFilter } from '../../@types/commands.js'
@@ -24,7 +23,7 @@ import { ESCROW_EVENTS } from '../../utils/constants.js'
 
 // The query items: POST /api/query/{item} and one P2P command for each. Each item has its
 // own request; every database runs it with fixed queries. See the "Query items" section of
-// docs/database.md. POST /api/query keeps the 6.0.0 request (assetQuery.ts).
+// docs/database.md.
 
 // the schemas of the fields of a filter interface (@types/Query.ts): each field, and no other
 type Fields<T> = { [K in keyof Required<T>]: z.ZodType<T[K]> }
@@ -68,18 +67,11 @@ const statsFilter = z
 const assets = z
   .object({
     filter: assetsFilter.default({}),
-    sort: z
-      .object({
-        by: z.enum([RELEVANCE, ...Object.keys(SORT_FIELDS)] as [string, ...string[]]),
-        order: z.enum(['asc', 'desc']).default('desc')
-      })
-      .strict()
-      .optional(),
+    sort: assetsRequest.shape.sort,
     ...paging
   })
   .strict()
 
-// an orders query names an account or an asset, so it cannot list all orders
 const orderFilter = z
   .object({
     consumer: z.string().optional(),
@@ -101,7 +93,7 @@ const orders = z.object({ filter: orderFilter, ...paging }).strict()
 
 // tags and owners group the DDOs that match by the value of a field; the size is the largest
 // number of entries in the answer
-const groupSize = z.number().int().min(1).max(MAX_RESULT_WINDOW).default(QUERY_PAGE_SIZE)
+const groupSize = tagsRequest.shape.size
 const rankBy = (rank: 'assets' | 'orders') => z.enum(['assets', 'orders']).default(rank)
 
 const tags = z
@@ -115,7 +107,6 @@ const owners = z
 // the number of DDOs and the sum of their orders, for each chain
 const stats = z.object({ filter: statsFilter.default({}) }).strict()
 
-// the escrow events of the indexed chains
 const escrowFilter = z
   .object({
     chainId: z.number().int().optional(),
@@ -151,11 +142,10 @@ const escrowEvents = z
   })
   .strict()
 
-// the access list contracts of the indexed chains
 const accessListFilter = z
   .object({
     wallet: z.string().optional(),
-    chainIds: z.array(z.number().int()).optional(),
+    chainIds: asset.chainIds,
     contractAddresses: strings.optional()
   } satisfies Fields<AccessListsFilter>)
   .strict()
