@@ -7,6 +7,7 @@ import {
   SERVICE_CACHE_PATH
 } from '../../../@types/C2D/ServiceOnDemand.js'
 import { CORE_LOGGER } from '../../../utils/logging/common.js'
+import { OceanNode } from '../../../OceanNode.js'
 
 const CACHE_NAME = 'ocean-svc-cache-svc-1'
 
@@ -71,7 +72,9 @@ describe('service cache: naming, enabling, mount', () => {
   })
 
   it('node id falls back to the C2D cluster hash when OceanNode is unavailable', () => {
-    // OceanNode.getInstance() is not initialized in the unit harness → cluster hash fallback.
+    // A prior suite may have initialized the OceanNode singleton, so force it absent here to
+    // exercise the fallback deterministically → cluster hash.
+    sinon.stub(OceanNode, 'getInstance').returns(undefined as any)
     expect(makeEngine().serviceCacheNodeId()).to.equal('node-hash')
   })
 })
