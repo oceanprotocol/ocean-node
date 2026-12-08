@@ -7,6 +7,7 @@ import {
 } from '../../../components/database/BaseDatabase.js'
 import { Readable } from 'stream'
 import {
+  DDO_FIELDS,
   assetConditions,
   parseQueryRequest,
   sortOf
@@ -151,8 +152,8 @@ const C = v5(
       name: 'Sea level archive',
       description: { value: 'Tide gauges' },
       author: 'OPF',
-      // more than the 100 values that an Elasticsearch runtime field can give
-      tags: ['climate', ...Array.from({ length: 100 }, (_, i) => `x${i}`)],
+      // more than 100 tags; in text order, tag99 is the last
+      tags: ['climate', ...Array.from({ length: 100 }, (_, i) => `tag${i}`)],
       created: '2026-03-10T00:00:00Z'
     },
     services: [
@@ -177,7 +178,7 @@ const C = v5(
     symbol: 'SEA'
   }
 )
-// more than 100 prices, as many exchanges of one datatoken give
+// more than 100 prices, as many exchanges of one datatoken give; 399 is the last
 C.indexedMetadata.stats[0].prices.push(
   ...Array.from({ length: 100 }, (_, i) => ({ type: 'fixedrate', price: `${300 + i}` }))
 )
@@ -299,10 +300,19 @@ const CASES: Case[] = [
     ids: [D.id]
   },
   {
-    name: 'a DDO with more than 100 tags: the tag filter still answers',
-    body: { filter: onChain({ tags: ['climate'], includePurgatory: true }) },
-    ids: [A.id, C.id],
-    anyOrder: true
+    name: 'a tag after the first 100 tags of a DDO',
+    body: { filter: onChain({ tags: ['TAG99'], includePurgatory: true }) },
+    ids: [C.id]
+  },
+  {
+    name: 'search box: a tag after the first 100 tags of a DDO',
+    body: { filter: onChain({ text: 'tag99', includePurgatory: true }) },
+    ids: [C.id]
+  },
+  {
+    name: 'a price after the first 100 prices of a DDO',
+    body: { filter: onChain({ priceMin: 399, priceMax: 399, includePurgatory: true }) },
+    ids: [C.id]
   },
   {
     name: 'a DDO with more than 100 prices: the price sort still answers',
@@ -611,6 +621,12 @@ function checkAnswer(answer: any, c: Case, query600: boolean): void {
 }
 
 function checkCases(getStore: () => AbstractDdoDatabase): void {
+  it('counts every tag of a DDO with more than 100 tags', async () => {
+    const ofC = [{ paths: DDO_FIELDS.id, anyOf: [C.id] }]
+    const groups = await getStore().groups(DDO_FIELDS.tags, ofC, 1000, 'assets')
+    expect(groups).to.have.length(101)
+    expect(groups.map((group) => group.value)).to.include('tag99')
+  })
   for (const c of CASES) {
     it(c.name, async () => {
       checkAnswer(await run(getStore(), c.body), c, false)

@@ -20,7 +20,7 @@ import {
   TagCount
 } from './BaseDatabase.js'
 import { DDO_FIELDS } from './assetQuery.js'
-import { DDO_RUNTIME_FIELDS, esQuery, esSort, exact, totalOf } from './esConditions.js'
+import { esQuery, esSort, groupValues, totalOf } from './esConditions.js'
 import { AccessListUser } from '../../@types/AccessList.js'
 import { EscrowEvent } from '../../@types/Escrow.js'
 import { buildElasticQuery, escrowPage } from './escrowSearch.js'
@@ -694,7 +694,6 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     const result = await client.search({
       index: this.indices(),
       ignore_unavailable: true,
-      runtime_mappings: DDO_RUNTIME_FIELDS,
       query: esQuery(conditions),
       sort: esSort(sort, 'id'),
       track_total_hits: true,
@@ -708,7 +707,6 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     const request = {
       index: this.indices(),
       ignore_unavailable: true,
-      runtime_mappings: DDO_RUNTIME_FIELDS,
       query: esQuery(conditions, true),
       sort: esSort(sort, 'id')
     }
@@ -721,13 +719,12 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     const aggs = Object.fromEntries(
       DDO_FIELDS.tags.map((field, i) => [
         `tags${i}`,
-        { terms: { field: exact(field), size: limit } }
+        { terms: { ...groupValues(field), size: limit } }
       ])
     )
     const result = await client.search({
       index: this.indices(),
       ignore_unavailable: true,
-      runtime_mappings: DDO_RUNTIME_FIELDS,
       query: esQuery(conditions),
       size: 0,
       aggs
@@ -760,7 +757,7 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
       paths.map((path, i) => [
         `values${i}`,
         {
-          terms: { field: exact(path), size: MAX_RESULT_WINDOW, order },
+          terms: { ...groupValues(path), size: MAX_RESULT_WINDOW, order },
           aggs: { orders }
         }
       ])
@@ -768,7 +765,6 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     const result = await client.search({
       index: this.indices(),
       ignore_unavailable: true,
-      runtime_mappings: DDO_RUNTIME_FIELDS,
       query: esQuery(conditions),
       size: 0,
       aggs

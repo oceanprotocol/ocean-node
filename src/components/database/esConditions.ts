@@ -27,45 +27,79 @@ const ADDRESS_PATHS = new Set([
   'payer'
 ])
 
-// A runtime field gives at most 100 values for each document, and one more fails the whole
-// search. A DDO can have more tags and prices, so a script reads the first 100 values.
-function eachOfFirst100(field: string, body: string): string {
-  return `
-    if (doc.containsKey('${field}')) {
-      def values = doc['${field}'];
-      for (int i = 0; i < values.size() && i < 100; i++) { def value = values[i]; ${body} }
-    }`
+// A tag matches in any letter case, also with letters outside A-Z, and a DDO counts one time
+// for each tag. The tags are keyword fields that keep the letter case: a filter matches a tag
+// with a regexp, and a count makes the tags of each DDO lower case in a script. Both read
+// every tag of a DDO; a runtime field reads 100 values at most.
+const TAG_PATHS = new Set(DDO_FIELDS.tags)
+
+// A regexp of the value in any letter case: `case_insensitive` covers A-Z, and a letter
+// outside A-Z matches in its two cases. The other characters match as they are.
+function anyCase(value: string): string {
+  return [...value]
+    .map((ch) => {
+      const [lower, upper] = [ch.toLowerCase(), ch.toUpperCase()]
+      if (ch > '\u007f' && lower !== upper && lower.length === 1 && upper.length === 1) {
+        return `[${lower}${upper}]`
+      }
+      return ch.replace(/[.?+*|{}[\]()"\\#@&<>~]/, '\\$&')
+    })
+    .join('')
 }
 
-// A tag matches in any letter case, and a DDO counts one time for each tag. The tags are
-// keyword fields that keep the letter case, so a DDO search reads them in lower case through
-// a runtime field: `<path>Lower`.
-const TAG_PATHS = new Set(DDO_FIELDS.tags)
-const lowerTags = (path: string) => `${path}Lower`
+const tagRegexp = (path: string, value: string): Query => ({
+  regexp: { [path]: { value, case_insensitive: true } }
+})
 
-// The DDO keeps its price as text, with the exact value in `.keyword`. This runtime field of
-// the same name reads it as a number, so a DDO search sorts and compares prices as numbers.
-// A price that is not a number is skipped.
-const PRICE = DDO_FIELDS.price[0]
-export const DDO_RUNTIME_FIELDS: estypes.MappingRuntimeFields = {
-  [PRICE]: {
-    type: 'double',
+// the values that a count groups: for a tag, the tags of each DDO in lower case, one time each
+export function groupValues(path: string): estypes.AggregationsTermsAggregation {
+  if (!TAG_PATHS.has(path)) return { field: exact(path) }
+  return {
     script: {
-      source: eachOfFirst100(
-        `${PRICE}.keyword`,
-        'try { emit(Double.parseDouble(value)); } catch (NumberFormatException e) {}'
-      )
+      source: `
+        def tags = new HashSet();
+        if (doc.containsKey('${path}')) {
+          for (def tag : doc['${path}']) { tags.add(tag.toLowerCase()); }
+        }
+        return tags;`
     }
-  },
-  ...Object.fromEntries(
-    DDO_FIELDS.tags.map((path) => [
-      lowerTags(path),
-      {
-        type: 'keyword',
-        script: { source: eachOfFirst100(path, 'emit(value.toLowerCase());') }
-      }
-    ])
-  )
+  }
+}
+
+// The DDO keeps its price as text, with the exact value in `.keyword`, so a script reads each
+// price as a number: the price range and the price sort compare numbers. A price that is not
+// a number is skipped.
+const PRICE = DDO_FIELDS.price[0]
+const eachPrice = (body: string) => `
+  if (doc.containsKey('${PRICE}.keyword')) {
+    for (def text : doc['${PRICE}.keyword']) {
+      try { double price = Double.parseDouble(text); ${body} } catch (NumberFormatException e) {}
+    }
+  }`
+
+// one price of the DDO is in the range
+function priceRange(range: { gte?: Scalar; lte?: Scalar }): Query {
+  const inRange =
+    "if ((!params.containsKey('gte') || price >= params.gte) && " +
+    "(!params.containsKey('lte') || price <= params.lte)) { return true; }"
+  return {
+    script: { script: { source: `${eachPrice(inRange)} return false;`, params: range } }
+  }
+}
+
+// the lowest price first (asc) or the highest first (desc); a DDO with no price comes last
+function priceSort(order: 'asc' | 'desc'): estypes.SortCombinations {
+  const source = `
+    double best = params.desc ? Double.NEGATIVE_INFINITY : Double.POSITIVE_INFINITY;
+    ${eachPrice('best = params.desc ? Math.max(best, price) : Math.min(best, price);')}
+    return best;`
+  return {
+    _script: {
+      type: 'number',
+      order,
+      script: { source, params: { desc: order === 'desc' } }
+    }
+  }
 }
 
 // a match in these text fields counts more in the score
@@ -90,7 +124,6 @@ const MATCH_NONE: Query = { match_none: {} }
 
 // the field that holds the exact value of a path
 export function exact(path: string): string {
-  if (TAG_PATHS.has(path)) return lowerTags(path)
   return DYNAMIC_TEXT.has(path) ? `${path}.keyword` : path
 }
 
@@ -109,16 +142,18 @@ function inScopes(path: string, query: Query): Query {
 }
 
 function exactValues(path: string, values: Scalar[]): Scalar[] {
-  if (TAG_PATHS.has(path)) return values.map((value) => String(value).toLowerCase())
   if (!ADDRESS_PATHS.has(path)) return values
   return [...new Set(values.flatMap((value) => addressCasingVariants(String(value))))]
 }
 
 // one path of the field must hold
 function onAnyPath(paths: string[], make: (path: string) => Query): Query {
-  return paths.length === 1
-    ? make(paths[0])
-    : { bool: { should: paths.map(make), minimum_should_match: 1 } }
+  return paths.length === 1 ? make(paths[0]) : onAnyValue(paths.map(make))
+}
+
+// one of the queries must hold
+function onAnyValue(queries: Query[]): Query {
+  return { bool: { should: queries, minimum_should_match: 1 } }
 }
 
 // one fixed clause for each kind of condition
@@ -128,7 +163,12 @@ export function esCondition(c: Condition): Query {
     return { bool: { should: c.either.map(esCondition), minimum_should_match: 1 } }
   }
   const terms = (values: Scalar[]) => (path: string) =>
-    inScopes(path, { terms: { [exact(path)]: exactValues(path, values) } })
+    inScopes(
+      path,
+      TAG_PATHS.has(path)
+        ? onAnyValue(values.map((value) => tagRegexp(path, anyCase(String(value)))))
+        : { terms: { [exact(path)]: exactValues(path, values) } }
+    )
   if ('anyOf' in c) {
     return c.anyOf.length === 0 ? MATCH_NONE : onAnyPath(c.paths, terms(c.anyOf))
   }
@@ -137,7 +177,11 @@ export function esCondition(c: Condition): Query {
     return { bool: { must_not: c.paths.map(terms(c.noneOf)) } }
   }
   if ('range' in c) {
-    return onAnyPath(c.paths, (path) => inScopes(path, { range: { [path]: c.range } }))
+    return onAnyPath(c.paths, (path) =>
+      path === PRICE
+        ? priceRange(c.range)
+        : inScopes(path, { range: { [path]: c.range } })
+    )
   }
   if ('exists' in c) {
     return onAnyPath(c.paths, (path) => inScopes(path, { exists: { field: path } }))
@@ -152,7 +196,7 @@ export function esCondition(c: Condition): Query {
     bool: {
       should: [
         { multi_match: { query: word, fields, type: 'phrase_prefix', lenient: true } },
-        ...tags.map((path) => ({ prefix: { [exact(path)]: word.toLowerCase() } }))
+        ...tags.map((path) => tagRegexp(path, `${anyCase(word)}.*`))
       ],
       minimum_should_match: 1
     }
@@ -179,13 +223,16 @@ export function esSort(
 ): estypes.SortCombinations[] {
   const keys = sort.flatMap(({ paths, order, relevance }): estypes.SortCombinations[] => {
     const path = paths[0]
-    const byPath = {
-      [exact(path)]: {
-        order,
-        missing: '_last' as const,
-        unmapped_type: DYNAMIC_TEXT.has(path) ? 'keyword' : 'long'
-      }
-    }
+    const byPath: estypes.SortCombinations =
+      path === PRICE
+        ? priceSort(order)
+        : {
+            [exact(path)]: {
+              order,
+              missing: '_last' as const,
+              unmapped_type: DYNAMIC_TEXT.has(path) ? 'keyword' : 'long'
+            }
+          }
     // the text score first; equal scores (no text: all) in the order of the path
     return relevance ? [{ _score: { order: 'desc' } }, byPath] : [byPath]
   })
