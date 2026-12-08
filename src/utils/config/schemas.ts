@@ -320,7 +320,7 @@ export const PersistentStorageConfigSchema = z
         })
         return
       }
-      const required = ['endpoint', 'objectKey', 'accessKeyId', 'secretAccessKey']
+      const required = ['endpoint', 'bucket', 'accessKeyId', 'secretAccessKey']
       for (const key of required) {
         if (
           typeof (data.options as any)[key] !== 'string' ||
