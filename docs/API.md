@@ -189,9 +189,9 @@ HTTP 503, and another error HTTP 500.
 | -------------- | ------------------- | -------------------------------------------------------------------- | ---------------------------- |
 | `assets`       | `queryAssets`       | `filter` (asset filters), `sort`, `page`, `size`                     | a DDO                        |
 | `orders`       | `queryOrders`       | `filter` (order filters, required), `page`, `size`                   | an order                     |
-| `tags`         | `queryTags`         | `filter` (asset filters), `by`, `size`                               | `{ tag, count, orders }`     |
-| `owners`       | `queryOwners`       | `filter` (asset filters), `by`, `size`                               | `{ owner, assets, orders }`  |
-| `stats`        | `queryStats`        | `filter` (asset filters)                                             | `{ chainId, count, orders }` |
+| `tags`         | `queryTags`         | `filter` (`chainIds`, `owners`, `types`, `ordersMin`), `by`, `size`  | `{ tag, count, orders }`     |
+| `owners`       | `queryOwners`       | `filter` (`chainIds`, `types`, `ordersMin`), `by`, `size`            | `{ owner, assets, orders }`  |
+| `stats`        | `queryStats`        | `filter` (`chainIds`, `owners`, `types`)                             | `{ chainId, count, orders }` |
 | `escrowEvents` | `queryEscrowEvents` | `filter` (escrow event filters), `sort`, `page`, `size`              | an escrow event              |
 | `accessLists`  | `queryAccessLists`  | `filter` (`wallet`, `chainIds`, `contractAddresses`), `page`, `size` | an access list contract      |
 

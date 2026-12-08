@@ -10,11 +10,10 @@ import {
 } from '../../../components/database/sql/SqlStores.js'
 import { DDOExample, ddov5 as ddov5Example } from '../../data/ddo.js'
 import {
-  AccessListFilter,
-  OrderFilter,
   accessListConditions,
   orderConditions
 } from '../../../components/database/itemQuery.js'
+import type { AccessListsFilter, OrdersFilter } from '../../../@types/Query.js'
 import type { Condition, SortSpec } from '../../../components/database/BaseDatabase.js'
 
 // The contract of the index stores on a SQL database. Each test gets a new, empty database.
@@ -174,7 +173,7 @@ describe('SQL index stores', () => {
       await create('0xorder1', '0xConsumer', 100)
       await create('0xorder2', '0xConsumer', 200, 'reuseOrder')
       await create('0xorder3', '0xConsumer', 300, 'startOrder', '0xOtherToken')
-      const ids = async (filter: OrderFilter) =>
+      const ids = async (filter: OrdersFilter) =>
         (
           await stores.order.query(orderConditions(filter), { offset: 0, limit: 10 })
         ).results.map((order) => order.orderId)
@@ -355,7 +354,7 @@ describe('SQL index stores', () => {
       await stores.accessList.create(137, OTHER, true, 9, '0xdeploy2')
       await stores.accessList.addUser(8996, CONTRACT, user(1))
       await stores.accessList.addUser(137, OTHER, user(1))
-      const query = async (filter: AccessListFilter) => {
+      const query = async (filter: AccessListsFilter) => {
         const found = await stores.accessList.query(accessListConditions(filter), {
           offset: 0,
           limit: 10

@@ -730,6 +730,18 @@ describe('Query items: the request', () => {
     expect(invalid('stats', { size: 10 })).to.contain('size')
   })
 
+  it('tags, owners and stats take only their own filters', () => {
+    expect(invalid('tags', { filter: { text: 'x' } })).to.contain('text')
+    expect(invalid('owners', { filter: { owners: ['0x1'] } })).to.contain('owners')
+    expect(invalid('stats', { filter: { ordersMin: 1 } })).to.contain('ordersMin')
+    const tags = { chainIds: [1], owners: ['0x1'], types: ['dataset'], ordersMin: 1 }
+    expect(parseItemQuery('tags', { filter: tags }).filter).to.deep.equal(tags)
+    const owners = { chainIds: [1], types: ['algorithm'], ordersMin: 1 }
+    expect(parseItemQuery('owners', { filter: owners }).filter).to.deep.equal(owners)
+    const stats = { chainIds: [1], owners: ['0x1'], types: ['dataset'] }
+    expect(parseItemQuery('stats', { filter: stats }).filter).to.deep.equal(stats)
+  })
+
   it('refuses an Elasticsearch body, and names the format of an item', () => {
     expect(invalid('assets', { query: { match_all: {} } })).to.contain(
       '{ filter, sort, page, size }'

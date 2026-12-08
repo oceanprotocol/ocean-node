@@ -120,13 +120,13 @@ query. The request has no `type`: the item is in the path.
 The answer is `{ "results": [...], "totalResults": 42 }`. For `assets` it is one list for the
 DDOs of all versions (v4 and v5), sorted and paged over all of them.
 
-| Field    | Value                                                                                                                                                                   |
-| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `filter` | `assets`, `tags`, `owners` and `stats`: the asset filters below. `orders`, `escrowEvents` and `accessLists`: the filters of their sections below                        |
-| `sort`   | `assets`: `by` is `created` (the event block), `orders`, `price`, `tokenSymbol` or `relevance`. `escrowEvents`: `by` is `block`. `order`: `asc` or `desc` (the default) |
-| `by`     | `tags` and `owners`: the rank, `assets` or `orders`                                                                                                                     |
-| `page`   | Starts at 1. `page` × `size` is 10000 at most. Not with `tags`, `owners` and `stats`                                                                                    |
-| `size`   | 0 to 10000, 1000 when absent. With `tags` and `owners`: the largest number of entries, 1 to 10000                                                                       |
+| Field    | Value                                                                                                                                                                                             |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `filter` | `assets`: the asset filters below. `tags`, `owners` and `stats`: some of the asset filters, in their table below. `orders`, `escrowEvents` and `accessLists`: the filters of their sections below |
+| `sort`   | `assets`: `by` is `created` (the event block), `orders`, `price`, `tokenSymbol` or `relevance`. `escrowEvents`: `by` is `block`. `order`: `asc` or `desc` (the default)                           |
+| `by`     | `tags` and `owners`: the rank, `assets` or `orders`                                                                                                                                               |
+| `page`   | Starts at 1. `page` × `size` is 10000 at most. Not with `tags`, `owners` and `stats`                                                                                                              |
+| `size`   | 0 to 10000, 1000 when absent. With `tags` and `owners`: the largest number of entries, 1 to 10000                                                                                                 |
 
 The asset filters. A filter that is not set adds no condition; all filters that are set must
 hold. Each filter covers the field of a DDO v4 and of a DDO v5 (`credentialSubject.…`).
@@ -156,6 +156,16 @@ hold. Each filter covers the field of a DDO v4 and of a DDO v5 (`credentialSubje
 | `trustedAlgorithm: { did, serviceId }`         | a compute service trusts the algorithm (`"*"`: all algorithms)                                                                 |
 | `trustedAlgorithmPublisher`                    | a compute service trusts the publisher (`"*"`: all publishers)                                                                 |
 | `indexedOnly`                                  | the DDO has `indexedMetadata`                                                                                                  |
+
+`tags`, `owners` and `stats` take only the asset filters that their market views need. Each
+filter has the meaning above, and a filter of another item gives HTTP 400. Unlisted assets
+and assets in purgatory are not counted.
+
+| Item     | Filters                                    |
+| -------- | ------------------------------------------ |
+| `tags`   | `chainIds`, `owners`, `types`, `ordersMin` |
+| `owners` | `chainIds`, `types`, `ordersMin`           |
+| `stats`  | `chainIds`, `owners`, `types`              |
 
 `tags` answers the distinct tags of the assets that match the filter. Each entry has
 the number of assets and the sum of their orders:

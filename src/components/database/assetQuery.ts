@@ -7,6 +7,7 @@ import {
   Scalar,
   SortSpec
 } from './BaseDatabase.js'
+import type { AssetsFilter } from '../../@types/Query.js'
 
 // The query of the node: a typed request that every database runs with its own fixed
 // queries. It has the searches that the markets use, and nothing more. See the "DDO
@@ -81,7 +82,7 @@ const ANY_OF_FIELDS = {
 }
 
 // the asset filter of 6.0.0, as POST /api/query takes it
-const assetFilter = z
+export const assetFilter = z
   .object({
     chainIds: z.array(z.number().int()).optional(),
     versions: strings.optional(),
@@ -126,14 +127,7 @@ const assetFilter = z
   })
   .strict()
 
-// the asset filter of the query items: 6.0.0 and the order and price filters
-export const itemAssetFilter = assetFilter.extend({
-  ordersMin: z.number().int().min(0).optional(),
-  priceMin: z.number().min(0).optional(),
-  priceMax: z.number().min(0).optional()
-})
-
-export type AssetFilter = z.infer<typeof itemAssetFilter>
+export type AssetFilter = z.infer<typeof assetFilter>
 
 export const paging = {
   // starts at 1
@@ -222,7 +216,8 @@ export function sortOf(sort: AssetsRequest['sort']): SortSpec[] {
 }
 
 // the conditions of an asset filter; unset fields add none
-export function assetConditions(filter: AssetFilter): Condition[] {
+// the conditions of an asset filter: of the 6.0.0 query or of a query item
+export function assetConditions(filter: AssetsFilter): Condition[] {
   const f = DDO_FIELDS
   const conditions: Condition[] = []
   const anyOf = (paths: string[], values: Scalar[] | undefined) => {

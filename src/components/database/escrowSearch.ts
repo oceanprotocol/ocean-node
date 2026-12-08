@@ -2,7 +2,7 @@ import { RangeFilter } from '../../@types/commands.js'
 import { MAX_ESCROW_CLIENT_SCAN } from '../../utils/constants.js'
 import type { AbstractEscrowDatabase, Found, Page, SortSpec } from './BaseDatabase.js'
 import { Condition, DEFAULT_PAGE_SIZE, QueryError } from './BaseDatabase.js'
-import type { EscrowFilter } from './itemQuery.js'
+import type { EscrowEventsFilter } from '../../@types/Query.js'
 
 // Fields stored as native numeric types (ES long).
 // Range filters on these are pushed down to the store's query DSL.
@@ -224,7 +224,7 @@ const lower = (value: unknown) =>
   typeof value === 'string' ? value.toLowerCase() : undefined
 
 // the equality filters as store conditions; the addresses are stored in lower case
-function equalityConditions(filter: EscrowFilter): Condition[] {
+function equalityConditions(filter: EscrowEventsFilter): Condition[] {
   return escrowConditions({
     chainId: filter.chainId,
     eventType: filter.eventType,
@@ -244,7 +244,7 @@ function equalityConditions(filter: EscrowFilter): Condition[] {
 // events match the other filters, a total from part of them would look exact: QueryError.
 export async function searchEscrowEvents(
   store: AbstractEscrowDatabase,
-  filter: EscrowFilter,
+  filter: EscrowEventsFilter,
   sort: SortSpec[],
   page: Page
 ): Promise<Found> {

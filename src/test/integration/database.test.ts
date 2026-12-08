@@ -9,10 +9,10 @@ import { ElasticsearchNonceDatabase } from '../../components/database/ElasticSea
 import { createElasticsearchClientWithRetry } from '../../components/database/ElasticsearchConfigHelper.js'
 import { elasticSchemas } from '../../components/database/ElasticSchemas.js'
 import {
-  AccessListFilter,
   accessListConditions,
   orderConditions
 } from '../../components/database/itemQuery.js'
+import type { AccessListsFilter } from '../../@types/Query.js'
 import { escrowConditions } from '../../components/database/escrowSearch.js'
 import { DATABASE_LOGGER } from '../../utils/logging/common.js'
 import sinon from 'sinon'
@@ -370,7 +370,7 @@ describeOnElasticsearch('**********         DDO state and order search', () => {
     const user = { wallet, tokenId: 1, block: 30, txId: '0xtx' }
     for (const list of [older, newer]) await database.accessList.addUser(8996, list, user)
     await client.indices.refresh({ index: 'access_list' })
-    const query = async (filter: AccessListFilter) => {
+    const query = async (filter: AccessListsFilter) => {
       const found = await database.accessList.query(accessListConditions(filter), {
         offset: 0,
         limit: 10
