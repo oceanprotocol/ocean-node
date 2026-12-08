@@ -33,16 +33,26 @@ const ADDRESS_PATHS = new Set([
 // every tag of a DDO; a runtime field reads 100 values at most.
 const TAG_PATHS = new Set(DDO_FIELDS.tags)
 
+// The letters outside A-Z with the same lower case, by that lower case: 'é' -> 'éÉ' and
+// 'ß' -> 'ßẞ'. SQL compares the lower case, so these letters match. The upper case cannot
+// find them all ('ß' gives 'SS'), so the node reads them one time, when it starts.
+const SAME_LOWER_CASE = new Map<string, string>()
+for (let code = 0x80; code <= 0xffff; code++) {
+  const ch = String.fromCharCode(code)
+  const lower = ch.toLowerCase()
+  if (lower.length === 1 && lower !== ch) {
+    SAME_LOWER_CASE.set(lower, (SAME_LOWER_CASE.get(lower) ?? lower) + ch)
+  }
+}
+
 // A regexp of the value in any letter case: `case_insensitive` covers A-Z, and a letter
-// outside A-Z matches in its two cases. The other characters match as they are.
+// outside A-Z matches each letter with the same lower case. The other characters match as
+// they are.
 function anyCase(value: string): string {
   return [...value]
     .map((ch) => {
-      const [lower, upper] = [ch.toLowerCase(), ch.toUpperCase()]
-      if (ch > '\u007f' && lower !== upper && lower.length === 1 && upper.length === 1) {
-        return `[${lower}${upper}]`
-      }
-      return ch.replace(/[.?+*|{}[\]()"\\#@&<>~]/, '\\$&')
+      const letters = ch > '\u007f' && SAME_LOWER_CASE.get(ch.toLowerCase())
+      return letters ? `[${letters}]` : ch.replace(/[.?+*|{}[\]()"\\#@&<>~]/, '\\$&')
     })
     .join('')
 }

@@ -192,8 +192,8 @@ const D = v5(
       name: 'Unlisted weather set',
       description: { value: 'Unlisted' },
       author: 'OPF',
-      // a capital letter outside A-Z
-      tags: ['weather', 'Énergie'],
+      // capital letters outside A-Z; the lower case of ẞ is ß, its upper case is not ẞ
+      tags: ['weather', 'Énergie', 'STRAẞE'],
       created: '2026-04-10T00:00:00Z'
     },
     services: [
@@ -297,6 +297,11 @@ const CASES: Case[] = [
   {
     name: 'a tag with a letter outside A-Z, in another letter case',
     body: { filter: onChain({ tags: ['énergie'], includeUnlisted: true }) },
+    ids: [D.id]
+  },
+  {
+    name: 'a tag with ß finds the same tag with ẞ',
+    body: { filter: onChain({ tags: ['straße'], includeUnlisted: true }) },
     ids: [D.id]
   },
   {
