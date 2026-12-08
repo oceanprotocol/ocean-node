@@ -278,6 +278,11 @@ const CASES: Case[] = [
     ids: [B.id]
   },
   {
+    name: 'search box: the start of a tag, in another letter case',
+    body: { filter: onChain({ text: 'Clim' }) },
+    ids: [A.id]
+  },
+  {
     name: 'search box with relevance sort',
     body: { filter: onChain({ text: 'weather' }), sort: { by: 'relevance' } },
     ids: [A.id, E.id, F.id],

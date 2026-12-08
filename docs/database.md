@@ -214,7 +214,7 @@ An address (owner, datatoken, NFT, consumer, payer) matches in any letter case. 
 differ in these points:
 
 - `text`: on SQLite and PostgreSQL a word matches when a value contains it; on Elasticsearch
-  it matches a word of a value, or the start of one.
+  it matches a word of a value, or the start of one, and the start of a tag.
 - `relevance` sorts by the text score on Elasticsearch, then the newest first. The score of
   a word in the name has a boost of 10, and in the token symbol a boost of 5. SQLite and
   PostgreSQL have no score and give the newest first.

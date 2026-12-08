@@ -224,15 +224,20 @@ describe('Elasticsearch stores: the methods of the query items', () => {
     expect(bool.filter).to.have.length(2)
     expect(bool.must).to.have.length(1)
     const words = bool.must[0].bool.should[0].bool.must
-    expect(words.map((word: any) => word.multi_match.query)).to.deep.equal([
-      'weather',
-      'data'
-    ])
-    expect(words[0].multi_match.fields).to.include.members([
+    const [text, tag] = words[0].bool.should
+    expect(words.map((word: any) => word.bool.should[0].multi_match.query)).to.deep.equal(
+      ['weather', 'data']
+    )
+    expect(text.multi_match.fields).to.include.members([
       'metadata.name^10',
       'credentialSubject.metadata.name^10',
       'indexedMetadata.stats.symbol^5'
     ])
+    // a tag is a keyword: the word is the start of a tag, in any letter case
+    expect(text.multi_match.fields).to.not.include('metadata.tags')
+    expect(tag).to.deep.equal({
+      prefix: { 'metadata.tags': { value: 'weather', case_insensitive: true } }
+    })
     // in a filter Elasticsearch gives no score: find answers as in 6.0.0
     await ddoDb.find(conditions, [], page)
     const old = search.secondCall.args[0].query.bool

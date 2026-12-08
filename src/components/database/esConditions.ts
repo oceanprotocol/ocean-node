@@ -26,8 +26,9 @@ const ADDRESS_PATHS = new Set([
   'payer'
 ])
 
-// A tag matches in any letter case. `terms` cannot ignore the case, so each tag is a `term`.
-const ANY_CASE_PATHS = new Set(['metadata.tags', 'credentialSubject.metadata.tags'])
+// The tags are keyword fields, and a tag matches in any letter case. `terms` cannot ignore
+// the case, so each tag is a `term`.
+const TAG_PATHS = new Set(['metadata.tags', 'credentialSubject.metadata.tags'])
 
 // The DDO keeps its price as text, so Elasticsearch maps it as text, with the exact value in
 // `.keyword`. A DDO search reads the price as a number through this runtime field of the
@@ -116,7 +117,7 @@ export function esCondition(c: Condition): Query {
   const terms = (values: Scalar[]) => (path: string) =>
     inScopes(
       path,
-      ANY_CASE_PATHS.has(path)
+      TAG_PATHS.has(path)
         ? anyCase(path, values)
         : { terms: { [exact(path)]: exactValues(path, values) } }
     )
@@ -133,17 +134,24 @@ export function esCondition(c: Condition): Query {
   if ('exists' in c) {
     return onAnyPath(c.paths, (path) => inScopes(path, { exists: { field: path } }))
   }
-  // each word, as a word or the start of a word, in one of the fields; scored in `must`
-  const fields = c.paths.map((path) =>
-    TEXT_BOOSTS[path] ? `${path}^${TEXT_BOOSTS[path]}` : path
-  )
-  return {
+  // each word, as a word or the start of a word, in one of the fields; scored in `must`. A
+  // text search on a keyword field finds nothing, so a word matches the start of a tag.
+  const fields = c.paths
+    .filter((path) => !TAG_PATHS.has(path))
+    .map((path) => (TEXT_BOOSTS[path] ? `${path}^${TEXT_BOOSTS[path]}` : path))
+  const tags = c.paths.filter((path) => TAG_PATHS.has(path))
+  const inAField = (word: string): Query => ({
     bool: {
-      must: c.words.map((word) => ({
-        multi_match: { query: word, fields, type: 'phrase_prefix', lenient: true }
-      }))
+      should: [
+        { multi_match: { query: word, fields, type: 'phrase_prefix', lenient: true } },
+        ...tags.map((path) => ({
+          prefix: { [path]: { value: word, case_insensitive: true } }
+        }))
+      ],
+      minimum_should_match: 1
     }
-  }
+  })
+  return { bool: { must: c.words.map(inAField) } }
 }
 
 const hasWords = (c: Condition): boolean =>
