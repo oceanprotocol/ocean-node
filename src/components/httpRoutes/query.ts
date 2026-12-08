@@ -31,7 +31,7 @@ queryRoutes.post(
         query: req.body,
         caller: req.caller
       })
-      if (result.stream) {
+      if (result.status.httpStatus === 200 && result.stream) {
         res.json(await streamToObject(result.stream as Readable))
       } else {
         // the error can repeat a field name of the request: not HTML

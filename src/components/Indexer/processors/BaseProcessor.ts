@@ -54,6 +54,10 @@ const MAX_DDO_RESPONSE_BYTES = 4 * 1024 * 1024
  */
 const MAX_NODEID_RESPONSE_BYTES = 64 * 1024
 
+// a database error while the node stores or counts orders: the crawler retries the block
+// range, so no asset is dropped and no count stays low
+export class IndexerRetryError extends Error {}
+
 export abstract class BaseEventProcessor {
   protected networkId: number
   private config: OceanNodeConfig
@@ -87,7 +91,7 @@ export abstract class BaseEventProcessor {
    * event processor swallowing them and letting the cursor advance past an un-stored asset.
    */
   protected rethrowIfProviderError(err: any): void {
-    if (isProviderError(err)) throw err
+    if (isProviderError(err) || err instanceof IndexerRetryError) throw err
   }
 
   async getDatabase(): Promise<Database> {
@@ -98,11 +102,15 @@ export abstract class BaseEventProcessor {
   // apart two chains with the same datatoken address
   protected async orderCount(did: string, datatokenAddress: string): Promise<number> {
     const { order } = await this.getDatabase()
-    const { totalResults } = await order.query(
-      orderConditions({ dids: [did], datatokenAddresses: [datatokenAddress] }),
-      { offset: 0, limit: 0 }
-    )
-    return totalResults
+    try {
+      const { totalResults } = await order.query(
+        orderConditions({ dids: [did], datatokenAddresses: [datatokenAddress] }),
+        { offset: 0, limit: 0 }
+      )
+      return totalResults
+    } catch (error) {
+      throw new IndexerRetryError(`order count of ${did}: ${error.message}`)
+    }
   }
 
   // new stats take their counts from the order store; the first entry of a datatoken holds it

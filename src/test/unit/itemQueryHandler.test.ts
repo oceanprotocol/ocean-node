@@ -120,7 +120,7 @@ describe('Query items', () => {
     expect(conditions).to.deep.equal([{ paths: ['payer'], anyOf: ['0xpayer'] }])
     expect(sort).to.deep.equal([{ paths: ['block'], order: 'desc' }])
     // the range scan reads the first rows, not the page that was asked
-    expect(scan).to.deep.equal({ offset: 0, limit: 2000 })
+    expect(scan).to.deep.equal({ offset: 0, limit: 2001 })
     const bad = await run('escrowEvents', { filter: { eventType: 'Nope' } })
     expect(bad.status.httpStatus).to.equal(400)
     const field = await run('escrowEvents', { filter: { ranges: { payer: { min: 1 } } } })
@@ -137,11 +137,13 @@ describe('Query items', () => {
 
   it('escrow events: more rows than the amount scan reads give 400, not a low total', async () => {
     const ranges = { amount: { min: '5' } }
-    escrowQuery.resolves({ results: LOCKS, totalResults: 2000 })
+    // the rows decide, not a total from another statement
+    const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `e${i}` }))
+    escrowQuery.resolves({ results: rows(2000), totalResults: 0 })
     expect(
       (await run('escrowEvents', { filter: { ranges } })).status.httpStatus
     ).to.equal(200)
-    escrowQuery.resolves({ results: LOCKS, totalResults: 2001 })
+    escrowQuery.resolves({ results: rows(2001), totalResults: 0 })
     expect(
       (await run('escrowEvents', { filter: { ranges } })).status.httpStatus
     ).to.equal(400)
@@ -171,9 +173,11 @@ describe('Query items', () => {
   })
 
   it('answers 500 for another error, 503 with no database', async () => {
-    ddoQuery.rejects(new Error('database is down'))
+    ddoQuery.rejects(new Error('database is down at 10.0.0.5'))
     const { status } = await run('assets', {})
     expect(status.httpStatus).to.equal(500)
+    // the details stay in the log
+    expect(status.error).to.equal('Internal Server Error')
     node.getDatabase = () => Promise.resolve(null)
     expect((await run('assets', {})).status.httpStatus).to.equal(503)
   })
@@ -333,6 +337,19 @@ describe('Query routes', () => {
       '/api/query/:item'
     )({ params: { item: 'x' } }, unknown)
     expect(unknown.statusCode).to.equal(404)
+    // an unknown item runs no command
     expect(handle.calledOnce).to.equal(true)
+    // an answer that is not 200 keeps its status, also with a text stream
+    handle.resolves({
+      stream: Readable.from('Rate limit exceeded'),
+      status: { httpStatus: 403, error: 'Rate limit exceeded' }
+    })
+    const limited = response()
+    await route(
+      queryRoutes,
+      'post',
+      '/api/query/:item'
+    )({ params: { item: 'orders' }, body: {}, caller: 'c' }, limited)
+    expect([limited.statusCode, limited.body]).to.deep.equal([403, 'Rate limit exceeded'])
   })
 })

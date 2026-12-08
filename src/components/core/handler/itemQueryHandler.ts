@@ -138,11 +138,9 @@ export class ItemQueryHandler extends CommandHandler {
       if (error instanceof QueryError) {
         return { stream: null, status: { httpStatus: 400, error: error.message } }
       }
+      // the details stay in the log
       CORE_LOGGER.error(`Error in the ${this.item} query: ${error.message}`)
-      return {
-        stream: null,
-        status: { httpStatus: 500, error: 'Unknown error: ' + error.message }
-      }
+      return { stream: null, status: { httpStatus: 500, error: 'Internal Server Error' } }
     }
   }
 }

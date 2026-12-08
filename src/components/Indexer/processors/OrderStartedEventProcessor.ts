@@ -3,7 +3,7 @@ import { ethers, Signer, FallbackProvider } from 'ethers'
 import { EVENTS } from '../../../utils/constants.js'
 import { INDEXER_LOGGER } from '../../../utils/logging/common.js'
 import { getDtContract, retrieveDdoByNft, getPricesByDt } from '../utils.js'
-import { BaseEventProcessor } from './BaseProcessor.js'
+import { BaseEventProcessor, IndexerRetryError } from './BaseProcessor.js'
 import ERC20Template from '@oceanprotocol/contracts/artifacts/contracts/templates/ERC20TemplateEnterprise.sol/ERC20TemplateEnterprise.json' with { type: 'json' }
 
 export class OrderStartedEventProcessor extends BaseEventProcessor {
@@ -42,7 +42,7 @@ export class OrderStartedEventProcessor extends BaseEventProcessor {
       // a replayed order is not stored twice; it only repairs a wrong count
       const replayed = await orderDatabase.retrieve(event.transactionHash)
       if (!replayed) {
-        await orderDatabase.create(
+        const created = await orderDatabase.create(
           event.transactionHash,
           'startOrder',
           timestamp,
@@ -52,6 +52,9 @@ export class OrderStartedEventProcessor extends BaseEventProcessor {
           nftAddress,
           did
         )
+        if (!created) {
+          throw new IndexerRetryError(`order ${event.transactionHash} was not stored`)
+        }
       }
       const orders = await this.orderCount(did, event.address)
       if (!ddoInstance.getAssetFields().indexedMetadata) {

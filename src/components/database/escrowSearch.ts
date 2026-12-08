@@ -251,11 +251,12 @@ export async function searchEscrowEvents(
   const { nativeRanges, clientRanges } = splitRanges(filter.ranges)
   const conditions = [...equalityConditions(filter), ...escrowConditions(nativeRanges)]
   if (Object.keys(clientRanges).length === 0) return store.query(conditions, sort, page)
-  const { results, totalResults } = await store.query(conditions, sort, {
+  // one row more than the scan: the rows of one statement show that more events match
+  const { results } = await store.query(conditions, sort, {
     offset: 0,
-    limit: MAX_ESCROW_CLIENT_SCAN
+    limit: MAX_ESCROW_CLIENT_SCAN + 1
   })
-  if (totalResults > MAX_ESCROW_CLIENT_SCAN) {
+  if (results.length > MAX_ESCROW_CLIENT_SCAN) {
     throw new QueryError(
       `More than ${MAX_ESCROW_CLIENT_SCAN} escrow events match the other filters, so the ` +
         `node cannot check the amount range on all of them. Narrow the filter: chainId, ` +

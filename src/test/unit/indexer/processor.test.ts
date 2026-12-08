@@ -7,6 +7,7 @@ import {
   MetadataEventProcessor,
   OrderStartedEventProcessor
 } from '../../../components/Indexer/processors/index.js'
+import { IndexerRetryError } from '../../../components/Indexer/processors/BaseProcessor.js'
 import { EVENTS } from '../../../utils/constants.js'
 import { OceanNodeConfig } from '../../../@types/OceanNode.js'
 import { DDOManager } from '@oceanprotocol/ddo-js'
@@ -115,13 +116,15 @@ describe('Indexer processor: the order counts of new stats', () => {
 describe('Indexer processor: OrderStarted', () => {
   afterEach(() => sinon.restore())
 
-  it('adds no stat for a contract that is not the datatoken of the ordered service', async () => {
+  const { datatokenAddress } = DDOExample.services[0]
+
+  // an OrderStarted event of `contract` for the DDO, with the order write given
+  const orderStarted = (contract: string, create: sinon.SinonStub) => {
     const processor = new OrderStartedEventProcessor(137, {} as OceanNodeConfig)
     // consumer, payer, amount, serviceIndex, timestamp
     sinon
       .stub(processor as any, 'getEventData')
       .resolves({ args: ['0xc', '0xp', 1, 0, 1] })
-    const { datatokenAddress } = DDOExample.services[0]
     const ddo = {
       ...DDOExample,
       indexedMetadata: { stats: [{ datatokenAddress, orders: 1 }] }
@@ -130,7 +133,7 @@ describe('Indexer processor: OrderStarted', () => {
       ddo: { retrieve: sinon.stub().resolves(ddo) },
       order: {
         retrieve: sinon.stub().resolves(null),
-        create: sinon.stub().resolves(),
+        create,
         query: sinon.stub().resolves({ results: [], totalResults: 1 })
       }
     } as any)
@@ -138,15 +141,47 @@ describe('Indexer processor: OrderStarted', () => {
     // the contract tells the NFT of the DDO as its NFT
     const nft = AbiCoder.defaultAbiCoder().encode(['address'], [DDOExample.nftAddress])
     const signer = { call: sinon.stub().resolves(nft) }
-    const contract = '0x3333333333333333333333333333333333333333'
-    await processor.processEvent(
+    const done = processor.processEvent(
       { address: contract, transactionHash: '0xt' } as any,
       137,
       signer as any,
       {} as any
     )
+    return { done, save }
+  }
+
+  it('adds no stat for a contract that is not the datatoken of the ordered service', async () => {
+    const contract = '0x3333333333333333333333333333333333333333'
+    const { done, save } = orderStarted(contract, sinon.stub().resolves({}))
+    await done
     expect(save.calledOnce).to.equal(true)
     const { stats } = save.firstCall.args[0].getAssetFields().indexedMetadata
     expect(stats).to.deep.equal([{ datatokenAddress, orders: 1 }])
+  })
+
+  it('a failed order write is retried, not counted', async () => {
+    const { done, save } = orderStarted(datatokenAddress, sinon.stub().resolves(null))
+    expect(await done.catch((e: Error) => e)).to.be.instanceOf(IndexerRetryError)
+    expect(save.called).to.equal(false)
+  })
+})
+
+describe('Indexer processor: a database error in the order count', () => {
+  afterEach(() => sinon.restore())
+
+  it('is retried, not an invalid asset', async () => {
+    const processor = new MetadataEventProcessor(8996, {} as OceanNodeConfig)
+    const query = sinon.stub().rejects(new Error('a shard failed'))
+    sinon.stub(processor, 'getDatabase').resolves({ order: { query } } as any)
+    const ddo = DDOManager.getDDOClass({
+      ...DDOExample,
+      indexedMetadata: { stats: [{ datatokenAddress: '0xaa', orders: 0 }] }
+    } as any)
+    const error = await (processor as any).setOrderCounts(ddo).catch((e: Error) => e)
+    expect(error).to.be.instanceOf(IndexerRetryError)
+    // the processor catches throw it again, so the crawler keeps the block range
+    expect(() => (processor as any).rethrowIfProviderError(error)).to.throw(
+      IndexerRetryError
+    )
   })
 })
