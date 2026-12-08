@@ -151,7 +151,8 @@ const C = v5(
       name: 'Sea level archive',
       description: { value: 'Tide gauges' },
       author: 'OPF',
-      tags: ['climate'],
+      // more than the 100 values that an Elasticsearch runtime field can give
+      tags: ['climate', ...Array.from({ length: 100 }, (_, i) => `x${i}`)],
       created: '2026-03-10T00:00:00Z'
     },
     services: [
@@ -175,6 +176,10 @@ const C = v5(
     price: '3',
     symbol: 'SEA'
   }
+)
+// more than 100 prices, as many exchanges of one datatoken give
+C.indexedMetadata.stats[0].prices.push(
+  ...Array.from({ length: 100 }, (_, i) => ({ type: 'fixedrate', price: `${300 + i}` }))
 )
 const D = v5(
   'did:op:query-d',
@@ -292,6 +297,20 @@ const CASES: Case[] = [
     name: 'a tag with a letter outside A-Z, in another letter case',
     body: { filter: onChain({ tags: ['énergie'], includeUnlisted: true }) },
     ids: [D.id]
+  },
+  {
+    name: 'a DDO with more than 100 tags: the tag filter still answers',
+    body: { filter: onChain({ tags: ['climate'], includePurgatory: true }) },
+    ids: [A.id, C.id],
+    anyOrder: true
+  },
+  {
+    name: 'a DDO with more than 100 prices: the price sort still answers',
+    body: {
+      filter: onChain({ includePurgatory: true }),
+      sort: { by: 'price', order: 'asc' }
+    },
+    ids: [B.id, C.id, A.id, E.id, F.id]
   },
   {
     name: 'search box with relevance sort',

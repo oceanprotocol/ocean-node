@@ -27,6 +27,16 @@ const ADDRESS_PATHS = new Set([
   'payer'
 ])
 
+// A runtime field gives at most 100 values for each document, and one more fails the whole
+// search. A DDO can have more tags and prices, so a script reads the first 100 values.
+function eachOfFirst100(field: string, body: string): string {
+  return `
+    if (doc.containsKey('${field}')) {
+      def values = doc['${field}'];
+      for (int i = 0; i < values.size() && i < 100; i++) { def value = values[i]; ${body} }
+    }`
+}
+
 // A tag matches in any letter case, and a DDO counts one time for each tag. The tags are
 // keyword fields that keep the letter case, so a DDO search reads them in lower case through
 // a runtime field: `<path>Lower`.
@@ -41,12 +51,10 @@ export const DDO_RUNTIME_FIELDS: estypes.MappingRuntimeFields = {
   [PRICE]: {
     type: 'double',
     script: {
-      source: `
-        if (doc.containsKey('${PRICE}.keyword')) {
-          for (def price : doc['${PRICE}.keyword']) {
-            try { emit(Double.parseDouble(price)); } catch (NumberFormatException e) {}
-          }
-        }`
+      source: eachOfFirst100(
+        `${PRICE}.keyword`,
+        'try { emit(Double.parseDouble(value)); } catch (NumberFormatException e) {}'
+      )
     }
   },
   ...Object.fromEntries(
@@ -54,12 +62,7 @@ export const DDO_RUNTIME_FIELDS: estypes.MappingRuntimeFields = {
       lowerTags(path),
       {
         type: 'keyword',
-        script: {
-          source: `
-            if (doc.containsKey('${path}')) {
-              for (def tag : doc['${path}']) { emit(tag.toLowerCase()); }
-            }`
-        }
+        script: { source: eachOfFirst100(path, 'emit(value.toLowerCase());') }
       }
     ])
   )
