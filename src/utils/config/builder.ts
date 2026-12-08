@@ -400,6 +400,17 @@ function maskConfigSecrets(value: any, key: string = ''): any {
   return typeof value === 'string' ? redactUrls(value) : value
 }
 
+// Redact persistent-storage S3 credentials in place. Used by the admin config-read/write
+// endpoints, which echo the config back to the caller and must not leak long-lived secrets
+// (parity with the privateKey redaction). Safe to call on any config shape.
+export function redactPersistentStorageSecrets(config: any): void {
+  const options = config?.persistentStorage?.options
+  if (options && typeof options === 'object') {
+    if (options.secretAccessKey) options.secretAccessKey = '[*** HIDDEN CONTENT ***]'
+    if (options.accessKeyId) options.accessKeyId = '[*** HIDDEN CONTENT ***]'
+  }
+}
+
 export async function printCurrentConfig() {
   const conf = await getConfiguration(true)
   CONFIG_LOGGER.debug(

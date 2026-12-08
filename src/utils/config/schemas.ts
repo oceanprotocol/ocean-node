@@ -333,6 +333,15 @@ export const PersistentStorageConfigSchema = z
           })
         }
       }
+      // objectKey is an optional key prefix; when present it must be a string.
+      const objectKey = (data.options as any).objectKey
+      if (objectKey !== undefined && typeof objectKey !== 'string') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'persistentStorage.options.objectKey must be a string when provided',
+          path: ['options', 'objectKey']
+        })
+      }
     }
   })
 

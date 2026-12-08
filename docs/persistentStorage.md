@@ -27,7 +27,7 @@ Key primitives:
 - **Persistent storage backends (storage layer)**: `src/components/persistentStorage/*`
   - `PersistentStorageFactory`: shared functionality (bucket registry, access list checks).
   - `PersistentStorageLocalFS`: local filesystem backend.
-  - `PersistentStorageS3`: stub for future S3-compatible backend.
+  - `PersistentStorageS3`: S3-compatible object-store backend (AWS S3, Ceph RGW, MinIO, …) — file-store operations implemented; see [S3 backend](#s3-backend) for the current scope.
 
 - **HTTP routes (HTTP interface)**: `src/components/httpRoutes/persistentStorage.ts`
   - Exposes REST-ish endpoints under `/api/services/persistentStorage/...` that call the same handlers.
@@ -48,7 +48,9 @@ Persistent Storage uses two stores:
 2. **Backend data**
 
 - `localfs`: writes file bytes to the configured folder under `buckets/<bucketId>/<fileName>`.
-- `s3`: not implemented yet.
+- `s3`: stores file bytes in one real S3 bucket (`options.bucket`); each logical `bucketId` is a
+  key prefix, so an object's key is `<objectKey>/buckets/<bucketId>/<fileName>` (`objectKey` is an
+  optional prefix, trimmed of surrounding slashes). Bucket metadata still lives in the registry.
 
 ---
 
@@ -113,7 +115,7 @@ Access checks happen at two levels:
 ### Supported today
 
 - **Create bucket**
-  - Creates a bucket id (UUID), persists it in the `buckets` index with `owner` and `accessListJson`, and creates a local directory (localfs).
+  - Creates a bucket id (UUID), persists it in the `buckets` index with `owner` and `accessListJson`. On localfs it also creates a local directory; on s3 no object is created (the key prefix is implicit) but S3 reachability is verified first.
 
 - **List buckets (by owner)**
   - Returns buckets from the registry filtered by `owner` (mandatory arg).
@@ -139,10 +141,23 @@ Access checks happen at two levels:
   - Returns fileObject format for c2d use
   - Enforces bucket ACL.
 
+### S3 backend
+
+The `s3` backend implements the full file-store surface above (create bucket, list buckets, upload,
+list files, download incl. byte-range, delete, getFileObject, checksum/info) against any
+S3-compatible endpoint (AWS S3, Ceph RGW, MinIO). It behaves identically to localfs at the handler
+level — same ACL, same UUID `bucketId` and `fileName` validation (no path separators), same bucket
+registry. The S3 client is SSRF-guarded: the operator-supplied `endpoint` is validated against
+`ALLOWED_PRIVATE_URL_RANGES` at startup and every connection is resolved through a validating
+`dns.lookup`. A private/loopback endpoint (e.g. MinIO on `localhost`) must be listed in
+`ALLOWED_PRIVATE_URL_RANGES`.
+
 ### Not implemented yet
 
-- **S3 backend**
-  - `PersistentStorageS3` exists as a placeholder and currently throws “not implemented”.
+- **S3 + compute mounting (Phase 3).** The `s3` backend cannot yet be mounted into C2D compute jobs
+  or on-demand services — `getDockerMountObject` / `getDockerOutputMountObject` throw
+  `PersistentStorageS3MountNotSupportedError`. Use localfs for persistent-storage-backed compute for
+  now, or the `s3` backend purely as a file store.
 
 ---
 
@@ -158,7 +173,15 @@ Key fields:
 - `allowBucketSharing`: boolean, default `false` — whether bucket access lists are honoured (see [Bucket sharing toggle](#bucket-sharing-toggle)). Env override: `PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING`
 - `options`:
   - localfs: `{ "folder": "/path/to/storage" }`
-  - s3: `{ endpoint, objectKey, accessKeyId, secretAccessKey, ... }` (future)
+  - s3: `{ endpoint, bucket, accessKeyId, secretAccessKey, objectKey?, region?, forcePathStyle? }`
+    - `endpoint` (required): S3 endpoint URL (a scheme-less value is treated as `https://`).
+    - `bucket` (required): the real S3 bucket all logical buckets live in.
+    - `accessKeyId`, `secretAccessKey` (required): credentials. Never echoed by the admin
+      config-read/write endpoints (masked, like the node private key).
+    - `objectKey` (optional): key prefix inside `bucket` (`<objectKey>/buckets/<bucketId>/<fileName>`);
+      trimmed of surrounding slashes, defaults to none.
+    - `region` (optional, default `us-east-1`), `forcePathStyle` (optional, default `false`;
+      set `true` for MinIO and most non-AWS S3-compatible services).
 
 ---
 
@@ -256,4 +279,4 @@ Because results are regular bucket files, they can feed the next compute job wit
 
 - The bucket registry lives in the node database. Nodes that share one PostgreSQL or Elasticsearch share the registry; nodes with separate databases have independent registries.
 - `listBuckets(owner)` requires `owner` and only returns buckets that were created with that owner recorded.
-- Filenames in `localfs` are constrained (no path separators) to avoid path traversal.
+- Filenames are constrained (no path separators) on both backends to avoid path traversal (localfs) and cross-prefix key injection (s3); `bucketId` must be a UUIDv4.

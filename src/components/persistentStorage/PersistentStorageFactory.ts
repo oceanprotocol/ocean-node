@@ -67,11 +67,6 @@ export abstract class PersistentStorageFactory {
     this.buckets = buckets
   }
 
-  /** The owning OceanNode, for subclasses that need config/services at runtime. */
-  protected getNode(): OceanNode {
-    return this.node
-  }
-
   /**
    * Validate a bucket id. Today localfs uses UUIDs, so enforce UUIDv4.
    * This is a security boundary because bucketId participates in filesystem paths.

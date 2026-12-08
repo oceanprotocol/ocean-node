@@ -8,7 +8,11 @@ import {
 } from '../../httpRoutes/validateCommands.js'
 import { CORE_LOGGER } from '../../../utils/logging/common.js'
 import { ReadableString } from '../../P2P/handleProtocolCommands.js'
-import { getConfiguration, getConfigFilePath } from '../../../utils/config/index.js'
+import {
+  getConfiguration,
+  getConfigFilePath,
+  redactPersistentStorageSecrets
+} from '../../../utils/config/index.js'
 import { OceanNodeConfigSchema } from '../../../utils/config/schemas.js'
 import { assertNoOverlappingServiceHostPortRanges } from '../../../utils/config/builder.js'
 import fs from 'fs'
@@ -87,6 +91,8 @@ export class PushConfigHandler extends AdminCommandHandler {
 
       const responseConfig = structuredClone(newConfig)
       responseConfig.keys.privateKey = '[*** HIDDEN CONTENT ***]'
+      // Never echo persistent-storage S3 credentials back (parity with privateKey).
+      redactPersistentStorageSecrets(responseConfig)
       CORE_LOGGER.info(`Admin pushed config: saved to ${configPath} and reloaded`)
       CORE_LOGGER.debug(`Pushed config keys: ${Object.keys(task.config).join(', ')}`)
 

@@ -16,12 +16,12 @@ import { Upload } from '@aws-sdk/lib-storage'
 
 import {
   CreateBucketResult,
-  PersistentStorageBucketRecord,
   PersistentStorageFactory,
   PersistentStorageFileInfo
 } from './PersistentStorageFactory.js'
 
 import type { AccessList } from '../../@types/AccessList.js'
+import type { OceanNodeConfig } from '../../@types/OceanNode.js'
 import type {
   DockerMountObject,
   PersistentStorageS3Options,
@@ -60,32 +60,72 @@ export class PersistentStorageS3MountNotSupportedError extends Error {
  */
 export class PersistentStorageS3 extends PersistentStorageFactory {
   private options: PersistentStorageS3Options
+  private config: OceanNodeConfig
   private client: S3Client | null = null
-  private initialized = false
+  private initPromise: Promise<void> | null = null
   /** Key prefix inside the real S3 bucket, trimmed of surrounding slashes ('' when unset). */
   private prefix: string
 
   constructor(node: OceanNode, buckets: BucketRegistry) {
     super(node, buckets)
-    this.options = node.getConfig().persistentStorage
-      .options as PersistentStorageS3Options
+    this.config = node.getConfig()
+    this.options = this.config.persistentStorage.options as PersistentStorageS3Options
     this.prefix = (this.options.objectKey ?? '').replace(/^\/+|\/+$/g, '')
+
+    // SSRF: the endpoint is operator-supplied config, so validate it up front (fail fast at node
+    // startup, like localfs validates its folder in the constructor). The runtime still routes
+    // every connection through a validating dns.lookup (createSafeHttpAgents) to close DNS-rebind.
+    const hostError = checkUrlHost(normalizeEndpoint(this.options.endpoint), this.config)
+    if (hostError) {
+      throw new Error(
+        `Invalid persistent storage S3 endpoint (${hostError}). A private/loopback/LAN ` +
+          `endpoint (e.g. MinIO on localhost) must be allowed via ALLOWED_PRIVATE_URL_RANGES.`
+      )
+    }
+  }
+
+  /**
+   * Map a raw S3 SDK error to a safe, handler-friendly Error. The persistent-storage handler turns
+   * messages containing "not found" into 404 and "not satisfiable" into 416; everything else is a
+   * 500. Raw SDK messages can leak the endpoint/bucket/key, so they are never passed through.
+   */
+  private static mapS3Error(e: any, fileName?: string): Error {
+    const name: string | undefined = e?.name
+    const status: number | undefined = e?.$metadata?.httpStatusCode
+    if (status === 404 || name === 'NotFound' || name === 'NoSuchKey') {
+      return new Error(`File not found: ${fileName ?? ''}`.trim())
+    }
+    if (status === 416 || name === 'InvalidRange') {
+      return new Error('Requested range not satisfiable')
+    }
+    // Log a non-sensitive summary (name + status only) for the operator; return a generic error.
+    CORE_LOGGER.error(
+      `PersistentStorageS3 operation failed: ${name ?? 'Error'}${
+        status ? ` (HTTP ${status})` : ''
+      }`
+    )
+    return new Error('Persistent storage operation failed')
   }
 
   async init(): Promise<void> {
-    if (this.initialized) {
+    if (this.client) {
       return
     }
-    const endpoint = normalizeEndpoint(this.options.endpoint)
-    // SSRF: the endpoint is operator-supplied. Resolve it through the validating lookup so a
-    // name that points at a private address is refused at connect time.
-    const config = this.getNode().getConfig()
-    const hostError = checkUrlHost(endpoint, config)
-    if (hostError) {
-      throw new Error(`Invalid persistent storage S3 endpoint: ${hostError}`)
+    if (!this.initPromise) {
+      // Cache the in-flight promise so concurrent first calls share one HeadBucket; clear it on
+      // failure so a later call retries instead of being stuck on a rejected promise.
+      this.initPromise = this.buildClient().catch((e) => {
+        this.initPromise = null
+        throw e
+      })
     }
+    await this.initPromise
+  }
+
+  private async buildClient(): Promise<void> {
+    const endpoint = normalizeEndpoint(this.options.endpoint)
     const { httpAgent, httpsAgent } = createSafeHttpAgents(
-      config?.allowedPrivateUrlRanges
+      this.config?.allowedPrivateUrlRanges
     )
     const client = new S3Client({
       endpoint,
@@ -100,7 +140,6 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     // Verify the real bucket is reachable / credentials valid before serving requests.
     await client.send(new HeadBucketCommand({ Bucket: this.options.bucket }))
     this.client = client
-    this.initialized = true
     CORE_LOGGER.info(
       `PersistentStorageS3 initialized (bucket=${this.options.bucket}, prefix='${this.prefix}')`
     )
@@ -153,17 +192,8 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
         lastModified: data.LastModified ? data.LastModified.getTime() : 0
       }
     } catch (e: any) {
-      const status = e?.$metadata?.httpStatusCode
-      if (status === 404 || e?.name === 'NotFound' || e?.name === 'NoSuchKey') {
-        throw new Error(`File not found: ${fileName}`)
-      }
-      throw e
+      throw PersistentStorageS3.mapS3Error(e, fileName)
     }
-  }
-
-  async listBuckets(owner: string): Promise<PersistentStorageBucketRecord[]> {
-    await this.init()
-    return super.listBuckets(owner)
   }
 
   async createNewBucket(
@@ -171,6 +201,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     owner: string,
     label?: string
   ): Promise<CreateBucketResult> {
+    // Verify S3 is reachable before registering a bucket the operator cannot actually serve.
     await this.init()
     // S3 needs no per-bucket object: the key prefix is implicit. Only the registry row is written.
     const bucketId = randomUUID()
@@ -201,29 +232,33 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     const out: PersistentStorageFileInfo[] = []
     let continuationToken: string | undefined
 
-    do {
-      const resp = await client.send(
-        new ListObjectsV2Command({
-          Bucket: this.options.bucket,
-          Prefix: prefix,
-          // uploadFile forbids '/' in fileName, so every object sits directly under the prefix.
-          Delimiter: '/',
-          ContinuationToken: continuationToken
-        })
-      )
-      for (const obj of resp.Contents ?? []) {
-        if (!obj.Key || obj.Key === prefix) continue // skip a prefix/dir marker
-        const name = obj.Key.substring(prefix.length)
-        if (!name || name.includes('/')) continue
-        out.push({
-          bucketId,
-          name,
-          size: obj.Size ?? 0,
-          lastModified: obj.LastModified ? obj.LastModified.getTime() : 0
-        })
-      }
-      continuationToken = resp.IsTruncated ? resp.NextContinuationToken : undefined
-    } while (continuationToken)
+    try {
+      do {
+        const resp = await client.send(
+          new ListObjectsV2Command({
+            Bucket: this.options.bucket,
+            Prefix: prefix,
+            // uploadFile forbids '/' in fileName, so every object sits directly under the prefix.
+            Delimiter: '/',
+            ContinuationToken: continuationToken
+          })
+        )
+        for (const obj of resp.Contents ?? []) {
+          if (!obj.Key || obj.Key === prefix) continue // skip a prefix/dir marker
+          const name = obj.Key.substring(prefix.length)
+          if (!name || name.includes('/')) continue
+          out.push({
+            bucketId,
+            name,
+            size: obj.Size ?? 0,
+            lastModified: obj.LastModified ? obj.LastModified.getTime() : 0
+          })
+        }
+        continuationToken = resp.IsTruncated ? resp.NextContinuationToken : undefined
+      } while (continuationToken)
+    } catch (e: any) {
+      throw PersistentStorageS3.mapS3Error(e)
+    }
 
     return out
   }
@@ -239,20 +274,25 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     PersistentStorageS3.validateFileName(fileName)
 
     const client = await this.getClient()
-    // Streaming multipart upload so large files are not buffered in memory.
-    const upload = new Upload({
-      client,
-      params: {
-        Bucket: this.options.bucket,
-        Key: this.keyFor(bucketId, fileName),
-        Body: content as Readable,
-        ContentType: 'application/octet-stream'
-      },
-      queueSize: 4,
-      partSize: 5 * 1024 * 1024, // 5MB minimum for S3 multipart
-      leavePartsOnError: false
-    })
-    await upload.done()
+    try {
+      // Streaming multipart upload so large files are not buffered in memory. 16MB parts keep the
+      // 10,000-part S3 ceiling well above common file sizes (~160GB max per object).
+      const upload = new Upload({
+        client,
+        params: {
+          Bucket: this.options.bucket,
+          Key: this.keyFor(bucketId, fileName),
+          Body: content as Readable,
+          ContentType: 'application/octet-stream'
+        },
+        queueSize: 4,
+        partSize: 16 * 1024 * 1024,
+        leavePartsOnError: false
+      })
+      await upload.done()
+    } catch (e: any) {
+      throw PersistentStorageS3.mapS3Error(e, fileName)
+    }
 
     const { size, lastModified } = await this.headObject(bucketId, fileName)
     return { bucketId, name: fileName, size, lastModified }
@@ -270,12 +310,16 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     await this.headObject(bucketId, fileName)
 
     const client = await this.getClient()
-    await client.send(
-      new DeleteObjectCommand({
-        Bucket: this.options.bucket,
-        Key: this.keyFor(bucketId, fileName)
-      })
-    )
+    try {
+      await client.send(
+        new DeleteObjectCommand({
+          Bucket: this.options.bucket,
+          Key: this.keyFor(bucketId, fileName)
+        })
+      )
+    } catch (e: any) {
+      throw PersistentStorageS3.mapS3Error(e, fileName)
+    }
   }
 
   async getFileObject(
@@ -324,7 +368,6 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
     }
     PersistentStorageS3.validateFileName(fileName)
-    await this.headObject(bucketId, fileName)
 
     const stream = await this.openObjectStream(bucketId, fileName)
     const hash = createHash('sha256')
@@ -360,19 +403,9 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
     PersistentStorageS3.validateFileName(fileName)
 
-    // Reject an out-of-range offset ourselves (the base-class contract requires this; localfs
-    // relies on the handler pre-validating, but a non-localfs backend must self-check).
-    if (offset > 0) {
-      const { size } = await this.headObject(bucketId, fileName)
-      if (offset >= size) {
-        throw new Error(
-          `Requested range not satisfiable (offset ${offset}, size ${size})`
-        )
-      }
-    } else {
-      await this.headObject(bucketId, fileName)
-    }
-
+    // offset maps directly to a Range request; a missing file (NoSuchKey) and an out-of-range
+    // offset (InvalidRange → "not satisfiable") are mapped by openObjectStream, satisfying the
+    // base-class contract without extra HEAD round-trips.
     return this.openObjectStream(bucketId, fileName, offset)
   }
 
@@ -383,17 +416,24 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     offset: number = 0
   ): Promise<Readable> {
     const client = await this.getClient()
-    const resp = await client.send(
-      new GetObjectCommand({
-        Bucket: this.options.bucket,
-        Key: this.keyFor(bucketId, fileName),
-        // Only pass Range for a real partial read; a 0 offset is the default full stream.
-        Range: offset > 0 ? `bytes=${offset}-` : undefined
-      })
-    )
-    if (!resp.Body) {
-      throw new Error('S3 GetObject returned no body')
+    try {
+      const resp = await client.send(
+        new GetObjectCommand({
+          Bucket: this.options.bucket,
+          Key: this.keyFor(bucketId, fileName),
+          // Only pass Range for a real partial read; a 0 offset is the default full stream.
+          Range: offset > 0 ? `bytes=${offset}-` : undefined
+        })
+      )
+      if (!resp.Body) {
+        throw new Error('S3 GetObject returned no body')
+      }
+      return resp.Body as Readable
+    } catch (e: any) {
+      if (e instanceof Error && e.message === 'S3 GetObject returned no body') {
+        throw e
+      }
+      throw PersistentStorageS3.mapS3Error(e, fileName)
     }
-    return resp.Body as Readable
   }
 }
