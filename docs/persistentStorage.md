@@ -8,6 +8,8 @@ This document describes Ocean Node **Persistent Storage** at a high level: what 
 
 Persistent Storage is a simple bucket + file store intended for **long-lived artifacts** that Ocean Node needs to keep across requests and across restarts, and to reference later (e.g. as file objects for compute).
 
+> **Not the same as a service's `/tmp/cache_bucket`.** A Service-on-Demand container also gets a persistent cache volume mounted at `/tmp/cache_bucket` (see [services.md](services.md#persistent-cache-tmpcache_bucket)). That cache is **node-local**, scoped to the service reservation, **ephemeral** (deleted when the reservation expires), and has **no separate billing** — it counts only against the service's rented `disk`. Persistent Storage buckets, in contrast, are addressable artifacts with their own lifecycle and access control. The two are unrelated despite the similar name.
+
 Key primitives:
 
 - **Bucket**: a logical container for files.

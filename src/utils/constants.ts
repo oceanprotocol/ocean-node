@@ -727,6 +727,11 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
     value: process.env.GPU_METRICS,
     required: false
   },
+  DISK_HARD_CAP: {
+    name: 'DISK_HARD_CAP',
+    value: process.env.DISK_HARD_CAP,
+    required: false
+  },
   OTEL_EXPORTER_OTLP_ENDPOINT: {
     name: 'OTEL_EXPORTER_OTLP_ENDPOINT',
     value: process.env.OTEL_EXPORTER_OTLP_ENDPOINT,

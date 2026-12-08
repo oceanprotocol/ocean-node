@@ -603,6 +603,13 @@ export interface ServiceRestartCommand extends Command {
   // ignored before this feature, so honouring it now would be a breaking change for clients that
   // echo a start body into a restart).
   ports?: ServicePortRequest[]
+  // When true, the persistent /tmp/cache_bucket cache volume is DELETED before the new
+  // container is created, so the service comes back with a fresh, empty cache. Default false
+  // (the cache is re-attached with its data intact). This is the recovery path for a service
+  // whose cache filled up — under a disk hard-cap a full cache surfaces as an in-container
+  // ENOSPC with no DiskQuotaExceeded stop, so the automatic disk-quota wipe never fires.
+  // Independent of REUSE/RESPEC and of hard-cap state.
+  wipeCache?: boolean
 }
 
 export interface ServiceExtendCommand extends Command {

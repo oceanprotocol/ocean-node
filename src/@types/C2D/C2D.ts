@@ -9,6 +9,9 @@ export interface ComputeEnvFeatures {
   computeJobs: boolean // false → COMPUTE_START + FREE_COMPUTE_START rejected
   services: boolean // false → SERVICE_START rejected; env hidden from service matching
   secureTls?: boolean // HTTPS service ports: the node's Caddy holds a cert for nodeHost
+  // Per-service persistent cache volume mounted at SERVICE_CACHE_PATH. Enabled unless set
+  // to false: only an explicit false opts the environment out of mounting it.
+  serviceCache?: boolean
 }
 export enum C2DClusterType {
   // eslint-disable-next-line no-unused-vars
@@ -479,6 +482,12 @@ export interface DBComputeJob extends ComputeJob {
   jobIdHash: string
   buildStartTimestamp?: string
   buildStopTimestamp?: string
+  // True when the job's writable areas are hard-capped by filesystem quota (container root via
+  // HostConfig.StorageOpt AND the /data volume via DriverOpts size), so the du/df disk monitor
+  // is turned OFF for it. Set only after the container + capped volume were created and the
+  // caps actually took (not stripped by a fallback). Persisted so the monitor re-reads it after
+  // a restart/reboot. Absent/false ⇒ the sampling monitor enforces the disk quota.
+  diskHardCapped?: boolean
   // Best-effort Docker/NVML runtime metrics sampled while the container runs. DB-only:
   // it lives on DBComputeJob (never on the public ComputeJob) and is additionally stripped
   // at runtime by omitDBComputeFieldsFromComputeJob so it can never leak into a status

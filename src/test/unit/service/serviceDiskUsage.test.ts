@@ -462,6 +462,22 @@ describe('service disk measurement ownership', () => {
     ])
   })
 
+  it('counts the persistent service cache volume against the rented disk', () => {
+    // The cache is an RW named volume at /tmp/cache_bucket. Unlike the output bucket it has
+    // no separate billing, so serviceDiskMounts must include it (not exclude it).
+    const cache = mount(
+      '/var/lib/docker/volumes/ocean-svc-cache-svc-1/_data',
+      '/tmp/cache_bucket',
+      'volume',
+      true,
+      '',
+      'ocean-svc-cache-svc-1'
+    )
+    expect(serviceDiskMounts([cache], 'some-bucket').map((m) => m.Name)).to.deep.equal([
+      'ocean-svc-cache-svc-1'
+    ])
+  })
+
   it('counts live mounts once and excludes retained archives across restarts', async () => {
     const archive = path.join(folder, 'archive')
     const bind = path.join(folder, 'mount')

@@ -576,8 +576,15 @@ describe('Service HF mirror: service start and restart containers', () => {
           HF_HUB_DISABLE_XET: '1',
           PYTHONPATH: `${HF_PATCH_CONTAINER_DIR}:/opt/img`
         })
-        // no host path anywhere: nothing is mounted for the patch
-        expect(call.args[0].HostConfig.Mounts).to.deep.equal([])
+        // no host bind for the patch; the only mount is the persistent cache volume
+        expect(call.args[0].HostConfig.Mounts).to.deep.equal([
+          {
+            Type: 'volume',
+            Source: `ocean-svc-cache-${SERVICE_ID}`,
+            Target: '/tmp/cache_bucket',
+            ReadOnly: false
+          }
+        ])
         expect(call.args[0].HostConfig.NetworkMode).to.equal('net-1')
         const first = c.putArchive.firstCall
         expect(isPatchPut(first)).to.equal(true)
@@ -596,7 +603,15 @@ describe('Service HF mirror: service start and restart containers', () => {
         expect(job.status).to.equal(ServiceStatusNumber.Running)
         const call = engine.docker.createContainer.firstCall
         expect(envOf(call)).to.deep.equal({ FOO: 'bar', PYTHONPATH: '/work' })
-        expect(call.args[0].HostConfig.Mounts).to.deep.equal([])
+        // HF mirror off changes nothing here; the persistent cache volume is still mounted
+        expect(call.args[0].HostConfig.Mounts).to.deep.equal([
+          {
+            Type: 'volume',
+            Source: `ocean-svc-cache-${SERVICE_ID}`,
+            Target: '/tmp/cache_bucket',
+            ReadOnly: false
+          }
+        ])
         expect(engine.docker.getImage.called).to.equal(false)
         expect(c.putArchive.getCalls().some(isPatchPut)).to.equal(false)
       })

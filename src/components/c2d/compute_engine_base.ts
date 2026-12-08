@@ -206,7 +206,8 @@ export abstract class C2DEngine {
     newMetadata?: DBComputeJobMetadata,
     newExposedPorts?: number[], // present ⇒ change ports; undefined ⇒ keep current
     newRequestedHostPorts?: Record<string, number>, // pinned host ports keyed by containerPort
-    newSecureTls?: number[]
+    newSecureTls?: number[],
+    requestWipeCache?: boolean // true ⇒ delete the cache volume before re-create (fresh cache)
   ): Promise<ServiceJob | null> {
     return null
   }
