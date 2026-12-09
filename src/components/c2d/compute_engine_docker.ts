@@ -2690,7 +2690,17 @@ export class C2DEngineDocker extends C2DEngine {
     const requestedQuota = !!volume.DriverOpts?.size
     try {
       await this.docker.createVolume(volume)
-      return { created: true, quotaApplied: requestedQuota }
+      // Report quotaApplied from the ACTUAL volume, not the request. Docker returns a
+      // pre-existing same-named volume (e.g. a crashed compute ConfiguringVolumes retry, whose
+      // /data volume the compute path creates by name with no 404/existence guard) WITHOUT
+      // applying the newly-requested size option. Trusting the request would mark a reused
+      // UNCAPPED volume as capped, and the persisted diskHardCapped flag would then skip the
+      // sampling monitor on an uncapped /data. The startup probe separately proves the daemon
+      // ENFORCES size options; this confirms THIS volume actually carries one.
+      const quotaApplied = requestedQuota
+        ? await this.volumeHasSizeOption(volume.Name)
+        : false
+      return { created: true, quotaApplied }
     } catch (e) {
       const retryable =
         e.message.toLowerCase().includes('quota size requested but no quota support') &&
@@ -2716,6 +2726,19 @@ export class C2DEngineDocker extends C2DEngine {
         }
       }
       return { created: false, quotaApplied: false }
+    }
+  }
+
+  // Whether a volume actually carries a `size` driver option (the local driver records it under
+  // Options). Used to confirm a size cap on the volume Docker returned, since a reused same-named
+  // volume comes back without the newly-requested option. Fail-safe: any error ⇒ false (unknown
+  // ⇒ keep the sampling monitor).
+  private async volumeHasSizeOption(name: string): Promise<boolean> {
+    try {
+      const info: any = await this.docker.getVolume(name).inspect()
+      return !!info?.Options?.size
+    } catch {
+      return false
     }
   }
 

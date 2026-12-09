@@ -292,13 +292,39 @@ describe('disk hard-cap: image-declared VOLUME gate', () => {
 describe('disk hard-cap: create helpers report the real outcome', () => {
   afterEach(() => sinon.restore())
 
-  it('createDockerVolume quotaApplied true when the size DriverOpt survives', async () => {
-    const engine = makeEngine({ docker: { createVolume: sinon.stub().resolves() } })
+  it('createDockerVolume quotaApplied true when the created volume carries the size option', async () => {
+    const engine = makeEngine({
+      docker: {
+        createVolume: sinon.stub().resolves(),
+        // the volume Docker returns actually carries the requested size option
+        getVolume: sinon
+          .stub()
+          .returns({ inspect: sinon.stub().resolves({ Options: { size: '20G' } }) })
+      }
+    })
     const res = await engine.createDockerVolume(
       { Name: 'v', DriverOpts: { size: '20G' } },
       true
     )
     expect(res).to.deep.equal({ created: true, quotaApplied: true })
+  })
+
+  it('createDockerVolume quotaApplied FALSE when a reused volume lacks the size option', async () => {
+    // Docker returned a pre-existing same-named volume (a crashed compute retry) WITHOUT the
+    // newly-requested size — so despite requesting it, the volume is uncapped ⇒ keep sampling.
+    const engine = makeEngine({
+      docker: {
+        createVolume: sinon.stub().resolves(),
+        getVolume: sinon
+          .stub()
+          .returns({ inspect: sinon.stub().resolves({ Options: {} }) })
+      }
+    })
+    const res = await engine.createDockerVolume(
+      { Name: 'v', DriverOpts: { size: '20G' } },
+      true
+    )
+    expect(res).to.deep.equal({ created: true, quotaApplied: false })
   })
 
   it('createDockerVolume quotaApplied FALSE when the quota is stripped on retry', async () => {
