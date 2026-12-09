@@ -192,8 +192,10 @@ const D = v5(
       name: 'Unlisted weather set',
       description: { value: 'Unlisted' },
       author: 'OPF',
-      // capital letters outside A-Z; the lower case of ẞ is ß, its upper case is not ẞ
-      tags: ['weather', 'Énergie', 'STRAẞE'],
+      // capital letters outside A-Z: the lower case of ẞ is ß, but the upper case of ß is
+      // SS; \u212A is the Kelvin sign, whose lower case is k; \u{10400} is outside the
+      // first 65536 characters
+      tags: ['weather', 'Énergie', 'STRAẞE', '\u212AELVIN', '\u{10400}'],
       created: '2026-04-10T00:00:00Z'
     },
     services: [
@@ -302,6 +304,16 @@ const CASES: Case[] = [
   {
     name: 'a tag with ß finds the same tag with ẞ',
     body: { filter: onChain({ tags: ['straße'], includeUnlisted: true }) },
+    ids: [D.id]
+  },
+  {
+    name: 'a tag finds the same tag with the Kelvin sign',
+    body: { filter: onChain({ tags: ['kelvin'], includeUnlisted: true }) },
+    ids: [D.id]
+  },
+  {
+    name: 'a tag outside the first 65536 characters, in another letter case',
+    body: { filter: onChain({ tags: ['\u{10428}'], includeUnlisted: true }) },
     ids: [D.id]
   },
   {

@@ -27,51 +27,29 @@ const ADDRESS_PATHS = new Set([
   'payer'
 ])
 
-// A tag matches in any letter case, also with letters outside A-Z, and a DDO counts one time
-// for each tag. The tags are keyword fields that keep the letter case: a filter matches a tag
-// with a regexp, and a count makes the tags of each DDO lower case in a script. Both read
-// every tag of a DDO; a runtime field reads 100 values at most.
+// A tag matches in any letter case, and a DDO counts one time for each tag. The tags are
+// keyword fields that keep the letter case, so the filter, the text search and the count
+// compare them in a script, in lower case, as SQL does. A script reads every tag of a DDO.
 const TAG_PATHS = new Set(DDO_FIELDS.tags)
 
-// The letters outside A-Z with the same lower case, by that lower case: 'é' -> 'éÉ' and
-// 'ß' -> 'ßẞ'. SQL compares the lower case, so these letters match. The upper case cannot
-// find them all ('ß' gives 'SS'), so the node reads them one time, when it starts.
-const SAME_LOWER_CASE = new Map<string, string>()
-for (let code = 0x80; code <= 0xffff; code++) {
-  const ch = String.fromCharCode(code)
-  const lower = ch.toLowerCase()
-  if (lower.length === 1 && lower !== ch) {
-    SAME_LOWER_CASE.set(lower, (SAME_LOWER_CASE.get(lower) ?? lower) + ch)
-  }
-}
+// a script over each tag of the DDO in lower case, as `tag`
+const eachTag = (path: string, body: string) => `
+  if (doc.containsKey('${path}')) {
+    for (def value : doc['${path}']) { def tag = value.toLowerCase(); ${body} }
+  }`
 
-// A regexp of the value in any letter case: `case_insensitive` covers A-Z, and a letter
-// outside A-Z matches each letter with the same lower case. The other characters match as
-// they are.
-function anyCase(value: string): string {
-  return [...value]
-    .map((ch) => {
-      const letters = ch > '\u007f' && SAME_LOWER_CASE.get(ch.toLowerCase())
-      return letters ? `[${letters}]` : ch.replace(/[.?+*|{}[\]()"\\#@&<>~]/, '\\$&')
-    })
-    .join('')
+// one tag of the DDO holds; `test` reads `tag` and `params`
+function anyTag(path: string, test: string, params: Record<string, unknown>): Query {
+  const source = `${eachTag(path, `if (${test}) { return true; }`)} return false;`
+  return { script: { script: { source, params } } }
 }
-
-const tagRegexp = (path: string, value: string): Query => ({
-  regexp: { [path]: { value, case_insensitive: true } }
-})
 
 // the values that a count groups: for a tag, the tags of each DDO in lower case, one time each
 export function groupValues(path: string): estypes.AggregationsTermsAggregation {
   if (!TAG_PATHS.has(path)) return { field: exact(path) }
   return {
     script: {
-      source: `
-        def tags = new HashSet();
-        if (doc.containsKey('${path}')) {
-          for (def tag : doc['${path}']) { tags.add(tag.toLowerCase()); }
-        }
-        return tags;`
+      source: `def tags = new HashSet(); ${eachTag(path, 'tags.add(tag);')} return tags;`
     }
   }
 }
@@ -158,12 +136,9 @@ function exactValues(path: string, values: Scalar[]): Scalar[] {
 
 // one path of the field must hold
 function onAnyPath(paths: string[], make: (path: string) => Query): Query {
-  return paths.length === 1 ? make(paths[0]) : onAnyValue(paths.map(make))
-}
-
-// one of the queries must hold
-function onAnyValue(queries: Query[]): Query {
-  return { bool: { should: queries, minimum_should_match: 1 } }
+  return paths.length === 1
+    ? make(paths[0])
+    : { bool: { should: paths.map(make), minimum_should_match: 1 } }
 }
 
 // one fixed clause for each kind of condition
@@ -176,7 +151,9 @@ export function esCondition(c: Condition): Query {
     inScopes(
       path,
       TAG_PATHS.has(path)
-        ? onAnyValue(values.map((value) => tagRegexp(path, anyCase(String(value)))))
+        ? anyTag(path, 'params.tags.contains(tag)', {
+            tags: values.map((value) => String(value).toLowerCase())
+          })
         : { terms: { [exact(path)]: exactValues(path, values) } }
     )
   if ('anyOf' in c) {
@@ -206,7 +183,9 @@ export function esCondition(c: Condition): Query {
     bool: {
       should: [
         { multi_match: { query: word, fields, type: 'phrase_prefix', lenient: true } },
-        ...tags.map((path) => tagRegexp(path, `${anyCase(word)}.*`))
+        ...tags.map((path) =>
+          anyTag(path, 'tag.startsWith(params.word)', { word: word.toLowerCase() })
+        )
       ],
       minimum_should_match: 1
     }
