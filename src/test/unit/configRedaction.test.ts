@@ -183,6 +183,28 @@ describe('configContainsRedactedPlaceholder', () => {
       true
     )
   })
+
+  it('detects an escaped placeholder inside double-encoded JSON (persistentStorage)', () => {
+    // persistentStorage accepts double-encoded JSON (schema parses twice); the escaped
+    // placeholder only appears after both decodes, so a single raw parse must not stop early
+    const inner =
+      '{"type":"s3","options":{"secretAccessKey":"\\u005b*** HIDDEN CONTENT ***]"}}'
+    const doubleEncoded = JSON.stringify(inner)
+    expect(doubleEncoded.includes(HIDDEN)).to.equal(false) // guard: raw substring absent
+    expect(
+      configContainsRedactedPlaceholder({ persistentStorage: doubleEncoded })
+    ).to.equal(true)
+  })
+
+  it('detects an escaped placeholder inside single-quoted JSON (persistentStorage)', () => {
+    // persistentStorage also accepts single-quoted JSON (schema normalises ' -> ")
+    const singleQuoted =
+      "{'options':{'secretAccessKey':'\\u005b*** HIDDEN CONTENT ***]'}}"
+    expect(singleQuoted.includes(HIDDEN)).to.equal(false) // guard: raw substring absent
+    expect(
+      configContainsRedactedPlaceholder({ persistentStorage: singleQuoted })
+    ).to.equal(true)
+  })
 })
 
 describe('redactConfigSecrets - URLs and JSON-string fields', () => {

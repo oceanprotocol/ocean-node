@@ -343,16 +343,25 @@ export function configContainsRedactedPlaceholder(config: unknown): boolean {
     // substring, not equality: the placeholder may sit inside a JSON-string field (e.g. a
     // string-encoded dockerRegistrysAuth) echoed back from a fetchConfig response.
     if (config.includes(REDACTED_PLACEHOLDER)) return true
-    // The raw substring test is defeated by JSON unicode escapes (e.g. "[..." for "[..."),
-    // which the schema decodes back to the placeholder before saving. Decode JSON-string values
-    // and re-check the structure so an escaped placeholder cannot slip past.
-    try {
-      const parsed = JSON.parse(config)
-      if (parsed && typeof parsed === 'object') {
-        return configContainsRedactedPlaceholder(parsed)
+    // The raw substring test is defeated when the placeholder is hidden by an encoding the config
+    // schemas decode before saving: JSON unicode escapes ("[" for "["), double-encoded JSON
+    // (a JSON string wrapping a JSON string), or single-quoted JSON (persistentStorage normalises
+    // ' -> " ; schemas.ts). Decode the string the same way and re-check each layer recursively, so
+    // an encoded placeholder cannot slip past and be written over real credentials.
+    const tryParse = (s: string): unknown => {
+      try {
+        return JSON.parse(s)
+      } catch {
+        return undefined
       }
-    } catch {
-      // not JSON: the substring test above is the final word
+    }
+    const decoded = tryParse(config) ?? tryParse(config.replace(/'/g, '"'))
+    // A decoded string is a further encoding layer (double-encoded JSON): recurse, which re-runs
+    // the substring test and attempts another decode. Each layer is strictly shorter, so this
+    // terminates. A decoded object/array is walked for the placeholder as usual.
+    if (typeof decoded === 'string') return configContainsRedactedPlaceholder(decoded)
+    if (decoded && typeof decoded === 'object') {
+      return configContainsRedactedPlaceholder(decoded)
     }
     return false
   }
