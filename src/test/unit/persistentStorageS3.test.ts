@@ -9,10 +9,7 @@ import type {
   BucketRegistry,
   BucketRow
 } from '../../components/database/BucketRegistry.js'
-import {
-  PersistentStorageS3,
-  PersistentStorageS3MountNotSupportedError
-} from '../../components/persistentStorage/PersistentStorageS3.js'
+import { PersistentStorageS3 } from '../../components/persistentStorage/PersistentStorageS3.js'
 import { PersistentStorageAccessDeniedError } from '../../components/persistentStorage/PersistentStorageFactory.js'
 import { PersistentStorageConfigSchema } from '../../utils/config/schemas.js'
 import { redactPersistentStorageSecrets } from '../../utils/config/builder.js'
@@ -403,24 +400,48 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
     })
   })
 
-  describe('compute mount methods (Phase 3, not implemented)', () => {
-    it('getDockerMountObject throws MountNotSupported', async () => {
-      const { backend } = makeBackend()
-      try {
-        await backend.getDockerMountObject('b', 'f', OWNER)
-        expect.fail('should have thrown')
-      } catch (e) {
-        expect(e).to.be.instanceOf(PersistentStorageS3MountNotSupportedError)
-      }
+  describe('compute mount methods (Phase 3, rclone volume plugin)', () => {
+    it('getDockerMountObject returns a read-only rclone volume mount for the bucket prefix', async () => {
+      const { backend, registry } = makeBackend({ objectKey: 'root' })
+      const bucketId = await seedBucket(registry)
+      const mount = await backend.getDockerMountObject(bucketId, FILE, OWNER)
+      expect(mount.Type).to.equal('volume')
+      expect(mount.ReadOnly).to.equal(true)
+      expect(mount.Target).to.equal(`/data/persistentStorage/${bucketId}`)
+      const driver = mount.VolumeOptions?.DriverConfig
+      expect(driver?.Name).to.equal('rclone')
+      expect(driver?.Options?.remote).to.equal(
+        `:s3:ocean-node-ps/root/buckets/${bucketId}`
+      )
+      expect(driver?.Options?.['s3-endpoint']).to.equal('https://s3.example.com')
+      // forcePathStyle true (makeFakeNode) → rclone provider 'Other' (path-style w/ endpoint)
+      expect(driver?.Options?.['s3-provider']).to.equal('Other')
+      expect(driver?.Options?.['vfs-cache-mode']).to.equal('minimal')
+      expect(driver?.Options?.['s3-secret-access-key']).to.equal('sk')
     })
 
-    it('getDockerOutputMountObject throws MountNotSupported', async () => {
-      const { backend } = makeBackend()
+    it('getDockerOutputMountObject returns a writable rclone volume mount at /data/outputs', async () => {
+      const { backend, registry } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      const mount = await backend.getDockerOutputMountObject(bucketId, OWNER)
+      expect(mount.Type).to.equal('volume')
+      expect(mount.ReadOnly).to.equal(false)
+      expect(mount.Target).to.equal('/data/outputs')
+      const driver = mount.VolumeOptions?.DriverConfig
+      expect(driver?.Options?.['vfs-cache-mode']).to.equal('full')
+      // Source is left empty for the engine to assign a unique per-job/service volume name
+      expect(mount.Source).to.equal('')
+    })
+
+    it('getDockerMountObject rejects a file missing in S3 (HEAD 404)', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      client.headError = { name: 'NotFound', status: 404 }
       try {
-        await backend.getDockerOutputMountObject('b', OWNER)
-        expect.fail('should have thrown')
-      } catch (e) {
-        expect(e).to.be.instanceOf(PersistentStorageS3MountNotSupportedError)
+        await backend.getDockerMountObject(bucketId, FILE, OWNER)
+        expect.fail('should have thrown for a missing input file')
+      } catch (e: any) {
+        expect(e.message.toLowerCase()).to.contain('not found')
       }
     })
   })

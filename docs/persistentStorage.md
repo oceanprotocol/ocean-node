@@ -152,12 +152,40 @@ registry. The S3 client is SSRF-guarded: the operator-supplied `endpoint` is val
 `dns.lookup`. A private/loopback endpoint (e.g. MinIO on `localhost`) must be listed in
 `ALLOWED_PRIVATE_URL_RANGES`.
 
-### Not implemented yet
+### S3 + compute mounting (Phase 3)
 
-- **S3 + compute mounting (Phase 3).** The `s3` backend cannot yet be mounted into C2D compute jobs
-  or on-demand services — `getDockerMountObject` / `getDockerOutputMountObject` throw
-  `PersistentStorageS3MountNotSupportedError`. Use localfs for persistent-storage-backed compute for
-  now, or the `s3` backend purely as a file store.
+The `s3` backend **can** be mounted into C2D compute jobs and on-demand services, via a Docker
+**volume plugin** (default driver name `rclone`). A managed v2 plugin performs the FUSE
+mount in its own privileged plugin container and Docker bind-mounts the result into the job
+container, so the untrusted job container does **not** need `CAP_SYS_ADMIN`.
+
+- **Input buckets** are mounted **read-only** at `/data/persistentStorage/<bucketId>/` (the requested
+  file resolves at `/data/persistentStorage/<bucketId>/<fileName>`, same path as the localfs backend).
+- **Output buckets** are mounted **read-write** at `/data/outputs`.
+- The node creates one Docker volume per job/service per bucket (driven by the plugin + rclone S3
+  options derived from the backend config), and removes it on job/service cleanup.
+- **Startup requirement:** when the `s3` backend is enabled, the node **requires** the configured
+  volume plugin to be installed and enabled on the Docker daemon. If it is missing/disabled (or the
+  Docker socket is unreachable), the node **refuses to start with S3 persistent storage enabled**.
+  Install it with, e.g.:
+  ```
+  docker plugin install rclone/docker-volume-rclone:amd64 --alias rclone \
+    --grant-all-permissions args="-v --allow-other"
+  ```
+  The plugin name is configurable via `options.volumePlugin`; matching tolerates the `:tag` suffix
+  and an install `--alias`.
+
+> **No hard size cap on mounted buckets.** A plugin live-mount is a FUSE view of the remote, not a
+> fixed-size filesystem, so the container never hits a local out-of-disk (`ENOSPC`) limit for the
+> bucket — writes succeed locally and stream to the object store. Size enforcement is left entirely
+> to the object store's own quotas, and that enforcement is typically **eventual, not immediate**:
+> e.g. Ceph RGW checks bucket quota against cached usage stats (`rgw_bucket_quota_ttl`, default
+> 600 s), so a write that pushes a bucket over quota is usually accepted, with rejection only on
+> later writes once usage stats catch up. Do not rely on the mount to stop an over-quota write.
+
+> **Concurrent read-write of one bucket across containers is unsafe on S3** (no locking;
+> last-writer-wins at `PUT`; no cross-mount cache coherence). Mount a bucket read-write in at most
+> one container at a time.
 
 ---
 
@@ -173,7 +201,7 @@ Key fields:
 - `allowBucketSharing`: boolean, default `false` — whether bucket access lists are honoured (see [Bucket sharing toggle](#bucket-sharing-toggle)). Env override: `PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING`
 - `options`:
   - localfs: `{ "folder": "/path/to/storage" }`
-  - s3: `{ endpoint, bucket, accessKeyId, secretAccessKey, objectKey?, region?, forcePathStyle? }`
+  - s3: `{ endpoint, bucket, accessKeyId, secretAccessKey, objectKey?, region?, forcePathStyle?, volumePlugin? }`
     - `endpoint` (required): S3 endpoint URL (a scheme-less value is treated as `https://`).
     - `bucket` (required): the real S3 bucket all logical buckets live in.
     - `accessKeyId`, `secretAccessKey` (required): credentials. Never echoed by the admin
@@ -182,6 +210,11 @@ Key fields:
       trimmed of surrounding slashes, defaults to none.
     - `region` (optional, default `us-east-1`), `forcePathStyle` (optional, default `false`;
       set `true` for MinIO and most non-AWS S3-compatible services).
+    - `volumePlugin` (optional, default `rclone`): the Docker volume-plugin **driver name** used to
+      mount buckets into compute (see [S3 + compute mounting](#s3--compute-mounting-phase-3)) — this
+      is the install `--alias`, i.e. what `docker volume create -d <name>` uses, not the install
+      image. Required to be installed+enabled at startup when the `s3` backend is enabled. Detection
+      tolerates the `:tag` suffix and the alias vs the full image reference.
 
 ---
 

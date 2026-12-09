@@ -8,6 +8,7 @@ import { KeyManager } from './components/KeyManager/index.js'
 import { BlockchainRegistry } from './components/BlockchainRegistry/index.js'
 import { httpRoutes } from './components/httpRoutes/index.js'
 import { getConfiguration, computeCodebaseHash } from './utils/index.js'
+import { checkVolumePluginForConfig } from './components/persistentStorage/volumePlugin.js'
 
 import {
   enableFileLoggingFallback,
@@ -155,6 +156,22 @@ OCEAN_NODE_LOGGER.info(`Codebase hash: ${config.codeHash}`)
 if (!config) {
   process.exit(1)
 }
+
+// Startup gate: S3 persistent storage mounts buckets into compute via a Docker volume plugin
+// (Phase 3). If that plugin is not installed+enabled (or Docker is unreachable), refuse to enable
+// S3 persistent storage and stop the node, rather than start with a backend that cannot mount.
+if (config.persistentStorage?.enabled && config.persistentStorage.type === 's3') {
+  try {
+    await checkVolumePluginForConfig(config)
+  } catch (e) {
+    OCEAN_NODE_LOGGER.error(
+      `S3 persistent storage cannot be enabled: ${e instanceof Error ? e.message : String(e)}`
+    )
+    await flushLogs()
+    process.exit(1)
+  }
+}
+
 let node: OceanP2P = null
 let indexer = null
 const dbconn: Database | null = await initDatabaseWithRetry(

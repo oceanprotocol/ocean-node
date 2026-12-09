@@ -41,7 +41,12 @@ import {
 import { create256Hash } from '../../utils/crypt.js'
 import { Storage } from '../storage/index.js'
 import Dockerode from 'dockerode'
-import type { ContainerCreateOptions, HostConfig, VolumeCreateOptions } from 'dockerode'
+import type {
+  ContainerCreateOptions,
+  HostConfig,
+  MountSettings,
+  VolumeCreateOptions
+} from 'dockerode'
 import * as tar from 'tar'
 import * as tarStream from 'tar-stream'
 import {
@@ -232,6 +237,10 @@ const logDockerCleanupError = (e: any, msg: string) =>
 // exhausting the host's pid space. Overridable per resource via init.advanced.PidsLimit,
 // which a multi-process (one-worker-per-GPU) model server needs.
 const SERVICE_DEFAULT_PIDS_LIMIT = 512
+
+// Docker label put on persistent-storage (S3 volume-plugin) volumes so cleanup can find and remove
+// every volume created for a given job/service without tracking bucketIds. Value = jobId/serviceId.
+const PS_VOLUME_LABEL = 'ocean.c2d.psvol'
 
 // A TLS port's host port belongs to Caddy, so the container does not publish it
 function servicePortBindings(endpoints: ServiceEndpoint[]) {
@@ -2615,6 +2624,94 @@ export class C2DEngineDocker extends C2DEngine {
     }
   }
 
+  /**
+   * Turn a persistent-storage mount descriptor into a HostConfig.Mounts item. A bind mount (localfs)
+   * passes through unchanged, so existing flows are unaffected. A volume mount (S3 via a volume
+   * plugin) gets a Docker volume created from its DriverConfig, labelled so cleanup can find it, and
+   * is returned mounting that named volume. `ownerId` is the jobId or serviceId; `tag` must be
+   * unique per mount within that owner (e.g. the asset index, or `out`) to avoid name collisions.
+   */
+  private async materializePersistentStorageMount(
+    mount: DockerMountObject,
+    ownerId: string,
+    tag: string | number
+  ): Promise<MountSettings> {
+    if (mount.Type !== 'volume' || !mount.VolumeOptions?.DriverConfig) {
+      // bind mount (localfs): pass through unchanged
+      return {
+        Type: mount.Type,
+        Source: mount.Source,
+        Target: mount.Target,
+        ReadOnly: mount.ReadOnly
+      } as MountSettings
+    }
+    const volName = `${ownerId}-psvol-${tag}`
+    const driver = mount.VolumeOptions.DriverConfig
+    // The volume name is deterministic, so a re-materialize (service restart without a prior stop,
+    // or a job re-entering volume setup) could otherwise reuse a pre-existing volume with STALE
+    // driver options (old credentials/endpoint), since `docker volume create` is idempotent on an
+    // existing name. Remove any stale volume of this name first so the new options always take.
+    try {
+      await this.docker.getVolume(volName).remove()
+    } catch (e: any) {
+      // 404 (no such volume) is the normal case — nothing to remove, fall through and create.
+      // Any other failure (e.g. 409: a container still references the volume) means we cannot
+      // guarantee the volume is re-created with current options; `createDockerVolume` is
+      // idempotent on the name and would silently keep the STALE driver opts (old endpoint /
+      // credentials). Fail loudly instead — callers turn this into a failed job / start.
+      if (e?.statusCode !== 404) {
+        throw new Error(
+          `failed to remove stale persistent-storage volume ${volName} before re-create: ${e?.message ?? e}`
+        )
+      }
+    }
+    // The volume is pre-created here with its driver + options, so the mount only references it by
+    // name (no VolumeOptions on the mount itself). The PS_VOLUME_LABEL lets cleanup find it later.
+    const created = await this.createDockerVolume(
+      {
+        Name: volName,
+        Driver: driver.Name,
+        DriverOpts: driver.Options,
+        Labels: { [PS_VOLUME_LABEL]: ownerId }
+      },
+      false
+    )
+    if (!created) {
+      throw new Error(
+        `failed to create persistent-storage volume ${volName} (plugin ${driver.Name})`
+      )
+    }
+    return {
+      Type: 'volume',
+      Source: volName,
+      Target: mount.Target,
+      ReadOnly: mount.ReadOnly
+    } as MountSettings
+  }
+
+  /** Remove the persistent-storage volumes created for a job/service (matched by label). */
+  private async removePersistentStorageVolumes(ownerId: string): Promise<void> {
+    try {
+      const { Volumes = [] } = await this.docker.listVolumes({
+        filters: { label: [`${PS_VOLUME_LABEL}=${ownerId}`] }
+      })
+      for (const v of Volumes) {
+        try {
+          await this.docker.getVolume(v.Name).remove()
+        } catch (e) {
+          logDockerCleanupError(
+            e,
+            `${ownerId}: failed to remove persistent-storage volume ${v.Name}: ${e.message}`
+          )
+        }
+      }
+    } catch (e: any) {
+      CORE_LOGGER.error(
+        `${ownerId}: failed to list persistent-storage volumes for cleanup: ${e?.message ?? e}`
+      )
+    }
+  }
+
   private getImagePullTimeoutMs(): number {
     const raw = ENVIRONMENT_VARIABLES.C2D_DOWNLOAD_TIMEOUT.value
     const parsed = raw ? parseInt(raw, 10) : NaN
@@ -2914,6 +3011,11 @@ export class C2DEngineDocker extends C2DEngine {
         containerInfo.Env = envVars
       }
       // persistent Storage: bind-mount bucket files into the job container (localfs backend)
+      // Track mount targets already added: the S3 backend mounts a whole bucket prefix at one
+      // target (/data/persistentStorage/<bucketId>), so two assets from the same bucket would
+      // otherwise push two mounts with the same target and fail container creation. (localfs
+      // targets include the fileName, so they are naturally distinct and never collapse.)
+      const seenPsTargets = new Set<string>()
       for (const i in job.assets) {
         const asset = job.assets[i]
         // resolve the effective file object (plaintext, encrypted, or via documentId/serviceId)
@@ -2942,11 +3044,23 @@ export class C2DEngineDocker extends C2DEngine {
           return
         }
         try {
-          const bindMount = await ps.getDockerMountObject(
+          // Resolve + validate the file first (getDockerMountObject HEADs the object). For S3 the
+          // mount covers the whole bucket, so once a bucket's target is mounted, later files from
+          // the same bucket are validated but not mounted again (would be a duplicate target).
+          const mountObj = await ps.getDockerMountObject(
             fo.bucketId,
             fo.fileName,
             job.owner
           )
+          if (seenPsTargets.has(mountObj.Target)) {
+            continue
+          }
+          const bindMount = await this.materializePersistentStorageMount(
+            mountObj,
+            job.jobId,
+            i
+          )
+          seenPsTargets.add(bindMount.Target)
           CORE_LOGGER.debug(
             `Mounting bucket ${fo.bucketId} to folder ${bindMount.Target}`
           )
@@ -2967,9 +3081,10 @@ export class C2DEngineDocker extends C2DEngine {
           if (!ps) {
             throw new Error('Persistent storage is not configured on this node')
           }
-          const outputMount = await ps.getDockerOutputMountObject(
-            job.outputBucketId,
-            job.owner
+          const outputMount = await this.materializePersistentStorageMount(
+            await ps.getDockerOutputMountObject(job.outputBucketId, job.owner),
+            job.jobId,
+            'out'
           )
           CORE_LOGGER.debug(
             `Mounting output bucket ${job.outputBucketId} to folder ${outputMount.Target}`
@@ -3479,6 +3594,8 @@ export class C2DEngineDocker extends C2DEngine {
     } catch (e) {
       CORE_LOGGER.error(`Job ${job.jobId}: container volume not found: ${e.message}`)
     }
+    // remove any S3 persistent-storage (volume-plugin) volumes created for this job
+    await this.removePersistentStorageVolumes(job.jobId)
     try {
       // remove folders
       rmSync(this.getStoragePath() + '/' + job.jobId + '/data/inputs', {
@@ -5357,7 +5474,11 @@ export class C2DEngineDocker extends C2DEngine {
         job.environment
       )
 
-      const outputMounts = await this.serviceOutputMounts(job)
+      const outputMounts = await Promise.all(
+        (await this.serviceOutputMounts(job)).map((m, idx) =>
+          this.materializePersistentStorageMount(m, serviceId, `out${idx}`)
+        )
+      )
       const hfPlan = await this.serviceHfPlan(job.containerImage, env, serviceId)
       const build = (spec: ServiceHfContainerSpec): ContainerCreateOptions => ({
         Image: job.containerImage,
@@ -5504,6 +5625,8 @@ export class C2DEngineDocker extends C2DEngine {
       await container.remove({ force: true, v: true }).catch(() => {})
     }
     await this.removeServiceNetwork(serviceId, network?.id).catch(() => {})
+    // remove any S3 persistent-storage (volume-plugin) volumes created for this service
+    await this.removePersistentStorageVolumes(serviceId)
   }
 
   private isTlsEngine(): boolean {
@@ -6744,6 +6867,11 @@ export class C2DEngineDocker extends C2DEngine {
         })
       }
       await this.removeServiceNetwork(serviceId, job.networkId)
+      // Remove the S3 persistent-storage volume(s) for this service. They carry the rclone driver
+      // options (including the S3 access/secret keys, visible via `docker volume inspect`) and must
+      // not linger after a normal stop or expiry. A later restart re-creates them from current
+      // config. No-op when there is no output bucket or on the localfs backend.
+      await this.removePersistentStorageVolumes(serviceId)
       // Host ports deliberately NOT released: the consumer paid for the reservation
       // until expiresAt and a Stopped service must be restartable anytime on the SAME
       // endpoints. Only the expiry sweep releases them (after marking Expired).
@@ -7241,7 +7369,11 @@ export class C2DEngineDocker extends C2DEngine {
       )
 
       // 8. Create and start new container
-      const outputMounts = await this.serviceOutputMounts(job)
+      const outputMounts = await Promise.all(
+        (await this.serviceOutputMounts(job)).map((m, idx) =>
+          this.materializePersistentStorageMount(m, serviceId, `out${idx}`)
+        )
+      )
       const hfPlan = await this.serviceHfPlan(effContainerImage, env, serviceId)
       const build = (spec: ServiceHfContainerSpec): ContainerCreateOptions => ({
         Image: effContainerImage,

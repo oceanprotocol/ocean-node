@@ -43,10 +43,7 @@ import type {
   BucketRegistry,
   BucketRow
 } from '../../components/database/BucketRegistry.js'
-import {
-  PersistentStorageS3,
-  PersistentStorageS3MountNotSupportedError
-} from '../../components/persistentStorage/PersistentStorageS3.js'
+import { PersistentStorageS3 } from '../../components/persistentStorage/PersistentStorageS3.js'
 import { PersistentStorageAccessDeniedError } from '../../components/persistentStorage/PersistentStorageFactory.js'
 import { DEFAULT_TEST_TIMEOUT } from '../utils/utils.js'
 
@@ -336,22 +333,29 @@ describe('PersistentStorageS3 integration (live S3 endpoint)', function () {
     const files = await backend.listFiles(bucketId, owner)
     expect(files.find((f) => f.name === fileName)).to.equal(undefined)
 
+    // Capture the error OUTSIDE the catch: an in-try expect.fail would be caught here and its
+    // AssertionError message ("...not found") would satisfy the substring check, so a silent
+    // success (no throw) would pass. Asserting a real error was caught closes that hole.
+    let caught: any
     try {
       await backend.deleteFile(bucketId, fileName, owner)
-      expect.fail('expected delete of a missing file to throw not found')
     } catch (err: any) {
-      expect(err.message.toLowerCase()).to.contain('not found')
+      caught = err
     }
+    expect(caught, 'expected delete of a missing file to throw').to.be.an('error')
+    expect(caught.message.toLowerCase()).to.contain('not found')
   })
 
   it('getFileInfo on a missing file maps to not found (real 404 shape)', async function () {
     const { bucketId } = await backend.createNewBucket([], owner)
+    let caught: any
     try {
       await backend.getFileInfo(bucketId, 'does-not-exist.txt', owner)
-      expect.fail('expected not found')
     } catch (err: any) {
-      expect(err.message.toLowerCase()).to.contain('not found')
+      caught = err
     }
+    expect(caught, 'expected getFileInfo on a missing file to throw').to.be.an('error')
+    expect(caught.message.toLowerCase()).to.contain('not found')
   })
 
   it('logical buckets are isolated by key prefix', async function () {
@@ -419,20 +423,30 @@ describe('PersistentStorageS3 integration (live S3 endpoint)', function () {
     expect(checksum).to.equal(createHash('sha256').update(body).digest('hex'))
   })
 
-  it('compute-mount methods throw (Phase 3 not yet implemented)', async function () {
+  it('compute-mount methods return rclone volume mounts (Phase 3)', async function () {
     const { bucketId } = await backend.createNewBucket([], owner)
     await backend.uploadFile(bucketId, 'm.txt', Readable.from(Buffer.from('x')), owner)
+
+    const inMount = await backend.getDockerMountObject(bucketId, 'm.txt', owner)
+    expect(inMount.Type).to.equal('volume')
+    expect(inMount.ReadOnly).to.equal(true)
+    expect(inMount.Target).to.equal(`/data/persistentStorage/${bucketId}`)
+    const inDriver = inMount.VolumeOptions?.DriverConfig
+    expect(inDriver?.Name).to.be.a('string').and.not.equal('')
+    expect(inDriver?.Options?.remote).to.contain(`/buckets/${bucketId}`)
+    expect(inDriver?.Options?.['s3-endpoint']).to.equal(S3_TEST_ENDPOINT)
+
+    const outMount = await backend.getDockerOutputMountObject(bucketId, owner)
+    expect(outMount.Type).to.equal('volume')
+    expect(outMount.ReadOnly).to.equal(false)
+    expect(outMount.Target).to.equal('/data/outputs')
+
+    // input mount of a missing file is rejected
     try {
-      await backend.getDockerMountObject(bucketId, 'm.txt', owner)
-      expect.fail('expected mount to be unsupported')
+      await backend.getDockerMountObject(bucketId, 'nope.txt', owner)
+      expect.fail('expected a missing input file to be rejected')
     } catch (err: any) {
-      expect(err).to.be.instanceOf(PersistentStorageS3MountNotSupportedError)
-    }
-    try {
-      await backend.getDockerOutputMountObject(bucketId, owner)
-      expect.fail('expected output mount to be unsupported')
-    } catch (err: any) {
-      expect(err).to.be.instanceOf(PersistentStorageS3MountNotSupportedError)
+      expect(err.message.toLowerCase()).to.contain('not found')
     }
   })
 })

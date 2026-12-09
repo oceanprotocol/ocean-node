@@ -31,20 +31,12 @@ import { OceanNode } from '../../OceanNode.js'
 import type { BucketRegistry } from '../database/BucketRegistry.js'
 import { CORE_LOGGER } from '../../utils/logging/common.js'
 import { checkUrlHost, createSafeHttpAgents } from '../../utils/safeUrl.js'
+import { getConfiguredVolumePlugin } from './volumePlugin.js'
 
 function normalizeEndpoint(endpoint: string): string {
-  return endpoint.startsWith('http') ? endpoint : `https://${endpoint}`
-}
-
-/** Error thrown when compute-mount methods are called on the S3 backend (Phase 3, not yet done). */
-export class PersistentStorageS3MountNotSupportedError extends Error {
-  constructor(
-    message = 'S3 persistent storage cannot yet be mounted into compute jobs or services; ' +
-      'use it as a file store via the persistent-storage API (upload/list/download/delete)'
-  ) {
-    super(message)
-    this.name = 'PersistentStorageS3MountNotSupportedError'
-  }
+  // Only treat the value as already-schemed if it has a real http(s):// prefix (case-insensitive);
+  // a scheme-less host such as `httpstore.example.com` must still get `https://` prepended.
+  return /^https?:\/\//i.test(endpoint) ? endpoint : `https://${endpoint}`
 }
 
 /**
@@ -340,21 +332,74 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     return obj
   }
 
-  // eslint-disable-next-line require-await
-  async getDockerMountObject(
-    _bucketId: string,
-    _fileName: string,
-    _consumerAddress: string
-  ): Promise<DockerMountObject> {
-    throw new PersistentStorageS3MountNotSupportedError()
+  /**
+   * Build a Docker volume mount backed by the configured volume plugin (default
+   * `rclone/docker-volume-rclone`). The driver options describe an on-the-fly rclone S3 remote
+   * pointing at this logical bucket's key prefix inside the real S3 bucket. The C2D engine assigns
+   * the actual per-job/service volume name (`Source`) and removes the volume on cleanup, so `Source`
+   * is left empty here.
+   */
+  private buildVolumeMount(
+    bucketId: string,
+    target: string,
+    readOnly: boolean
+  ): DockerMountObject {
+    const plugin = getConfiguredVolumePlugin(this.config)
+    // `.../buckets/<bucketId>` inside the real bucket, no trailing slash for the rclone remote path.
+    const remotePath = `${this.options.bucket}/${this.bucketPrefix(bucketId).replace(
+      /\/+$/,
+      ''
+    )}`
+    const options: Record<string, string> = {
+      remote: `:s3:${remotePath}`,
+      // provider 'Other' makes rclone use the explicit endpoint with path-style addressing (correct
+      // for Ceph/MinIO/etc.); 'AWS' is virtual-host style for real AWS S3.
+      's3-provider': this.options.forcePathStyle ? 'Other' : 'AWS',
+      's3-endpoint': normalizeEndpoint(this.options.endpoint),
+      's3-access-key-id': this.options.accessKeyId,
+      's3-secret-access-key': this.options.secretAccessKey,
+      // let the (possibly non-root) job process read the FUSE mount
+      'allow-other': 'true',
+      // minimal VFS cache for read-only inputs; full cache for writable outputs (atomic-ish writes)
+      'vfs-cache-mode': readOnly ? 'minimal' : 'full'
+    }
+    if (this.options.region) options['s3-region'] = this.options.region
+
+    return {
+      Type: 'volume',
+      Source: '',
+      Target: target,
+      ReadOnly: readOnly,
+      VolumeOptions: { DriverConfig: { Name: plugin, Options: options } }
+    }
   }
 
-  // eslint-disable-next-line require-await
-  async getDockerOutputMountObject(
-    _bucketId: string,
-    _consumerAddress: string
+  async getDockerMountObject(
+    bucketId: string,
+    fileName: string,
+    consumerAddress: string
   ): Promise<DockerMountObject> {
-    throw new PersistentStorageS3MountNotSupportedError()
+    await this.ensureBucketExists(bucketId)
+    if (!consumerAddress) {
+      throw new Error(
+        'Access denied: consumerAddress is required to access persistent storage'
+      )
+    }
+    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
+    PersistentStorageS3.validateFileName(fileName)
+    // Fail early if the requested input file is missing (the whole bucket prefix is mounted, so the
+    // file resolves at <target>/<fileName> inside the container — same path as the localfs backend).
+    await this.headObject(bucketId, fileName)
+    return this.buildVolumeMount(bucketId, `/data/persistentStorage/${bucketId}`, true)
+  }
+
+  async getDockerOutputMountObject(
+    bucketId: string,
+    consumerAddress: string
+  ): Promise<DockerMountObject> {
+    await this.ensureBucketExists(bucketId)
+    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
+    return this.buildVolumeMount(bucketId, '/data/outputs', false)
   }
 
   async getFileChecksum(

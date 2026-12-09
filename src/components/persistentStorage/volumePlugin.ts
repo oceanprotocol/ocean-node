@@ -1,0 +1,121 @@
+import Dockerode from 'dockerode'
+import type { OceanNodeConfig } from '../../@types/OceanNode.js'
+import type { PersistentStorageS3Options } from '../../@types/PersistentStorage.js'
+import { CORE_LOGGER } from '../../utils/logging/common.js'
+
+/**
+ * Default Docker volume-plugin driver name used to mount S3 buckets into compute (Phase 3). This is
+ * the registered driver name (the `--alias` given at install), NOT the install image — `docker
+ * volume create -d <name>` needs the alias. We document installing with `--alias rclone`, so the
+ * default is `rclone`.
+ */
+export const DEFAULT_VOLUME_PLUGIN = 'rclone'
+
+/** The install image + command we point operators at when the plugin is missing. */
+const VOLUME_PLUGIN_INSTALL_HINT =
+  'docker plugin install rclone/docker-volume-rclone:amd64 --alias rclone ' +
+  '--grant-all-permissions args="-v --allow-other"'
+
+/** The configured volume-plugin name for the S3 backend, or the default when unset. */
+export function getConfiguredVolumePlugin(config: OceanNodeConfig): string {
+  const options = config?.persistentStorage?.options as
+    PersistentStorageS3Options | undefined
+  const name = options?.volumePlugin
+  return typeof name === 'string' && name.trim() ? name.trim() : DEFAULT_VOLUME_PLUGIN
+}
+
+/**
+ * Whether an installed plugin name refers to the configured plugin. Docker reports managed plugins
+ * with an arch `:tag` (e.g. `rclone/docker-volume-rclone:amd64`) and an operator may install under
+ * an `--alias` (e.g. just `rclone`). Matching is therefore tolerant of the `:tag` suffix, of a
+ * shared repo (last) `/`-segment, and of a single-segment alias equal to any segment of the full
+ * reference (e.g. alias `rclone` vs `rclone/docker-volume-rclone`).
+ */
+export function pluginNameMatches(installed: string, configured: string): boolean {
+  const strip = (s: string): string => (s || '').split(':')[0].trim().toLowerCase()
+  const a = strip(installed)
+  const b = strip(configured)
+  if (!a || !b) return false
+  if (a === b) return true
+  const aSegs = a.split('/')
+  const bSegs = b.split('/')
+  // same repo (last) segment, e.g. '.../docker-volume-rclone' on both sides
+  if (aSegs[aSegs.length - 1] === bSegs[bSegs.length - 1]) return true
+  // a single-segment alias that equals any segment of the fuller reference, either direction
+  if (aSegs.length === 1 && bSegs.includes(a)) return true
+  if (bSegs.length === 1 && aSegs.includes(b)) return true
+  return false
+}
+
+/** Minimal shape of the Docker client used here (keeps the plugin check unit-testable). */
+export interface DockerLikePluginClient {
+  listPlugins(): Promise<Array<{ Name: string; Enabled: boolean }>>
+}
+
+/**
+ * Throw a clear, operator-facing error unless `pluginName` is installed AND enabled on the daemon
+ * reachable through `docker`. Used to gate S3 persistent storage at startup.
+ */
+export async function assertVolumePluginAvailable(
+  docker: DockerLikePluginClient,
+  pluginName: string
+): Promise<void> {
+  let plugins: Array<{ Name: string; Enabled: boolean }>
+  try {
+    plugins = await docker.listPlugins()
+  } catch (e: any) {
+    throw new Error(
+      `Cannot verify the Docker volume plugin '${pluginName}' required for S3 persistent storage: ` +
+        `the Docker daemon is unreachable (${e?.message ?? e}). Install the plugin and ensure the ` +
+        `node can reach the Docker socket, or disable S3 persistent storage.`
+    )
+  }
+  const match = (plugins ?? []).find((p) => pluginNameMatches(p.Name, pluginName))
+  if (!match) {
+    // Only suggest the rclone install command when the default plugin is the one missing; for a
+    // custom-configured plugin, naming an rclone command would be misleading.
+    const hint =
+      pluginName === DEFAULT_VOLUME_PLUGIN
+        ? ` Install it, e.g. '${VOLUME_PLUGIN_INSTALL_HINT}'.`
+        : ' Install and enable it on the Docker daemon.'
+    throw new Error(
+      `S3 persistent storage requires the Docker volume plugin '${pluginName}', which is not ` +
+        `installed.${hint}`
+    )
+  }
+  if (!match.Enabled) {
+    throw new Error(
+      `S3 persistent storage requires the Docker volume plugin '${match.Name}', which is installed ` +
+        `but disabled. Enable it with 'docker plugin enable ${match.Name}'.`
+    )
+  }
+  CORE_LOGGER.info(
+    `S3 persistent storage: Docker volume plugin '${match.Name}' is installed and enabled.`
+  )
+}
+
+/** Resolve a Docker socket path from the first Docker C2D cluster, else the daemon default. */
+function resolveDockerSocketPath(config: OceanNodeConfig): string {
+  const clusters =
+    (config?.c2dClusters as Array<{ connection?: { socketPath?: string } }>) ?? []
+  for (const cluster of clusters) {
+    const socketPath = cluster?.connection?.socketPath
+    if (typeof socketPath === 'string' && socketPath) return socketPath
+  }
+  return '/var/run/docker.sock'
+}
+
+/**
+ * Startup gate: when S3 persistent storage is enabled, require its Docker volume plugin to be
+ * installed+enabled. Throws otherwise (the node then refuses to enable S3 persistent storage).
+ * No-op for a disabled or non-S3 persistent-storage configuration.
+ */
+export async function checkVolumePluginForConfig(config: OceanNodeConfig): Promise<void> {
+  if (!config?.persistentStorage?.enabled || config.persistentStorage.type !== 's3') {
+    return
+  }
+  const pluginName = getConfiguredVolumePlugin(config)
+  const socketPath = resolveDockerSocketPath(config)
+  const docker = new Dockerode({ socketPath }) as unknown as DockerLikePluginClient
+  await assertVolumePluginAvailable(docker, pluginName)
+}

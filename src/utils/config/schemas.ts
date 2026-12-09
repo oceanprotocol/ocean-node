@@ -334,12 +334,22 @@ export const PersistentStorageConfigSchema = z
         }
       }
       // objectKey is an optional key prefix; when present it must be a string.
-      const objectKey = (data.options as any).objectKey
+      const { objectKey } = data.options as any
       if (objectKey !== undefined && typeof objectKey !== 'string') {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: 'persistentStorage.options.objectKey must be a string when provided',
           path: ['options', 'objectKey']
+        })
+      }
+      // volumePlugin is the optional Docker volume plugin name (Phase 3 mounting); a string.
+      const { volumePlugin } = data.options as any
+      if (volumePlugin !== undefined && typeof volumePlugin !== 'string') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'persistentStorage.options.volumePlugin must be a string when provided',
+          path: ['options', 'volumePlugin']
         })
       }
     }

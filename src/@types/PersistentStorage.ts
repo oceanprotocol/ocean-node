@@ -21,6 +21,14 @@ export interface PersistentStorageS3Options {
   secretAccessKey: string
   /** If true, use path-style addressing (e.g. endpoint/bucket/key). Required for some S3-compatible services (e.g. MinIO). Default false (virtual-host style, e.g. bucket.endpoint/key). */
   forcePathStyle?: boolean
+  /**
+   * Docker volume-plugin driver name used to mount S3 buckets into compute jobs/services (Phase 3),
+   * i.e. the name `docker volume create -d <name>` uses — the install `--alias`. Defaults to
+   * `rclone` (we document installing `rclone/docker-volume-rclone` with `--alias rclone`). At startup
+   * the node requires this plugin to be installed+enabled, else it refuses to enable S3 persistent
+   * storage. Detection is tolerant of the `:tag` suffix and of the alias vs the full image reference.
+   */
+  volumePlugin?: string
 }
 
 export interface PersistentStorageConfig {
@@ -33,12 +41,28 @@ export interface PersistentStorageConfig {
 }
 
 /**
+ * Volume-driver config for a `Type: 'volume'` {@link DockerMountObject}. Mirrors the Dockerode
+ * `Mount.VolumeOptions.DriverConfig` shape: `Name` is the Docker volume plugin (e.g. the rclone
+ * plugin / its alias) and `Options` are the driver options (for rclone, the `-o` key/values).
+ */
+export interface DockerVolumeDriverConfig {
+  Name: string
+  Options?: Record<string, string>
+}
+
+/**
  * Docker mount descriptor used by the Docker C2D engine.
- * Mirrors Dockerode `HostConfig.Mounts[]` item shape.
+ * Mirrors a Dockerode `HostConfig.Mounts[]` item.
+ *
+ * - `Type: 'bind'` — a host path (`Source`) bind-mounted in (localfs backend).
+ * - `Type: 'volume'` — a Docker named volume backed by a volume plugin. `VolumeOptions.DriverConfig`
+ *   carries the plugin + its options; the C2D engine creates a per-job/service volume from it
+ *   (assigning the actual `Source` name) and removes it on cleanup (S3 backend).
  */
 export interface DockerMountObject {
-  Type: 'bind'
+  Type: 'bind' | 'volume'
   Source: string
   Target: string
   ReadOnly: boolean
+  VolumeOptions?: { DriverConfig: DockerVolumeDriverConfig }
 }
