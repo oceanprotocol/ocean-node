@@ -292,9 +292,20 @@ const CONFIG_SECRET_KEYS = new Set([
   // operator-chosen names, so the whole map is redacted (a key-name denylist can't see inside)
   'passContainerEnvs'
 ])
-// Keys whose value is a URL that may embed `user:pass@` credentials (dbConfig.url, rpc urls).
-// The userinfo is stripped; the host/port/path - useful, non-secret - is kept.
-const CONFIG_URL_KEYS = new Set(['url'])
+// Keys whose string value is a URL that may embed `user:pass@` credentials (dbConfig.url, each
+// network's `rpc`). The userinfo is stripped; the host/port/path - useful, non-secret - is kept.
+const CONFIG_URL_KEYS = new Set(['url', 'rpc'])
+// Keys whose value is an ARRAY of URL strings (e.g. a network's `fallbackRPCs`). Each element is
+// run through stripUrlUserinfo.
+const CONFIG_URL_ARRAY_KEYS = new Set(['fallbackRPCs'])
+// Keys whose value may be a JSON STRING (env-sourced: DOCKER_REGISTRY_AUTH, PERSISTENT_STORAGE,
+// DOCKER_COMPUTE_ENVIRONMENTS) wrapping secrets (registry `auth`, S3 keys, passContainerEnvs). A
+// key-name walk cannot see inside a string, so these are parsed, redacted and re-serialized.
+const CONFIG_JSON_STRING_KEYS = new Set([
+  'dockerRegistrysAuth',
+  'persistentStorage',
+  'dockerComputeEnvironments'
+])
 export const REDACTED_PLACEHOLDER = '[*** HIDDEN CONTENT ***]'
 
 // Removes any `user:pass@` userinfo from a URL string, leaving the rest intact. Returns the
@@ -309,19 +320,23 @@ function stripUrlUserinfo(value: string): string {
     }
     return value
   } catch {
-    // not a standard URL (bare host:port, sqlite path, ...): drop a leading `//user:pass@`
-    return value.replace(/\/\/[^/@\s]+@/, '//')
+    // not a standard URL (bare host:port, sqlite path, ...): drop the userinfo up to the LAST
+    // `@` of the authority (passwords may contain `@`), stopping before any path/query/fragment.
+    return value.replace(/\/\/[^/?#\s]*@/, '//')
   }
 }
 
 /**
- * True if `config` carries the redaction placeholder anywhere (any depth, incl. arrays). A
- * client that fetched a config (secrets redacted) and pushed it back unchanged would otherwise
- * shallow-merge those placeholders over the real secrets - blanking DB credentials and turning
- * jwtSecret into a publicly known literal. pushConfig rejects such a payload.
+ * True if `config` carries the redaction placeholder anywhere (any depth, incl. arrays and
+ * inside JSON-string fields). A client that fetched a config (secrets redacted) and pushed it
+ * back unchanged would otherwise shallow-merge those placeholders over the real secrets -
+ * blanking DB credentials and turning jwtSecret into a publicly known literal. pushConfig
+ * rejects such a payload.
  */
 export function configContainsRedactedPlaceholder(config: unknown): boolean {
-  if (config === REDACTED_PLACEHOLDER) return true
+  // substring, not equality: the placeholder may sit inside a JSON-string field (e.g. a
+  // string-encoded dockerRegistrysAuth) echoed back from a fetchConfig response.
+  if (typeof config === 'string') return config.includes(REDACTED_PLACEHOLDER)
   if (!config || typeof config !== 'object') return false
   if (Array.isArray(config)) return config.some(configContainsRedactedPlaceholder)
   return Object.values(config as Record<string, unknown>).some(
@@ -338,6 +353,20 @@ export function configContainsRedactedPlaceholder(config: unknown): boolean {
 export function redactConfigSecrets<T>(config: T): T {
   if (!config || typeof config !== 'object') return config
   const clone = structuredClone(config) as any
+  // Redacts a value that may be a JSON-string wrapping an object/array of secrets: parse,
+  // redact in place, re-serialize. A non-JSON string is returned unchanged.
+  const redactJsonStringField = (value: string): string => {
+    try {
+      const parsed = JSON.parse(value)
+      if (parsed && typeof parsed === 'object') {
+        walk(parsed)
+        return JSON.stringify(parsed)
+      }
+    } catch {
+      // not JSON: leave as-is
+    }
+    return value
+  }
   const walk = (node: any): void => {
     if (!node || typeof node !== 'object') return
     if (Array.isArray(node)) {
@@ -349,6 +378,12 @@ export function redactConfigSecrets<T>(config: T): T {
         node[key] = REDACTED_PLACEHOLDER
       } else if (CONFIG_URL_KEYS.has(key) && typeof node[key] === 'string') {
         node[key] = stripUrlUserinfo(node[key])
+      } else if (CONFIG_URL_ARRAY_KEYS.has(key) && Array.isArray(node[key])) {
+        node[key] = node[key].map((v: unknown) =>
+          typeof v === 'string' ? stripUrlUserinfo(v) : v
+        )
+      } else if (CONFIG_JSON_STRING_KEYS.has(key) && typeof node[key] === 'string') {
+        node[key] = redactJsonStringField(node[key])
       } else {
         walk(node[key])
       }

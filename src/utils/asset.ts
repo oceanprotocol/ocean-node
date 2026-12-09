@@ -27,7 +27,19 @@ export function validateFilesStructure(
 ): boolean {
   const decNft = decryptedFileObject?.nftAddress?.toLowerCase()
   const decDatatoken = decryptedFileObject?.datatokenAddress?.toLowerCase()
-  const ddoNft = ddo?.nftAddress?.toLowerCase()
+  // Resolve the DDO's nftAddress through the version-aware accessor: on v5 DDOs it lives under
+  // `credentialSubject`, so reading `ddo.nftAddress` directly is undefined and would fail-close
+  // every v5 asset (download AND compute). Mirrors how startCompute resolves it. Fall back to the
+  // raw top-level field only when the DDO class cannot be resolved (e.g. a minimal unit stub).
+  let ddoNft: string | undefined
+  try {
+    ddoNft = DDOManager.getDDOClass(ddo).getDDOFields()?.nftAddress?.toLowerCase()
+  } catch {
+    ddoNft = undefined
+  }
+  if (!ddoNft) {
+    ddoNft = ddo?.nftAddress?.toLowerCase()
+  }
   const serviceDatatoken = service?.datatokenAddress?.toLowerCase()
   // Reject when ANY binding identifier is absent: a decrypted blob without binding fields,
   // or a malformed DDO/service, must never be treated as a match (closes the

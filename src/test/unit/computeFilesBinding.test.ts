@@ -52,6 +52,21 @@ describe('validateFilesStructure (compute/download binding)', () => {
     expect(validateFilesStructure(ddo, service, { files: [{}] })).to.equal(false)
   })
 
+  it('resolves nftAddress from a v5 DDO (credentialSubject), not the top level', () => {
+    // v5 DDOs (id starts did:ope) nest nftAddress under credentialSubject; reading
+    // ddo.nftAddress directly is undefined and would fail-close the asset. The version-aware
+    // accessor must find it so v5 binding works for download and compute.
+    const v5ddo = {
+      id: 'did:ope:abc',
+      version: '5.0.0',
+      credentialSubject: { id: 'did:ope:abc', nftAddress: NFT }
+    } as unknown as DDO
+    const decrypted = { nftAddress: NFT, datatokenAddress: DATATOKEN, files: [{}] }
+    expect(validateFilesStructure(v5ddo, service, decrypted)).to.equal(true)
+    const foreign = { nftAddress: OTHER_NFT, datatokenAddress: DATATOKEN, files: [{}] }
+    expect(validateFilesStructure(v5ddo, service, foreign)).to.equal(false)
+  })
+
   it('fails closed when the DDO/service has no binding fields', () => {
     const decrypted = { nftAddress: NFT, datatokenAddress: DATATOKEN, files: [{}] }
     expect(

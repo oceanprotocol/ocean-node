@@ -146,4 +146,78 @@ describe('configContainsRedactedPlaceholder', () => {
     expect(configContainsRedactedPlaceholder(null)).to.equal(false)
     expect(configContainsRedactedPlaceholder(42)).to.equal(false)
   })
+
+  it('detects the placeholder inside a JSON-string field', () => {
+    // a fetchConfig response echoed back may carry dockerRegistrysAuth as a JSON string
+    expect(
+      configContainsRedactedPlaceholder({
+        dockerRegistrysAuth: `[{"registry":"ghcr.io","auth":"${HIDDEN}"}]`
+      })
+    ).to.equal(true)
+  })
+
+  it('is false for a JSON-string field with only real credentials', () => {
+    // real credentials must NOT be rejected, only the placeholder literal
+    expect(
+      configContainsRedactedPlaceholder({
+        dockerRegistrysAuth: '[{"registry":"ghcr.io","auth":"dXNlcjpwYXNz"}]'
+      })
+    ).to.equal(false)
+  })
+})
+
+describe('redactConfigSecrets - URLs and JSON-string fields', () => {
+  it('strips userinfo from a network rpc and keeps the host', () => {
+    const out: any = redactConfigSecrets({
+      supportedNetworks: {
+        '137': { rpc: 'https://user:secret@polygon.example/v1', chainId: 137 }
+      }
+    })
+    expect(out.supportedNetworks['137'].rpc).to.not.include('secret')
+    expect(out.supportedNetworks['137'].rpc).to.include('polygon.example')
+  })
+
+  it('strips userinfo from every fallbackRPCs array element', () => {
+    const out: any = redactConfigSecrets({
+      supportedNetworks: {
+        '137': {
+          fallbackRPCs: ['https://u:p@rpc1.example/x', 'https://clean.example/y']
+        }
+      }
+    })
+    const rpcs = out.supportedNetworks['137'].fallbackRPCs
+    expect(rpcs[0]).to.not.include('u:p@')
+    expect(rpcs[0]).to.include('rpc1.example')
+    expect(rpcs[1]).to.equal('https://clean.example/y')
+  })
+
+  it('removes userinfo up to the last @ when the password contains @ (non-standard URL)', () => {
+    // a value new URL() refuses (bare authority) exercises the regex fallback
+    const out: any = redactConfigSecrets({
+      dbConfig: { url: '//user:p@ss@host:5432/db' }
+    })
+    expect(out.dbConfig.url).to.equal('//host:5432/db')
+  })
+
+  it('redacts secrets inside a JSON-string dockerRegistrysAuth', () => {
+    const out: any = redactConfigSecrets({
+      dockerRegistrysAuth: '[{"registry":"ghcr.io","auth":"dXNlcjpwYXNz"}]'
+    })
+    const parsed = JSON.parse(out.dockerRegistrysAuth)
+    expect(parsed[0].auth).to.equal(HIDDEN)
+    expect(parsed[0].registry).to.equal('ghcr.io')
+  })
+
+  it('redacts secrets inside a JSON-string persistentStorage', () => {
+    const out: any = redactConfigSecrets({
+      persistentStorage: JSON.stringify({
+        type: 's3',
+        options: { endpoint: 'https://s3', accessKeyId: 'AK', secretAccessKey: 'SK' }
+      })
+    })
+    const parsed = JSON.parse(out.persistentStorage)
+    expect(parsed.options.accessKeyId).to.equal(HIDDEN)
+    expect(parsed.options.secretAccessKey).to.equal(HIDDEN)
+    expect(parsed.options.endpoint).to.equal('https://s3')
+  })
 })
