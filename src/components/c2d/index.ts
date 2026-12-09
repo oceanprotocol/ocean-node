@@ -1,6 +1,8 @@
 import { deleteKeysFromObject, sanitizeServiceFiles } from '../../utils/util.js'
 
 import { BaseFileObject, EncryptMethod } from '../../@types/fileObject.js'
+import { DDO, Service } from '@oceanprotocol/ddo-js'
+import { validateFilesStructure } from '../../utils/asset.js'
 import { CORE_LOGGER } from '../../utils/logging/common.js'
 import { errorSummary } from '../../utils/logging/redact.js'
 import { DBComputeJob } from '../../@types/index.js'
@@ -47,9 +49,32 @@ export function validateJobMetadataSize(metadata?: DBComputeJobMetadata): void {
   }
 }
 
+// Decrypts a node-encrypted files blob (a DDO service's `files`) and returns its first file
+// object. SECURITY: the node key decrypts every asset's files, so decrypting alone proves
+// nothing about entitlement. The decrypted payload MUST be bound to the DDO + service it is
+// being consumed under (`validateFilesStructure` on the embedded nftAddress/datatokenAddress),
+// exactly as the download path does — otherwise one asset's encrypted files could be replayed
+// into another asset and read via compute. Therefore:
+//   - `ddo` + `service` are REQUIRED; the decrypted payload is rejected unless it binds to them.
+//   - a caller that has no owning DDO/service (e.g. a raw, caller-supplied encrypted
+//     `fileObject`) cannot bind it and so is refused by design — such blobs must be published
+//     and referenced by documentId+serviceId, not handed in opaque.
 export async function decryptFilesObject(
-  serviceFiles: any
+  serviceFiles: any,
+  ddo?: DDO,
+  service?: Service
 ): Promise<BaseFileObject | null> {
+  // No binding context => we cannot prove the caller is entitled to this blob. Refuse rather
+  // than decrypt-and-serve (closes the raw-`fileObject` compute exfiltration vector). Checked
+  // before touching the node/key so it holds even with no decryption performed.
+  if (!ddo || !service) {
+    CORE_LOGGER.error(
+      'Refusing to decrypt a files object with no owning DDO/service to bind it to. ' +
+        'Datasets/algorithms must be referenced by documentId+serviceId (or a plaintext file object).'
+    )
+    return null
+  }
+
   const node = OceanNode.getInstance()
 
   try {
@@ -64,6 +89,17 @@ export async function decryptFilesObject(
     // 3. Convert the decrypted bytes back to a string
     const decryptedFilesString = Buffer.from(decryptedUrlBytes).toString()
     const decryptedFileArray = JSON.parse(decryptedFilesString)
+
+    // 4. Bind the decrypted files to the DDO/service being consumed. A blob whose embedded
+    // nftAddress/datatokenAddress do not match belongs to a DIFFERENT asset and must not be
+    // served here, even though the node key decrypted it successfully.
+    if (!validateFilesStructure(ddo, service, decryptedFileArray)) {
+      CORE_LOGGER.warn(
+        `Decrypted files object does not belong to DDO ${ddo.id} service ${service.id} ` +
+          '(nftAddress/datatokenAddress mismatch); refusing to use it.'
+      )
+      return null
+    }
 
     return decryptedFileArray.files[0]
   } catch (err) {

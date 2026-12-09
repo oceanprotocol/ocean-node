@@ -7689,18 +7689,23 @@ export class C2DEngineDocker extends C2DEngine {
             }
             storage = Storage.getStorageClass(asset.fileObject, config)
           } else {
-            CORE_LOGGER.debug(
-              `Job ${job.jobId} asset ${i}: file object seems to be encrypted, checking it`
+            // An encrypted, caller-supplied dataset file object has no owning DDO/service to
+            // bind it to, so it cannot be proven to belong to the caller. Refuse it: such a
+            // blob could be another asset's encrypted files replayed to exfiltrate its data.
+            // Datasets must be referenced by documentId+serviceId (handled below) so the
+            // decrypt can be bound to the asset. Fail the data provisioning explicitly.
+            CORE_LOGGER.warn(
+              `Job ${job.jobId} asset ${i}: refusing an encrypted raw dataset file object ` +
+                '(no owning DDO/service to bind it to). Reference the dataset by documentId+serviceId.'
             )
-            // get the encrypted bytes
-            let filesObject: any = await decryptFilesObject(asset.fileObject)
-            // persistent storage assets are bind-mounted during ConfiguringVolumes;
-            // skip download here even if the resolved object wasn't written back
-            if (isPersistentStorageType(filesObject?.type)) {
-              continue
+            appendFileSync(
+              configLogPath,
+              'Refused an encrypted raw dataset file object (reference it by documentId+serviceId).\n'
+            )
+            return {
+              status: C2DStatusNumber.DataProvisioningFailed,
+              statusText: C2DStatusText.DataProvisioningFailed
             }
-            filesObject = await this.addUserDataToFilesObject(filesObject, asset.userdata)
-            storage = Storage.getStorageClass(filesObject, config)
           }
 
           // we need the file info for the name (but could be something else here)
@@ -7735,8 +7740,13 @@ export class C2DEngineDocker extends C2DEngine {
             ).findAndFormatDdo(documentId)
             // 2. Get the service
             const service = DDOManager.getDDOClass(ddo).getService(serviceId) as Service
-            // 3. Decrypt the url
-            let decryptedFileObject = await decryptFilesObject(service.files)
+            // 3. Decrypt the url — bound to THIS ddo+service so a foreign/replayed files
+            // blob (one belonging to another asset) is refused, not served.
+            let decryptedFileObject = await decryptFilesObject(
+              service.files,
+              ddo,
+              service
+            )
             // persistent storage assets are bind-mounted during ConfiguringVolumes
             if (isPersistentStorageType(decryptedFileObject?.type)) {
               continue
@@ -8184,14 +8194,16 @@ export async function resolveComputeFileObject(
 ): Promise<BaseFileObject | null> {
   try {
     if (item.fileObject) {
-      // plaintext: type is directly available
+      // plaintext: type is directly available and usable as-is (the caller's own declared file)
       if ((item.fileObject as BaseFileObject).type) {
         return item.fileObject as BaseFileObject
       }
-      // encrypted: decrypt to reveal the type
+      // encrypted, caller-supplied blob with no owning DDO/service to bind it to: refused.
+      // decryptFilesObject rejects (returns null) when passed no ddo/service, so an attacker
+      // cannot hand in another asset's encrypted files as a raw fileObject and have it served.
       return await decryptFilesObject(item.fileObject)
     }
-    // no file object: try documentId + serviceId
+    // no file object: try documentId + serviceId (the only bindable path)
     const { documentId, serviceId } = item
     if (documentId && serviceId) {
       const ddo = await new FindDdoHandler(OceanNode.getInstance()).findAndFormatDdo(
@@ -8204,7 +8216,8 @@ export async function resolveComputeFileObject(
       if (!service) {
         return null
       }
-      return await decryptFilesObject(service.files)
+      // bound to this ddo+service: a blob belonging to another asset is refused.
+      return await decryptFilesObject(service.files, ddo, service)
     }
     return null
   } catch (e) {

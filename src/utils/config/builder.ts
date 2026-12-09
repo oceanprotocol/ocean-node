@@ -273,6 +273,99 @@ export function loadConfigFromFile(configPath?: string): OceanNodeConfig {
   return config
 }
 
+// Config fields that are secrets and must NEVER be returned by the admin config commands
+// (fetchConfig / pushConfig responses). Matched by exact key name at any depth, so nested
+// occurrences (keys.privateKey, dbConfig.password, ...) are all covered. Deliberately does
+// NOT include ambiguous names like "token" (a payment token is not a secret).
+const CONFIG_SECRET_KEYS = new Set([
+  'privateKey',
+  'jwtSecret',
+  'gcpKmsConfig',
+  'password',
+  'username',
+  // S3 persistent-storage credentials (schemas.ts persistentStorage options)
+  'accessKeyId',
+  'secretAccessKey',
+  // docker registry auth: base64(user:pass) (schemas.ts dockerRegistrysAuth.*.auth)
+  'auth',
+  // env vars the operator injects into every C2D container - may carry API keys/tokens under
+  // operator-chosen names, so the whole map is redacted (a key-name denylist can't see inside)
+  'passContainerEnvs'
+])
+// Keys whose value is a URL that may embed `user:pass@` credentials (dbConfig.url, rpc urls).
+// The userinfo is stripped; the host/port/path - useful, non-secret - is kept.
+const CONFIG_URL_KEYS = new Set(['url'])
+export const REDACTED_PLACEHOLDER = '[*** HIDDEN CONTENT ***]'
+
+// Removes any `user:pass@` userinfo from a URL string, leaving the rest intact. Returns the
+// input unchanged when it carries no credentials or cannot be parsed as a URL.
+function stripUrlUserinfo(value: string): string {
+  try {
+    const url = new URL(value)
+    if (url.username || url.password) {
+      url.username = ''
+      url.password = ''
+      return url.toString()
+    }
+    return value
+  } catch {
+    // not a standard URL (bare host:port, sqlite path, ...): drop a leading `//user:pass@`
+    return value.replace(/\/\/[^/@\s]+@/, '//')
+  }
+}
+
+/**
+ * True if `config` carries the redaction placeholder anywhere (any depth, incl. arrays). A
+ * client that fetched a config (secrets redacted) and pushed it back unchanged would otherwise
+ * shallow-merge those placeholders over the real secrets - blanking DB credentials and turning
+ * jwtSecret into a publicly known literal. pushConfig rejects such a payload.
+ */
+export function configContainsRedactedPlaceholder(config: unknown): boolean {
+  if (config === REDACTED_PLACEHOLDER) return true
+  if (!config || typeof config !== 'object') return false
+  if (Array.isArray(config)) return config.some(configContainsRedactedPlaceholder)
+  return Object.values(config as Record<string, unknown>).some(
+    configContainsRedactedPlaceholder
+  )
+}
+
+/**
+ * Deep-clones a config and replaces every secret-valued field (by key name, at any depth)
+ * with a placeholder, and drops any `over` copy of the raw key. Use this before returning a
+ * config from an admin command: a denylist-of-one (only `keys.privateKey`) previously leaked
+ * `jwtSecret`, DB credentials and KMS config. Fails safe for new nestings of a known secret.
+ */
+export function redactConfigSecrets<T>(config: T): T {
+  if (!config || typeof config !== 'object') return config
+  const clone = structuredClone(config) as any
+  const walk = (node: any): void => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item)
+      return
+    }
+    for (const key of Object.keys(node)) {
+      if (CONFIG_SECRET_KEYS.has(key)) {
+        node[key] = REDACTED_PLACEHOLDER
+      } else if (CONFIG_URL_KEYS.has(key) && typeof node[key] === 'string') {
+        node[key] = stripUrlUserinfo(node[key])
+      } else {
+        walk(node[key])
+      }
+    }
+  }
+  walk(clone)
+  // Always surface keys.privateKey as redacted when a keys object is present, even if the
+  // source config did not carry it explicitly (the node's key usually comes from env/KMS, not
+  // the file): preserves the "a key exists, hidden" signal clients rely on.
+  if (clone.keys && typeof clone.keys === 'object') {
+    clone.keys.privateKey = REDACTED_PLACEHOLDER
+  }
+  // the file/response can hold an `over` copy of the raw private key echoed back by a client
+  delete clone.over
+  return clone as T
+}
+
 export function buildMergedConfig(): OceanNodeConfig {
   const baseConfig = loadConfigFromFile()
   const privateKey = process.env.PRIVATE_KEY

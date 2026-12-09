@@ -10,7 +10,11 @@ import { CORE_LOGGER } from '../../../utils/logging/common.js'
 import { ReadableString } from '../../P2P/handleProtocolCommands.js'
 import { getConfiguration, getConfigFilePath } from '../../../utils/config/index.js'
 import { OceanNodeConfigSchema } from '../../../utils/config/schemas.js'
-import { assertNoOverlappingServiceHostPortRanges } from '../../../utils/config/builder.js'
+import {
+  assertNoOverlappingServiceHostPortRanges,
+  configContainsRedactedPlaceholder,
+  redactConfigSecrets
+} from '../../../utils/config/builder.js'
 import fs from 'fs'
 
 export class PushConfigHandler extends AdminCommandHandler {
@@ -22,6 +26,16 @@ export class PushConfigHandler extends AdminCommandHandler {
 
     if (!command.config || typeof command.config !== 'object') {
       return buildInvalidRequestMessage('Config must be a valid object')
+    }
+
+    // Reject a config that still carries redaction placeholders: it is almost certainly a
+    // fetchConfig response echoed back unchanged, and shallow-merging it would overwrite the
+    // real secrets (jwtSecret, DB credentials, S3/registry auth) with a publicly known literal.
+    if (configContainsRedactedPlaceholder(command.config)) {
+      return buildInvalidRequestMessage(
+        'Config contains redacted placeholder values; replace them with the real secrets or ' +
+          'omit those keys before pushing (a fetched config must not be pushed back unchanged).'
+      )
     }
 
     // Pre-validate the config fields using Zod schema
@@ -85,8 +99,10 @@ export class PushConfigHandler extends AdminCommandHandler {
       this.getOceanNode().setConfig(newConfig)
       await this.getOceanNode().addC2DEngines()
 
-      const responseConfig = structuredClone(newConfig)
-      responseConfig.keys.privateKey = '[*** HIDDEN CONTENT ***]'
+      // Redact ALL secrets from the echoed-back config, not just privateKey. The reloaded
+      // config carries env-sourced secrets too (jwtSecret, DB credentials), so a one-field
+      // denylist would leak them in the response.
+      const responseConfig = redactConfigSecrets(newConfig)
       CORE_LOGGER.info(`Admin pushed config: saved to ${configPath} and reloaded`)
       CORE_LOGGER.debug(`Pushed config keys: ${Object.keys(task.config).join(', ')}`)
 

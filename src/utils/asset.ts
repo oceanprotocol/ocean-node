@@ -13,6 +13,35 @@ import { HeadersObject } from '../@types/fileObject.js'
 import { fetchHeadersTimeout } from './http.js'
 
 /**
+ * Binds a decrypted files object to the DDO/service it is being consumed under. The
+ * decrypted payload carries the `nftAddress` + `datatokenAddress` it was published with
+ * (inside the ECIES ciphertext, so an attacker cannot alter them); this rejects any blob
+ * whose addresses do not match the DDO + service actually being accessed. It is the single
+ * defence against replaying one asset's encrypted files into another asset (download AND
+ * compute). Fails closed: a missing identifier on either side is a non-match, never a pass.
+ */
+export function validateFilesStructure(
+  ddo: DDO,
+  service: Service,
+  decryptedFileObject: any
+): boolean {
+  const decNft = decryptedFileObject?.nftAddress?.toLowerCase()
+  const decDatatoken = decryptedFileObject?.datatokenAddress?.toLowerCase()
+  const ddoNft = ddo?.nftAddress?.toLowerCase()
+  const serviceDatatoken = service?.datatokenAddress?.toLowerCase()
+  // Reject when ANY binding identifier is absent: a decrypted blob without binding fields,
+  // or a malformed DDO/service, must never be treated as a match (closes the
+  // `undefined === undefined` gap that optional chaining alone would allow).
+  if (!decNft || !decDatatoken || !ddoNft || !serviceDatatoken) {
+    return false
+  }
+  if (decNft !== ddoNft || decDatatoken !== serviceDatatoken) {
+    return false
+  }
+  return true
+}
+
+/**
  * undici wraps connector failures as TypeError('fetch failed', { cause }); walk the chain
  * and return a plain Error with the SSRF guard's message when that is what failed.
  */

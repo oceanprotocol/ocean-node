@@ -1,0 +1,149 @@
+import { expect } from 'chai'
+import {
+  redactConfigSecrets,
+  configContainsRedactedPlaceholder,
+  REDACTED_PLACEHOLDER
+} from '../../utils/config/builder.js'
+
+const HIDDEN = '[*** HIDDEN CONTENT ***]'
+
+// Regression test for the admin-config secret-redaction fix: fetchConfig/pushConfig must not
+// return jwtSecret, DB credentials or KMS config — not only the private key.
+describe('redactConfigSecrets', () => {
+  function sampleConfig(): any {
+    return {
+      jwtSecret: 'super-secret-jwt',
+      rateLimit: 30,
+      keys: {
+        ethAddress: '0xabc',
+        privateKey: '0xdeadbeef',
+        gcpKmsConfig: { projectId: 'p', keyName: 'k' }
+      },
+      dbConfig: {
+        dbType: 'postgresql',
+        url: 'postgres://dbuser:dbpass@host:5432/ocean',
+        username: 'dbuser',
+        password: 'dbpass'
+      },
+      persistentStorage: {
+        type: 's3',
+        options: {
+          endpoint: 'https://s3.example.com',
+          objectKey: 'bucket/path',
+          accessKeyId: 'AKIAEXAMPLE',
+          secretAccessKey: 's3-secret'
+        }
+      },
+      dockerRegistrysAuth: [
+        { registry: 'ghcr.io', auth: 'dXNlcjpwYXNz' } // base64 user:pass
+      ],
+      passContainerEnvs: { MY_API_KEY: 'super-secret-key', OTHER: 'also-secret' },
+      over: { privateKey: '0xdeadbeef' },
+      supportedNetworks: { '8996': { chainId: 8996, network: 'development' } }
+    }
+  }
+
+  it('redacts jwtSecret', () => {
+    expect(redactConfigSecrets(sampleConfig()).jwtSecret).to.equal(HIDDEN)
+  })
+
+  it('redacts the private key and the KMS config', () => {
+    const out = redactConfigSecrets(sampleConfig())
+    expect(out.keys.privateKey).to.equal(HIDDEN)
+    expect(out.keys.gcpKmsConfig).to.equal(HIDDEN)
+    // non-secret key fields are preserved
+    expect(out.keys.ethAddress).to.equal('0xabc')
+  })
+
+  it('redacts DB credentials (password + username)', () => {
+    const out = redactConfigSecrets(sampleConfig())
+    expect(out.dbConfig.password).to.equal(HIDDEN)
+    expect(out.dbConfig.username).to.equal(HIDDEN)
+    // non-secret db fields are preserved
+    expect(out.dbConfig.dbType).to.equal('postgresql')
+  })
+
+  it('strips user:pass credentials embedded in dbConfig.url, keeping host/path', () => {
+    const out = redactConfigSecrets(sampleConfig())
+    expect(out.dbConfig.url).to.not.include('dbpass')
+    expect(out.dbConfig.url).to.not.include('dbuser')
+    expect(out.dbConfig.url).to.include('host:5432')
+  })
+
+  it('redacts S3 persistent-storage credentials but keeps endpoint/objectKey', () => {
+    const out = redactConfigSecrets(sampleConfig())
+    expect(out.persistentStorage.options.accessKeyId).to.equal(HIDDEN)
+    expect(out.persistentStorage.options.secretAccessKey).to.equal(HIDDEN)
+    expect(out.persistentStorage.options.endpoint).to.equal('https://s3.example.com')
+    expect(out.persistentStorage.options.objectKey).to.equal('bucket/path')
+  })
+
+  it('redacts docker registry auth (base64 user:pass)', () => {
+    const out = redactConfigSecrets(sampleConfig())
+    expect(out.dockerRegistrysAuth[0].auth).to.equal(HIDDEN)
+    expect(out.dockerRegistrysAuth[0].registry).to.equal('ghcr.io')
+  })
+
+  it('redacts the whole passContainerEnvs map (value-secrets under arbitrary keys)', () => {
+    const out = redactConfigSecrets(sampleConfig())
+    expect(out.passContainerEnvs).to.equal(HIDDEN)
+  })
+
+  it('drops the `over` copy of the key', () => {
+    expect(redactConfigSecrets(sampleConfig())).to.not.have.property('over')
+  })
+
+  it('does not mutate the source config', () => {
+    const src = sampleConfig()
+    redactConfigSecrets(src)
+    expect(src.jwtSecret).to.equal('super-secret-jwt')
+    expect(src.keys.privateKey).to.equal('0xdeadbeef')
+  })
+
+  it('keeps non-secret fields intact', () => {
+    const out = redactConfigSecrets(sampleConfig())
+    expect(out.rateLimit).to.equal(30)
+    expect(out.supportedNetworks['8996'].chainId).to.equal(8996)
+  })
+
+  it('surfaces a redacted privateKey even when the source keys object omits it', () => {
+    const out = redactConfigSecrets({ keys: {} } as any)
+    expect(out.keys.privateKey).to.equal(HIDDEN)
+  })
+
+  it('is a no-op on null / primitive input (does not throw on delete over)', () => {
+    expect(redactConfigSecrets(null as any)).to.equal(null)
+    expect(redactConfigSecrets(undefined as any)).to.equal(undefined)
+  })
+})
+
+describe('configContainsRedactedPlaceholder', () => {
+  it('detects the placeholder at the top level', () => {
+    expect(
+      configContainsRedactedPlaceholder({ jwtSecret: REDACTED_PLACEHOLDER })
+    ).to.equal(true)
+  })
+
+  it('detects the placeholder nested and inside arrays', () => {
+    expect(
+      configContainsRedactedPlaceholder({ keys: { privateKey: REDACTED_PLACEHOLDER } })
+    ).to.equal(true)
+    expect(
+      configContainsRedactedPlaceholder({ list: [{ auth: REDACTED_PLACEHOLDER }] })
+    ).to.equal(true)
+  })
+
+  it('is false for a config with only real values', () => {
+    expect(
+      configContainsRedactedPlaceholder({
+        jwtSecret: 'real',
+        dbConfig: { password: 'p' }
+      })
+    ).to.equal(false)
+  })
+
+  it('is false for null / primitive input', () => {
+    expect(configContainsRedactedPlaceholder(null)).to.equal(false)
+    expect(configContainsRedactedPlaceholder(42)).to.equal(false)
+  })
+})

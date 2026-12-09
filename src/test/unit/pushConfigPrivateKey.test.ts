@@ -164,6 +164,29 @@ describe('pushConfig / fetchConfig never return the private key', () => {
     expect(answer).to.not.have.property('over')
     expect(answer.keys.privateKey).to.equal(HIDDEN)
   })
+
+  it('pushConfig redacts jwtSecret (not only the private key) in its response', async () => {
+    const response = await new PushConfigHandler(node).handle({
+      ...signedCommand(PROTOCOL_COMMANDS.PUSH_CONFIG),
+      config: { rateLimit: 29 }
+    })
+    expect(response.status.httpStatus).to.equal(200)
+    const answer = JSON.parse(await streamToString(response.stream as Readable))
+    // jwtSecret is resolved (schema-required) and must come back redacted, never in the clear
+    expect(answer.jwtSecret).to.equal(HIDDEN)
+  })
+
+  it('pushConfig rejects a config that still carries redaction placeholders', async () => {
+    const before = fs.readFileSync(configPath, 'utf-8')
+    const response = await new PushConfigHandler(node).handle({
+      ...signedCommand(PROTOCOL_COMMANDS.PUSH_CONFIG),
+      config: { jwtSecret: HIDDEN }
+    })
+    expect(response.status.httpStatus).to.equal(400)
+    expect((response.status.error || '').toLowerCase()).to.include('placeholder')
+    // nothing was written: the real jwtSecret is not overwritten with the public literal
+    expect(fs.readFileSync(configPath, 'utf-8')).to.equal(before)
+  })
 })
 
 describe('pushConfig rejects runtime isEnterprise changes', () => {

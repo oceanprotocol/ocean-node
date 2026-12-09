@@ -26,7 +26,8 @@ import {
   getFilesObjectFromConfidentialEVM,
   isConfidentialChainDDO,
   isDataTokenTemplate4,
-  isERC20Template4Active
+  isERC20Template4Active,
+  validateFilesStructure
 } from '../../../utils/asset.js'
 import { EncryptMethod } from '../../../@types/fileObject.js'
 import {
@@ -374,6 +375,19 @@ export class CommonComputeHandler extends CommandHandler {
     const { policyServer } = options
     for (const elem of [task.algorithm, ...task.datasets]) {
       if (!('documentId' in elem) || !elem.documentId) {
+        // No published reference. A PLAINTEXT file object (type present) is the caller's own
+        // declared file and is fine; a rawcode algorithm has no file object here. But an
+        // ENCRYPTED file object has no owning DDO/service to bind it to, so it cannot be
+        // proven to belong to the caller — refuse it at submission (it could be another
+        // asset's encrypted files replayed to exfiltrate data via compute). Datasets must be
+        // referenced by documentId+serviceId instead.
+        const fileObject = (elem as { fileObject?: { type?: string } }).fileObject
+        if (fileObject && !fileObject.type) {
+          return buildComputeError(
+            400,
+            'Encrypted raw file objects are not allowed; reference the asset by documentId+serviceId.'
+          )
+        }
         continue
       }
       // Reuse the algorithm DDO already fetched (bind + checksums) instead of re-fetching.
@@ -491,13 +505,23 @@ export class CommonComputeHandler extends CommandHandler {
       let canDecrypt = false
       try {
         if (!confidentialEVM) {
-          await node
+          const decryptedBytes = await node
             .getKeyManager()
             .decrypt(
               Uint8Array.from(Buffer.from(sanitizeServiceFiles(service.files), 'hex')),
               EncryptMethod.ECIES
             )
-          canDecrypt = true
+          // Decrypting is not enough: bind the decrypted files to THIS ddo+service so a
+          // foreign/replayed files blob is rejected at submission (before any escrow lock),
+          // not only at runtime. Mirrors the download path's validateFilesStructure.
+          const decryptedFileData = JSON.parse(Buffer.from(decryptedBytes).toString())
+          canDecrypt = validateFilesStructure(ddo, service, decryptedFileData)
+          if (!canDecrypt) {
+            CORE_LOGGER.warn(
+              `Compute start: decrypted files for DDO ${elem.documentId} service ${service.id} ` +
+                'do not belong to that asset (nftAddress/datatokenAddress mismatch).'
+            )
+          }
         } else {
           // TODO 'Start compute on confidential EVM!'
           const signer = await blockchain.getSigner()
@@ -750,6 +774,14 @@ export class PaidComputeStartHandler extends CommonComputeHandler {
         return assetsResponse
       }
 
+      // Validate outputs BEFORE locking any funds. Doing it after escrow.createLock (as it
+      // used to) meant an invalid output/bucket returned early and left the consumer's lock
+      // stranded on-chain for a job that never starts. Free compute already validates here.
+      const outputResponse = await this.validateOutputs(task, node)
+      if (outputResponse) {
+        return outputResponse
+      }
+
       // let's lock the amount
       const prices = engine.getEnvPricesForToken(
         env,
@@ -872,10 +904,6 @@ export class PaidComputeStartHandler extends CommonComputeHandler {
         }
         return buildComputeError(400, e?.message || String(e))
       }
-      const isValidOutput = await this.validateOutputs(task, node)
-      if (isValidOutput) {
-        return isValidOutput
-      }
       try {
         const response = await engine.startComputeJob(
           task.datasets,
@@ -904,15 +932,15 @@ export class PaidComputeStartHandler extends CommonComputeHandler {
           task.encryptedDockerRegistryAuth,
           task.outputBucketId
         )
-        if (response?.length > 0) {
-          CORE_LOGGER.info(
-            `Compute job created: ${hash}-${jobId} env=${task.environment} owner=${task.consumerAddress} chain=${task.payment.chainId} lockTx=${agreementId}`
-          )
-        } else {
-          CORE_LOGGER.error(
-            `Compute job ${hash}-${jobId} was not created (engine returned no job); lock ${agreementId} remains on chain ${task.payment.chainId} for ${task.consumerAddress}`
-          )
+        if (!(response?.length > 0)) {
+          // The engine accepted the request but created no job. Throw into the catch below so
+          // the escrow lock is cancelled rather than left stranded on-chain, and the caller gets
+          // an error instead of a misleading 200 with an empty body.
+          throw new Error('compute engine returned no job')
         }
+        CORE_LOGGER.info(
+          `Compute job created: ${hash}-${jobId} env=${task.environment} owner=${task.consumerAddress} chain=${task.payment.chainId} lockTx=${agreementId}`
+        )
         this.emitJobStarted(hash, false)
 
         return {

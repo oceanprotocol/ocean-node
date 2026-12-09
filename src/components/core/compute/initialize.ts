@@ -10,7 +10,8 @@ import {
   getFilesObjectFromConfidentialEVM,
   isConfidentialChainDDO,
   isDataTokenTemplate4,
-  isERC20Template4Active
+  isERC20Template4Active,
+  validateFilesStructure
 } from '../../../utils/asset.js'
 import { ProviderFees } from '../utils/feesHandler.js'
 
@@ -277,6 +278,23 @@ export class ComputeInitializeHandler extends CommandHandler {
         return isValidOutput
       }
       for (const elem of [task.algorithm, ...task.datasets]) {
+        // An ENCRYPTED raw file object (no documentId, no plaintext `type`) has no owning
+        // DDO/service to bind it to, so it cannot be proven to belong to the caller. Reject it
+        // here - as startCompute's validateAssets does - instead of letting initialize succeed
+        // and only failing at job start (the blob can no longer be decrypted-and-served anyway).
+        if (!('documentId' in elem) || !elem.documentId) {
+          const rawFileObject = (elem as { fileObject?: { type?: string } }).fileObject
+          if (rawFileObject && !rawFileObject.type) {
+            return {
+              stream: null,
+              status: {
+                httpStatus: 400,
+                error:
+                  'Encrypted raw file objects are not allowed; reference the asset by documentId+serviceId.'
+              }
+            }
+          }
+        }
         // resolve encrypted / documentId+serviceId references so persistent-storage ACL
         // is validated here too (not only plaintext file objects)
         const resolvedFileObject =
@@ -516,7 +534,7 @@ export class ComputeInitializeHandler extends CommandHandler {
           let canDecrypt = false
           try {
             if (!confidentialEVM) {
-              await node
+              const decryptedBytes = await node
                 .getKeyManager()
                 .decrypt(
                   Uint8Array.from(
@@ -524,7 +542,10 @@ export class ComputeInitializeHandler extends CommandHandler {
                   ),
                   EncryptMethod.ECIES
                 )
-              canDecrypt = true
+              // Bind the decrypted files to THIS ddo+service: a blob belonging to a different
+              // asset must not count as decryptable here (mirrors download + startCompute).
+              const decryptedFileData = JSON.parse(Buffer.from(decryptedBytes).toString())
+              canDecrypt = validateFilesStructure(ddo, service, decryptedFileData)
             } else {
               // TODO 'Initialize compute on confidential EVM!
               const isTemplate4 = await isDataTokenTemplate4(
