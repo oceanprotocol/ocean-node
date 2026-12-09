@@ -36,7 +36,17 @@ function notFound(): any {
   return e
 }
 
+// The unit suite shares one process, so a prior test may have created the OceanNode singleton.
+// That would make serviceCacheNodeId() return a real peerId instead of the C2D cluster hash,
+// breaking the cases that assert the node id / node-instance label is 'node-hash'. Force the
+// singleton absent so the documented cluster-hash fallback is used deterministically regardless
+// of suite ordering. Scoped (not a root-level hook) so it never leaks into other test files.
+function stubOceanNodeAbsent() {
+  sinon.stub(OceanNode, 'getInstance').returns(undefined as any)
+}
+
 describe('service cache: naming, enabling, mount', () => {
+  beforeEach(stubOceanNodeAbsent)
   afterEach(() => sinon.restore())
 
   it('volume name uses the ocean-svc-cache- prefix', () => {
@@ -72,14 +82,12 @@ describe('service cache: naming, enabling, mount', () => {
   })
 
   it('node id falls back to the C2D cluster hash when OceanNode is unavailable', () => {
-    // A prior suite may have initialized the OceanNode singleton, so force it absent here to
-    // exercise the fallback deterministically → cluster hash.
-    sinon.stub(OceanNode, 'getInstance').returns(undefined as any)
     expect(makeEngine().serviceCacheNodeId()).to.equal('node-hash')
   })
 })
 
 describe('ensureServiceCacheVolume', () => {
+  beforeEach(stubOceanNodeAbsent)
   afterEach(() => sinon.restore())
 
   it('does nothing when the env opted out', async () => {
@@ -290,6 +298,7 @@ describe('removeServiceCacheVolume', () => {
 })
 
 describe('sweepOrphanedServiceCacheVolumes (shared-daemon safety)', () => {
+  beforeEach(stubOceanNodeAbsent)
   afterEach(() => sinon.restore())
 
   it('filters listVolumes by THIS node instance label and only reconciles its own volumes', async () => {
