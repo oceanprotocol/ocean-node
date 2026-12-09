@@ -339,9 +339,23 @@ function stripUrlUserinfo(value: string): string {
  * rejects such a payload.
  */
 export function configContainsRedactedPlaceholder(config: unknown): boolean {
-  // substring, not equality: the placeholder may sit inside a JSON-string field (e.g. a
-  // string-encoded dockerRegistrysAuth) echoed back from a fetchConfig response.
-  if (typeof config === 'string') return config.includes(REDACTED_PLACEHOLDER)
+  if (typeof config === 'string') {
+    // substring, not equality: the placeholder may sit inside a JSON-string field (e.g. a
+    // string-encoded dockerRegistrysAuth) echoed back from a fetchConfig response.
+    if (config.includes(REDACTED_PLACEHOLDER)) return true
+    // The raw substring test is defeated by JSON unicode escapes (e.g. "[..." for "[..."),
+    // which the schema decodes back to the placeholder before saving. Decode JSON-string values
+    // and re-check the structure so an escaped placeholder cannot slip past.
+    try {
+      const parsed = JSON.parse(config)
+      if (parsed && typeof parsed === 'object') {
+        return configContainsRedactedPlaceholder(parsed)
+      }
+    } catch {
+      // not JSON: the substring test above is the final word
+    }
+    return false
+  }
   if (!config || typeof config !== 'object') return false
   if (Array.isArray(config)) return config.some(configContainsRedactedPlaceholder)
   return Object.values(config as Record<string, unknown>).some(

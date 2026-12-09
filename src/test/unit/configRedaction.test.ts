@@ -172,6 +172,17 @@ describe('configContainsRedactedPlaceholder', () => {
       })
     ).to.equal(true)
   })
+
+  it('detects the placeholder hidden behind JSON unicode escapes (\\u005b for [)', () => {
+    // the raw string has no literal "[*** HIDDEN CONTENT ***]" — it is "[*** ...]" — yet
+    // JSON.parse decodes it back to the placeholder, so the check must decode before testing
+    const escaped = '{"ghcr.io":{"auth":"\\u005b*** HIDDEN CONTENT ***]"}}'
+    expect(escaped.includes(HIDDEN)).to.equal(false) // guard: raw substring genuinely absent
+    expect(JSON.parse(escaped)['ghcr.io'].auth).to.equal(HIDDEN) // guard: decodes to placeholder
+    expect(configContainsRedactedPlaceholder({ dockerRegistrysAuth: escaped })).to.equal(
+      true
+    )
+  })
 })
 
 describe('redactConfigSecrets - URLs and JSON-string fields', () => {
