@@ -388,6 +388,9 @@ describe('disk hard-cap: cache-volume cap form', () => {
       .stub(engine, 'createDockerVolume')
       .resolves({ created: true, quotaApplied: true })
     sinon.stub(engine, 'chmodServiceCacheVolume').resolves()
+    // label verification has its own coverage in serviceCacheVolume.test.ts; this case is about
+    // the DriverOpt / quotaApplied plumbing
+    sinon.stub(engine, 'cacheVolumeHasOwnLabels').returns(true)
     const job = {
       serviceId: 'svc-1',
       environment: 'env-1',
@@ -412,6 +415,7 @@ describe('disk hard-cap: cache-volume cap form', () => {
       .stub(engine, 'createDockerVolume')
       .resolves({ created: true, quotaApplied: false })
     sinon.stub(engine, 'chmodServiceCacheVolume').resolves()
+    sinon.stub(engine, 'cacheVolumeHasOwnLabels').returns(true)
     const job = { serviceId: 'svc-1', environment: 'env-1' } as ServiceJob
     await engine.ensureServiceCacheVolume(job, { features: {} }, undefined)
     expect(create.firstCall.args[0].DriverOpts).to.equal(undefined)

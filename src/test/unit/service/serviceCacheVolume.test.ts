@@ -36,6 +36,15 @@ function notFound(): any {
   return e
 }
 
+// A volume inspect result carrying THIS node's labels (serviceId + node-instance = 'node-hash'),
+// i.e. one the node-scoped sweep can reclaim. ensureServiceCacheVolume only mounts such a volume.
+function ownLabeledVolume(): any {
+  return {
+    Name: CACHE_NAME,
+    Labels: { 'ocean-service': 'svc-1', 'ocean-node-instance': 'node-hash' }
+  }
+}
+
 // The unit suite shares one process, so a prior test may have created the OceanNode singleton.
 // That would make serviceCacheNodeId() return a real peerId instead of the C2D cluster hash,
 // breaking the cases that assert the node id / node-instance label is 'node-hash'. Force the
@@ -103,10 +112,12 @@ describe('ensureServiceCacheVolume', () => {
   })
 
   it('first start: creates a volume labeled with service id AND node id, then chmods', async () => {
+    // 404 ⇒ create; then the post-create re-inspect returns our labeled volume.
+    const inspect = sinon.stub()
+    inspect.onFirstCall().rejects(notFound())
+    inspect.resolves(ownLabeledVolume())
     const engine = makeEngine({
-      docker: {
-        getVolume: sinon.stub().returns({ inspect: sinon.stub().rejects(notFound()) })
-      }
+      docker: { getVolume: sinon.stub().returns({ inspect }) }
     })
     const create = sinon
       .stub(engine, 'createDockerVolume')
@@ -124,7 +135,9 @@ describe('ensureServiceCacheVolume', () => {
   it('re-chmods on EVERY start even when the volume already exists (retries a failed chmod)', async () => {
     const engine = makeEngine({
       docker: {
-        getVolume: sinon.stub().returns({ inspect: sinon.stub().resolves({ Name: 'x' }) })
+        getVolume: sinon
+          .stub()
+          .returns({ inspect: sinon.stub().resolves(ownLabeledVolume()) })
       }
     })
     const create = sinon
@@ -134,6 +147,59 @@ describe('ensureServiceCacheVolume', () => {
     await engine.ensureServiceCacheVolume(makeJob(), { features: {} })
     expect(create.called).to.equal(false) // not re-created
     expect(chmod.calledOnce).to.equal(true) // but chmod still runs
+  })
+
+  it("an existing volume WITHOUT this node's labels is NOT mounted (unsweepable orphan)", async () => {
+    const engine = makeEngine({
+      docker: {
+        // exists, but unlabeled (e.g. auto-created by older code) ⇒ sweep can't reclaim it
+        getVolume: sinon.stub().returns({ inspect: sinon.stub().resolves({ Name: 'x' }) })
+      }
+    })
+    const create = sinon.stub(engine, 'createDockerVolume')
+    const chmod = sinon.stub(engine, 'chmodServiceCacheVolume').resolves()
+    sinon.stub(CORE_LOGGER, 'warn')
+    const res = await engine.ensureServiceCacheVolume(makeJob(), { features: {} })
+    expect(create.called).to.equal(false)
+    expect(chmod.called).to.equal(false)
+    expect(res.ready).to.equal(false)
+  })
+
+  it('an existing volume labeled for ANOTHER node is NOT mounted', async () => {
+    const engine = makeEngine({
+      docker: {
+        getVolume: sinon.stub().returns({
+          inspect: sinon.stub().resolves({
+            Name: CACHE_NAME,
+            Labels: { 'ocean-service': 'svc-1', 'ocean-node-instance': 'other-node' }
+          })
+        })
+      }
+    })
+    const chmod = sinon.stub(engine, 'chmodServiceCacheVolume').resolves()
+    sinon.stub(CORE_LOGGER, 'warn')
+    const res = await engine.ensureServiceCacheVolume(makeJob(), { features: {} })
+    expect(chmod.called).to.equal(false)
+    expect(res.ready).to.equal(false)
+  })
+
+  it('a volume that reports no labels after creation is NOT mounted (shared-daemon reuse race)', async () => {
+    // 404 ⇒ create returns created:true, but the re-inspect shows an UNLABELED volume (Docker
+    // returned a pre-existing same-named volume without applying our label spec).
+    const inspect = sinon.stub()
+    inspect.onFirstCall().rejects(notFound())
+    inspect.resolves({ Name: CACHE_NAME, Labels: {} })
+    const engine = makeEngine({
+      docker: { getVolume: sinon.stub().returns({ inspect }) }
+    })
+    sinon
+      .stub(engine, 'createDockerVolume')
+      .resolves({ created: true, quotaApplied: false })
+    const chmod = sinon.stub(engine, 'chmodServiceCacheVolume').resolves()
+    sinon.stub(CORE_LOGGER, 'warn')
+    const res = await engine.ensureServiceCacheVolume(makeJob(), { features: {} })
+    expect(chmod.called).to.equal(false)
+    expect(res.ready).to.equal(false)
   })
 
   it('create failure is non-fatal and skips chmod (no unlabeled volume via chmod)', async () => {
@@ -600,6 +666,9 @@ describe('restart cache behaviour (auto-wipe only on disk-quota)', () => {
       .stub(engine, 'createDockerVolume')
       .resolves({ created: true, quotaApplied: false })
     sinon.stub(engine, 'chmodServiceCacheVolume').resolves()
+    // Label verification is covered in the ensureServiceCacheVolume describe; here treat the
+    // volume as owned so these cases stay about wipe / re-attach / hard-cap mount behaviour.
+    sinon.stub(engine, 'cacheVolumeHasOwnLabels').returns(true)
     sinon.stub(engine, 'logServiceDockerState').resolves()
     sinon.stub(engine, 'captureFinalServiceSnapshot').resolves()
     sinon.stub(engine, 'saveServiceLogs').resolves()

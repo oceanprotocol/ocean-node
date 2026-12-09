@@ -5209,9 +5209,9 @@ export class C2DEngineDocker extends C2DEngine {
   ): Promise<{ quotaApplied: boolean; ready: boolean }> {
     if (!this.serviceCacheEnabled(env)) return { quotaApplied: false, ready: false }
     const name = this.serviceCacheVolumeName(job.serviceId)
-    let exists = true
+    let info: any = null
     try {
-      await this.docker.getVolume(name).inspect()
+      info = await this.docker.getVolume(name).inspect()
     } catch (e: any) {
       if (e?.statusCode !== 404) {
         // Inspect failed for a non-404 reason: we cannot confirm a labeled volume, so do NOT
@@ -5223,10 +5223,10 @@ export class C2DEngineDocker extends C2DEngine {
         )
         return { quotaApplied: false, ready: false }
       }
-      exists = false
+      info = null // 404 ⇒ absent
     }
     let quotaApplied = false
-    if (!exists) {
+    if (!info) {
       const spec: VolumeCreateOptions = {
         Name: name,
         Labels: {
@@ -5246,12 +5246,39 @@ export class C2DEngineDocker extends C2DEngine {
         return { quotaApplied: false, ready: false }
       }
       quotaApplied = applied
+      // Re-inspect the created volume: `docker volume create` on a pre-existing name (a
+      // shared-daemon race between our 404 and this create) returns that volume WITHOUT applying
+      // our label spec, so we must confirm the labels rather than trust `created`.
+      try {
+        info = await this.docker.getVolume(name).inspect()
+      } catch {
+        info = null
+      }
     } else {
       // Existing volume: its quota was fixed at creation and is recorded on the prior flag.
       quotaApplied = !!job.diskHardCapped
     }
+    // Mount only a volume that carries THIS node's labels. An unlabeled or foreign-node volume
+    // (left by older code, or owned by another node on a shared daemon) is NOT reclaimable by
+    // this node's label-scoped sweep, so mounting it would leak after the service expires.
+    if (!this.cacheVolumeHasOwnLabels(info, job.serviceId)) {
+      CORE_LOGGER.warn(
+        `service ${job.serviceId}: cache volume ${name} is missing this node's labels — starting without the persistent cache (would not be reclaimable by the sweep)`
+      )
+      return { quotaApplied: false, ready: false }
+    }
     await this.chmodServiceCacheVolume(job, name)
     return { quotaApplied, ready: true }
+  }
+
+  // A cache volume is "ours" (and so reclaimable by the node-scoped sweep, which filters on
+  // SERVICE_CACHE_NODE_LABEL) only when it carries BOTH this service's id and this node's id.
+  private cacheVolumeHasOwnLabels(info: any, serviceId: string): boolean {
+    const labels = info?.Labels ?? {}
+    return (
+      labels[SERVICE_CACHE_VOLUME_LABEL] === serviceId &&
+      labels[SERVICE_CACHE_NODE_LABEL] === this.serviceCacheNodeId()
+    )
   }
 
   // chmod 777 the cache volume via a short-lived one-shot container. A named volume's

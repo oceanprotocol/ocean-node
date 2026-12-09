@@ -199,16 +199,17 @@ mount -o prjquota /dev/sdX /var/lib/docker
        echo QUOTA_ENFORCED
      else
        echo NOT_ENFORCED
-     fi'
+     fi
+     exit "$rc"'   # preserve dd'\''s exit status: a blocked write MUST exit non-zero
    docker volume rm quota-test
    ```
 
-   Quotas enforce only when you see **both** `CONTROL_OK` (control succeeded) **and**
-   `QUOTA_ENFORCED` (the capped write failed non-zero *with* a `No space left on device` /
-   `Disk quota exceeded` message). `NOT_ENFORCED` means the capped write either succeeded (no
-   quota) or failed for some other reason — in both cases the node uses the sampling monitor. If
-   the **control** write also fails, the host is simply low on free space, which is not quota
-   enforcement.
+   Quotas enforce only when the capped `docker run` **exits non-zero** AND prints `QUOTA_ENFORCED`
+   (the write failed *with* a `No space left on device` / `Disk quota exceeded` message) — check
+   `echo $?` after it. A **zero** exit means the 20 MB write *succeeded*, so there is no quota.
+   `NOT_ENFORCED` with a non-zero exit means the write failed for some other reason (permissions,
+   I/O) — still not quota enforcement. Either way the node uses the sampling monitor. And if the
+   **control** write (above) also fails, the host is simply low on free space, not quota-capped.
 
 If neither is in place, no action is required: the node runs the sampling monitor and enforces
 `disk` exactly as it always has.
