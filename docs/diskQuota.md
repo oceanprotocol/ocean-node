@@ -77,10 +77,11 @@ the next probe.
 ## Mid-uptime changes (periodic re-probe)
 
 The capability is **re-probed periodically** (on the C2D cleanup cron) and the result re-read by
-the monitors on every tick. So if the host loses project quotas, or you set `DISK_HARD_CAP=false`
-while jobs are running, the sampling monitor **resumes immediately** for already-running jobs
-(their persisted `diskHardCapped` flag is only honoured while the capability is currently active).
-A transient boot-time probe failure is likewise retried without a node restart.
+the monitors on every tick. So if the **host** loses project quotas, the sampling monitor
+**resumes immediately** for already-running jobs (their persisted `diskHardCapped` flag is only
+honoured while the capability is currently active). A transient boot-time probe failure is
+likewise retried without a node restart. (The `DISK_HARD_CAP` escape hatch is **not** picked up
+this way — it is read once at startup; see [Operator escape hatch](#operator-escape-hatch).)
 
 ## Metrics while hard-capped
 
@@ -187,17 +188,27 @@ mount -o prjquota /dev/sdX /var/lib/docker
      sh -c 'dd if=/dev/zero of=/t/f bs=1M count=20 && echo CONTROL_OK'
    docker volume rm quota-control
 
-   # test: 10 MB-capped volume — the same 20 MB write MUST be blocked
+   # test: 10 MB-capped volume — the same 20 MB write MUST fail with a QUOTA error.
+   # We require BOTH a non-zero exit AND a quota-specific message, so an unrelated failure
+   # (permissions, I/O error) is NOT mistaken for — or masked as — quota enforcement.
    docker volume create -o size=10m quota-test
-   docker run --rm -v quota-test:/t busybox \
-     sh -c 'dd if=/dev/zero of=/t/f bs=1M count=20 || echo CAPPED'
+   docker run --rm -v quota-test:/t busybox sh -c '
+     out=$(dd if=/dev/zero of=/t/f bs=1M count=20 2>&1); rc=$?
+     echo "$out"
+     if [ "$rc" -ne 0 ] && echo "$out" | grep -qiE "no space left on device|disk quota exceeded"; then
+       echo QUOTA_ENFORCED
+     else
+       echo NOT_ENFORCED
+     fi'
    docker volume rm quota-test
    ```
 
    Quotas enforce only when you see **both** `CONTROL_OK` (control succeeded) **and**
-   `No space left on device` / `CAPPED` (capped blocked). If the capped 20 MB write *succeeds*,
-   the quota is **not** being enforced. If the **control** write *also* fails, the host is simply
-   low on free space — that is not quota enforcement; the node will use the sampling monitor.
+   `QUOTA_ENFORCED` (the capped write failed non-zero *with* a `No space left on device` /
+   `Disk quota exceeded` message). `NOT_ENFORCED` means the capped write either succeeded (no
+   quota) or failed for some other reason — in both cases the node uses the sampling monitor. If
+   the **control** write also fails, the host is simply low on free space, which is not quota
+   enforcement.
 
 If neither is in place, no action is required: the node runs the sampling monitor and enforces
 `disk` exactly as it always has.

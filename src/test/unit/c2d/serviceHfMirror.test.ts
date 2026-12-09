@@ -514,6 +514,11 @@ describe('Service HF mirror: service start and restart containers', () => {
       decrypt: sinon.stub().resolves(Buffer.from(JSON.stringify(userEnv)))
     }
     engine.pullImageRef = sinon.stub().resolves()
+    // Cache volume is exercised in its own suites; here just report a ready (labeled) volume so
+    // the container mounts it, without the real chmod consuming a createContainer call.
+    engine.ensureServiceCacheVolume = sinon
+      .stub()
+      .resolves({ quotaApplied: false, ready: true })
     engine.serviceLockHolderId = 'test-holder'
     engine.cpuAllocations = new Map()
     engine.serviceOpsInFlight = new Set()

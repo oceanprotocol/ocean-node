@@ -809,11 +809,13 @@ Docker daemon at startup. Full setup and verification live in
 The node confirms real enforcement with a **probe** (a small write under a tiny cap must
 succeed, then a write past it must be blocked with ENOSPC/EDQUOT) rather than trusting that a
 size option was accepted — so a daemon that accepts but ignores the option is correctly treated
-as unsupported and keeps the monitor (fail-safe). It is re-probed periodically, so a host that
-gains/loses quotas (or a toggled escape hatch) is reflected without a restart. The resolved mode
-is logged (`[disk] … hard-cap ENABLED/DISABLED …`).
+as unsupported and keeps the monitor (fail-safe). It is re-probed periodically, so a change in
+the **host's** capability (project quotas gained or lost) is reflected without a restart. The
+resolved mode is logged (`[disk] … hard-cap ENABLED/DISABLED …`).
 
-Operators can force monitor-only mode with `DISK_HARD_CAP=false` (see [env.md](env.md)). To
+Operators can force monitor-only mode with `DISK_HARD_CAP=false` (see [env.md](env.md)). That
+variable is read from the process environment at startup, so changing it requires restarting the
+node — the periodic re-probe reacts to host capability changes, not to an edited env var. To
 enable host quotas so hard-cap activates, follow [diskQuota.md](diskQuota.md).
 
 ---

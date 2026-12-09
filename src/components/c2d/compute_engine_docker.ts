@@ -5197,24 +5197,31 @@ export class C2DEngineDocker extends C2DEngine {
   // truthfully. When quotaGb > 0 a newly created volume is given a size DriverOpt; an EXISTING
   // volume cannot be re-quota'd (volume opts are immutable), so its cap state is taken from the
   // persisted job.diskHardCapped (the outcome recorded when it was first created).
+  // `ready` tells the caller whether a LABELED cache volume now exists and may be mounted. When
+  // false the caller must NOT mount the cache: attaching a name Docker does not know would make
+  // Docker auto-create an UNLABELED volume, which the node-scoped sweep (shared-daemon safety)
+  // can never reclaim — a leak after the service expires. Starting without the (best-effort)
+  // persistent cache is the safe degradation; the workload just writes to the container root.
   private async ensureServiceCacheVolume(
     job: ServiceJob,
     env?: ComputeEnvironment,
     quotaGb?: number
-  ): Promise<{ quotaApplied: boolean }> {
-    if (!this.serviceCacheEnabled(env)) return { quotaApplied: false }
+  ): Promise<{ quotaApplied: boolean; ready: boolean }> {
+    if (!this.serviceCacheEnabled(env)) return { quotaApplied: false, ready: false }
     const name = this.serviceCacheVolumeName(job.serviceId)
     let exists = true
     try {
       await this.docker.getVolume(name).inspect()
     } catch (e: any) {
       if (e?.statusCode !== 404) {
+        // Inspect failed for a non-404 reason: we cannot confirm a labeled volume, so do NOT
+        // mount (avoid adopting / auto-creating an unsweeepable volume).
         CORE_LOGGER.warn(
           `service ${job.serviceId}: could not inspect cache volume ${name}: ${
             e?.message ?? e
-          } — the container will attach it as-is`
+          } — starting without the persistent cache`
         )
-        return { quotaApplied: false }
+        return { quotaApplied: false, ready: false }
       }
       exists = false
     }
@@ -5230,13 +5237,13 @@ export class C2DEngineDocker extends C2DEngine {
       if (quotaGb && quotaGb > 0) spec.DriverOpts = diskQuotaDriverOpts(quotaGb)
       const { created, quotaApplied: applied } = await this.createDockerVolume(spec, true)
       if (!created) {
-        // Do NOT fall through to chmod: that would auto-create an UNLABELED volume, which the
-        // sweep (label-scoped for shared-daemon safety) could never reclaim. Docker still
-        // auto-creates it (unlabeled, unchmod'ed) on container run; a root workload is fine.
+        // Could not create the LABELED volume. Report not-ready so the caller skips the mount:
+        // mounting the name would have Docker auto-create an UNLABELED volume the sweep cannot
+        // reclaim. The service starts without the persistent cache (a root workload is fine).
         CORE_LOGGER.warn(
-          `service ${job.serviceId}: could not create cache volume ${name} — Docker will auto-create it on run (unlabeled, unchmod'ed)`
+          `service ${job.serviceId}: could not create cache volume ${name} — starting without the persistent cache (not mounting an unlabeled volume)`
         )
-        return { quotaApplied: false }
+        return { quotaApplied: false, ready: false }
       }
       quotaApplied = applied
     } else {
@@ -5244,7 +5251,7 @@ export class C2DEngineDocker extends C2DEngine {
       quotaApplied = !!job.diskHardCapped
     }
     await this.chmodServiceCacheVolume(job, name)
-    return { quotaApplied }
+    return { quotaApplied, ready: true }
   }
 
   // chmod 777 the cache volume via a short-lived one-shot container. A named volume's
@@ -6160,12 +6167,15 @@ export class C2DEngineDocker extends C2DEngine {
         this.serviceCacheEnabled(cacheEnv) &&
         diskGb > 0 &&
         (await this.imageHasOnlyCappedVolumes(job.containerImage, [SERVICE_CACHE_PATH]))
-      const { quotaApplied: cacheQuotaApplied } = await this.ensureServiceCacheVolume(
-        job,
-        cacheEnv,
-        wantHardCap ? diskGb : undefined
-      )
-      const cacheMounts = this.serviceCacheMount(job, cacheEnv)
+      const { quotaApplied: cacheQuotaApplied, ready: cacheReady } =
+        await this.ensureServiceCacheVolume(
+          job,
+          cacheEnv,
+          wantHardCap ? diskGb : undefined
+        )
+      // Only mount when a LABELED volume is ready — otherwise Docker would auto-create an
+      // unlabeled, unsweepable one (see ensureServiceCacheVolume).
+      const cacheMounts = cacheReady ? this.serviceCacheMount(job, cacheEnv) : []
       const hfPlan = await this.serviceHfPlan(job.containerImage, env, serviceId)
       const build = (spec: ServiceHfContainerSpec): ContainerCreateOptions => ({
         Image: job.containerImage,
@@ -8134,12 +8144,15 @@ export class C2DEngineDocker extends C2DEngine {
         this.serviceCacheEnabled(cacheEnv) &&
         diskGb > 0 &&
         (await this.imageHasOnlyCappedVolumes(effContainerImage, [SERVICE_CACHE_PATH]))
-      const { quotaApplied: cacheQuotaApplied } = await this.ensureServiceCacheVolume(
-        job,
-        cacheEnv,
-        wantHardCap ? diskGb : undefined
-      )
-      const cacheMounts = this.serviceCacheMount(job, cacheEnv)
+      const { quotaApplied: cacheQuotaApplied, ready: cacheReady } =
+        await this.ensureServiceCacheVolume(
+          job,
+          cacheEnv,
+          wantHardCap ? diskGb : undefined
+        )
+      // Only mount when a LABELED volume is ready — otherwise Docker would auto-create an
+      // unlabeled, unsweepable one (see ensureServiceCacheVolume).
+      const cacheMounts = cacheReady ? this.serviceCacheMount(job, cacheEnv) : []
       const hfPlan = await this.serviceHfPlan(effContainerImage, env, serviceId)
       const build = (spec: ServiceHfContainerSpec): ContainerCreateOptions => ({
         Image: effContainerImage,

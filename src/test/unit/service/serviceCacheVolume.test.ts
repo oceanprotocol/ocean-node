@@ -112,12 +112,13 @@ describe('ensureServiceCacheVolume', () => {
       .stub(engine, 'createDockerVolume')
       .resolves({ created: true, quotaApplied: false })
     const chmod = sinon.stub(engine, 'chmodServiceCacheVolume').resolves()
-    await engine.ensureServiceCacheVolume(makeJob(), { features: {} })
+    const res = await engine.ensureServiceCacheVolume(makeJob(), { features: {} })
     expect(create.firstCall.args[0]).to.deep.equal({
       Name: CACHE_NAME,
       Labels: { 'ocean-service': 'svc-1', 'ocean-node-instance': 'node-hash' }
     })
     expect(chmod.calledOnceWith(sinon.match.any, CACHE_NAME)).to.equal(true)
+    expect(res.ready).to.equal(true) // labeled volume exists ⇒ caller may mount it
   })
 
   it('re-chmods on EVERY start even when the volume already exists (retries a failed chmod)', async () => {
@@ -146,8 +147,11 @@ describe('ensureServiceCacheVolume', () => {
       .resolves({ created: false, quotaApplied: false })
     const chmod = sinon.stub(engine, 'chmodServiceCacheVolume').resolves()
     sinon.stub(CORE_LOGGER, 'warn')
-    await engine.ensureServiceCacheVolume(makeJob(), { features: {} })
+    const res = await engine.ensureServiceCacheVolume(makeJob(), { features: {} })
     expect(chmod.called).to.equal(false)
+    // not ready ⇒ the caller must NOT mount it (else Docker auto-creates an unlabeled,
+    // unsweepable volume that leaks after expiry)
+    expect(res.ready).to.equal(false)
   })
 
   it('a non-404 inspect error aborts without creating/chmod', async () => {
@@ -780,6 +784,21 @@ describe('restart cache behaviour (auto-wipe only on disk-quota)', () => {
     await engine.restartService('svc-1', OWNER) // no wipeCache arg
     await drain(engine)
     expect(remove.called).to.equal(false)
+  })
+
+  it('cache volume create failure ⇒ the new container mounts NO cache (no unlabeled auto-create)', async () => {
+    const job = baseJob({ status: ServiceStatusNumber.Stopped, containerId: '' })
+    const engine = makeRestartEngine(job)
+    sinon.stub(CORE_LOGGER, 'warn')
+    // explicit, labeled create fails ⇒ ensureServiceCacheVolume reports not-ready
+    ;(engine.createDockerVolume as sinon.SinonStub).resolves({
+      created: false,
+      quotaApplied: false
+    })
+    await engine.restartService('svc-1', OWNER)
+    await drain(engine)
+    const mounts = engine.docker.createContainer.firstCall.args[0].HostConfig.Mounts
+    expect(mounts.some((m: any) => m.Source === CACHE_NAME)).to.equal(false)
   })
 
   it('serviceCache disabled ⇒ monitor-only: no root StorageOpt even with hard-cap active', async () => {
