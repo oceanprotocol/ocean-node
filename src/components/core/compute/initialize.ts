@@ -278,23 +278,6 @@ export class ComputeInitializeHandler extends CommandHandler {
         return isValidOutput
       }
       for (const elem of [task.algorithm, ...task.datasets]) {
-        // An ENCRYPTED raw file object (no documentId, no plaintext `type`) has no owning
-        // DDO/service to bind it to, so it cannot be proven to belong to the caller. Reject it
-        // here - as startCompute's validateAssets does - instead of letting initialize succeed
-        // and only failing at job start (the blob can no longer be decrypted-and-served anyway).
-        if (!('documentId' in elem) || !elem.documentId) {
-          const rawFileObject = (elem as { fileObject?: { type?: string } }).fileObject
-          if (rawFileObject && !rawFileObject.type) {
-            return {
-              stream: null,
-              status: {
-                httpStatus: 400,
-                error:
-                  'Encrypted raw file objects are not allowed; reference the asset by documentId+serviceId.'
-              }
-            }
-          }
-        }
         // resolve encrypted / documentId+serviceId references so persistent-storage ACL
         // is validated here too (not only plaintext file objects)
         const resolvedFileObject =

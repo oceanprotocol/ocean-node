@@ -7689,23 +7689,20 @@ export class C2DEngineDocker extends C2DEngine {
             }
             storage = Storage.getStorageClass(asset.fileObject, config)
           } else {
-            // An encrypted, caller-supplied dataset file object has no owning DDO/service to
-            // bind it to, so it cannot be proven to belong to the caller. Refuse it: such a
-            // blob could be another asset's encrypted files replayed to exfiltrate its data.
-            // Datasets must be referenced by documentId+serviceId (handled below) so the
-            // decrypt can be bound to the asset. Fail the data provisioning explicitly.
-            CORE_LOGGER.warn(
-              `Job ${job.jobId} asset ${i}: refusing an encrypted raw dataset file object ` +
-                '(no owning DDO/service to bind it to). Reference the dataset by documentId+serviceId.'
+            CORE_LOGGER.debug(
+              `Job ${job.jobId} asset ${i}: file object seems to be encrypted, checking it`
             )
-            appendFileSync(
-              configLogPath,
-              'Refused an encrypted raw dataset file object (reference it by documentId+serviceId).\n'
-            )
-            return {
-              status: C2DStatusNumber.DataProvisioningFailed,
-              statusText: C2DStatusText.DataProvisioningFailed
+            // Decrypt the caller-supplied encrypted file object. decryptFilesObject self-guards:
+            // a blob carrying asset identifiers (a replayed published asset's files) is refused
+            // and returns null — only a consumer's own file reference is served.
+            let filesObject: any = await decryptFilesObject(asset.fileObject)
+            // persistent storage assets are bind-mounted during ConfiguringVolumes;
+            // skip download here even if the resolved object wasn't written back
+            if (isPersistentStorageType(filesObject?.type)) {
+              continue
             }
+            filesObject = await this.addUserDataToFilesObject(filesObject, asset.userdata)
+            storage = Storage.getStorageClass(filesObject, config)
           }
 
           // we need the file info for the name (but could be something else here)
@@ -8198,9 +8195,9 @@ export async function resolveComputeFileObject(
       if ((item.fileObject as BaseFileObject).type) {
         return item.fileObject as BaseFileObject
       }
-      // encrypted, caller-supplied blob with no owning DDO/service to bind it to: refused.
-      // decryptFilesObject rejects (returns null) when passed no ddo/service, so an attacker
-      // cannot hand in another asset's encrypted files as a raw fileObject and have it served.
+      // encrypted, caller-supplied blob: decryptFilesObject self-guards - a replayed published
+      // asset's files (carrying nftAddress/datatokenAddress) returns null, while a consumer's
+      // own encrypted file reference is resolved.
       return await decryptFilesObject(item.fileObject)
     }
     // no file object: try documentId + serviceId (the only bindable path)

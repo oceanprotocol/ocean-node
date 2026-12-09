@@ -375,19 +375,10 @@ export class CommonComputeHandler extends CommandHandler {
     const { policyServer } = options
     for (const elem of [task.algorithm, ...task.datasets]) {
       if (!('documentId' in elem) || !elem.documentId) {
-        // No published reference. A PLAINTEXT file object (type present) is the caller's own
-        // declared file and is fine; a rawcode algorithm has no file object here. But an
-        // ENCRYPTED file object has no owning DDO/service to bind it to, so it cannot be
-        // proven to belong to the caller — refuse it at submission (it could be another
-        // asset's encrypted files replayed to exfiltrate data via compute). Datasets must be
-        // referenced by documentId+serviceId instead.
-        const fileObject = (elem as { fileObject?: { type?: string } }).fileObject
-        if (fileObject && !fileObject.type) {
-          return buildComputeError(
-            400,
-            'Encrypted raw file objects are not allowed; reference the asset by documentId+serviceId.'
-          )
-        }
+        // No published reference: a plaintext file object or a consumer's own encrypted
+        // fileObject. A replayed published-asset blob is refused at decrypt time
+        // (decryptFilesObject rejects a blob carrying nftAddress/datatokenAddress), so there is
+        // nothing to bind here.
         continue
       }
       // Reuse the algorithm DDO already fetched (bind + checksums) instead of re-fetching.

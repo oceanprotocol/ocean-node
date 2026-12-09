@@ -5,11 +5,11 @@ import { validateFilesStructure } from '../../utils/asset.js'
 import { decryptFilesObject } from '../../components/c2d/index.js'
 import { OceanNode } from '../../OceanNode.js'
 
-// Regression tests for the compute files-binding fix: a decrypted service `files` blob must
-// belong to the DDO + service it is being consumed under, and a blob with no owning
-// DDO/service (a raw, caller-supplied encrypted fileObject) must be refused outright.
-// These exercise the pure validateFilesStructure predicate and decryptFilesObject's guard;
-// the handler-level rejection paths are covered in computeFilesBindingHandlers.test.ts.
+// Regression tests for the compute files-binding fix. A decrypted service `files` blob consumed
+// by documentId+serviceId must belong to that DDO + service (bound path). A raw, caller-supplied
+// encrypted fileObject has no DDO to bind to: a consumer's own file reference is served, but a
+// replayed published-asset blob (one carrying nftAddress/datatokenAddress) is refused. These
+// exercise the pure validateFilesStructure predicate and decryptFilesObject's guard.
 
 const NFT = '0x60A5151266f6D9118e13aA658e2ab5a9109FC6B2'
 const DATATOKEN = '0x32b24528675172841d89BBA7504A930B049aBd30'
@@ -63,16 +63,7 @@ describe('validateFilesStructure (compute/download binding)', () => {
   })
 })
 
-describe('decryptFilesObject refuses blobs with no owning DDO/service', () => {
-  it('returns null when no ddo/service is supplied (raw encrypted fileObject vector)', async () => {
-    // No binding context: must refuse BEFORE any decryption, so this needs no node/key.
-    expect(await decryptFilesObject('0xdeadbeef')).to.equal(null)
-    expect(await decryptFilesObject('0xdeadbeef', ddo)).to.equal(null)
-    expect(await decryptFilesObject('0xdeadbeef', undefined, service)).to.equal(null)
-  })
-})
-
-describe('decryptFilesObject binds the decrypted payload to the DDO/service', () => {
+describe('decryptFilesObject entitlement guard', () => {
   // Stub the node key manager so decrypt returns a chosen plaintext payload without crypto/network.
   function stubDecryptReturning(payload: unknown): void {
     const bytes = Uint8Array.from(Buffer.from(JSON.stringify(payload)))
@@ -83,7 +74,8 @@ describe('decryptFilesObject binds the decrypted payload to the DDO/service', ()
 
   afterEach(() => sinon.restore())
 
-  it('returns files[0] when the decrypted blob matches the DDO + service', async () => {
+  // --- bound path (documentId + serviceId) ---
+  it('bound: returns files[0] when the decrypted blob matches the DDO + service', async () => {
     stubDecryptReturning({
       nftAddress: '0x60A5151266f6D9118e13aA658e2ab5a9109FC6B2',
       datatokenAddress: '0x32b24528675172841d89BBA7504A930B049aBd30',
@@ -93,12 +85,34 @@ describe('decryptFilesObject binds the decrypted payload to the DDO/service', ()
     expect(result).to.deep.equal({ url: 'https://data/file1', type: 'url' })
   })
 
-  it('returns null when the decrypted blob belongs to another asset (foreign nftAddress)', async () => {
+  it('bound: returns null when the decrypted blob belongs to another asset', async () => {
     stubDecryptReturning({
       nftAddress: '0x3b7aE751aBA144e9A0ffc5A5C1D00bB4055A7bDc',
       datatokenAddress: '0x32b24528675172841d89BBA7504A930B049aBd30',
       files: [{ url: 'https://victim/file', type: 'url' }]
     })
     expect(await decryptFilesObject('0xdeadbeef', ddo, service)).to.equal(null)
+  })
+
+  // --- unbound path (raw, caller-supplied encrypted fileObject) ---
+  it("unbound: serves a consumer's own file object (no asset identifiers)", async () => {
+    stubDecryptReturning({
+      files: [{ type: 'nodePersistentStorage', bucketId: 'b1', fileName: 'f1' }]
+    })
+    const result = await decryptFilesObject('0xdeadbeef')
+    expect(result).to.deep.equal({
+      type: 'nodePersistentStorage',
+      bucketId: 'b1',
+      fileName: 'f1'
+    })
+  })
+
+  it('unbound: refuses a replayed published-asset blob (carries nftAddress)', async () => {
+    stubDecryptReturning({
+      nftAddress: '0x60A5151266f6D9118e13aA658e2ab5a9109FC6B2',
+      datatokenAddress: '0x32b24528675172841d89BBA7504A930B049aBd30',
+      files: [{ url: 'https://victim/file', type: 'url' }]
+    })
+    expect(await decryptFilesObject('0xdeadbeef')).to.equal(null)
   })
 })
