@@ -7682,6 +7682,11 @@ export class C2DEngineDocker extends C2DEngine {
       // without this check it would break if no fileObject is present
       if (asset.fileObject) {
         try {
+          // The object storage/getStorageType must see: the plaintext one. For an encrypted
+          // caller-supplied fileObject this is the DECRYPTED object, not asset.fileObject (which
+          // carries no `type`, so getStorageType(asset.fileObject) would throw "Storage type is
+          // not provided" and fail an otherwise-legitimate non-persistent encrypted input).
+          let resolvedFileObject: any = asset.fileObject
           if (asset.fileObject.type) {
             if (isPersistentStorageType(asset.fileObject.type)) {
               // persistent storage is handled during ConfiguringVolumes via bind mounts
@@ -7703,11 +7708,12 @@ export class C2DEngineDocker extends C2DEngine {
             }
             filesObject = await this.addUserDataToFilesObject(filesObject, asset.userdata)
             storage = Storage.getStorageClass(filesObject, config)
+            resolvedFileObject = filesObject
           }
 
           // we need the file info for the name (but could be something else here)
           fileInfo = await storage.getFileInfo({
-            type: storage.getStorageType(asset.fileObject)
+            type: storage.getStorageType(resolvedFileObject)
           })
         } catch (e) {
           CORE_LOGGER.error(

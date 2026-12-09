@@ -164,6 +164,14 @@ describe('configContainsRedactedPlaceholder', () => {
       })
     ).to.equal(false)
   })
+
+  it('detects the placeholder inside an object-form JSON-string (map shape)', () => {
+    expect(
+      configContainsRedactedPlaceholder({
+        dockerRegistrysAuth: `{"ghcr.io":{"auth":"${HIDDEN}"}}`
+      })
+    ).to.equal(true)
+  })
 })
 
 describe('redactConfigSecrets - URLs and JSON-string fields', () => {
@@ -219,5 +227,33 @@ describe('redactConfigSecrets - URLs and JSON-string fields', () => {
     expect(parsed.options.accessKeyId).to.equal(HIDDEN)
     expect(parsed.options.secretAccessKey).to.equal(HIDDEN)
     expect(parsed.options.endpoint).to.equal('https://s3')
+  })
+
+  it('redacts flat DB_* keys an operator may put directly in config.json', () => {
+    const out: any = redactConfigSecrets({
+      DB_USERNAME: 'admin',
+      DB_PASSWORD: 'hunter2',
+      DB_URL: 'https://admin:hunter2@es.example:9200'
+    })
+    expect(out.DB_USERNAME).to.equal(HIDDEN)
+    expect(out.DB_PASSWORD).to.equal(HIDDEN)
+    expect(out.DB_URL).to.not.include('hunter2')
+    expect(out.DB_URL).to.include('es.example:9200')
+  })
+
+  it('still redacts nested dbConfig credentials', () => {
+    const out: any = redactConfigSecrets({
+      dbConfig: {
+        dbType: 'postgresql',
+        username: 'admin',
+        password: 'hunter2',
+        url: 'postgres://admin:hunter2@db.example:5432/ocean'
+      }
+    })
+    expect(out.dbConfig.username).to.equal(HIDDEN)
+    expect(out.dbConfig.password).to.equal(HIDDEN)
+    expect(out.dbConfig.url).to.not.include('hunter2')
+    expect(out.dbConfig.url).to.include('db.example:5432')
+    expect(out.dbConfig.dbType).to.equal('postgresql')
   })
 })

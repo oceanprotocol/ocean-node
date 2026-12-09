@@ -283,6 +283,10 @@ const CONFIG_SECRET_KEYS = new Set([
   'gcpKmsConfig',
   'password',
   'username',
+  // flat DB_* keys an operator may put directly in config.json (buildMergedConfig honours them,
+  // and fetchConfig redacts the raw file, so the nested dbConfig.* names alone are not enough)
+  'DB_PASSWORD',
+  'DB_USERNAME',
   // S3 persistent-storage credentials (schemas.ts persistentStorage options)
   'accessKeyId',
   'secretAccessKey',
@@ -292,9 +296,10 @@ const CONFIG_SECRET_KEYS = new Set([
   // operator-chosen names, so the whole map is redacted (a key-name denylist can't see inside)
   'passContainerEnvs'
 ])
-// Keys whose string value is a URL that may embed `user:pass@` credentials (dbConfig.url, each
-// network's `rpc`). The userinfo is stripped; the host/port/path - useful, non-secret - is kept.
-const CONFIG_URL_KEYS = new Set(['url', 'rpc'])
+// Keys whose string value is a URL that may embed `user:pass@` credentials (dbConfig.url, the
+// flat DB_URL an operator may set directly in config.json, each network's `rpc`). The userinfo is
+// stripped; the host/port/path - useful, non-secret - is kept.
+const CONFIG_URL_KEYS = new Set(['url', 'DB_URL', 'rpc'])
 // Keys whose value is an ARRAY of URL strings (e.g. a network's `fallbackRPCs`). Each element is
 // run through stripUrlUserinfo.
 const CONFIG_URL_ARRAY_KEYS = new Set(['fallbackRPCs'])
