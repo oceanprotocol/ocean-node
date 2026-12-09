@@ -502,6 +502,47 @@ describe('disk hard-cap: compute metrics report SizeRw (not 0) for flagged jobs'
   })
 })
 
+describe('disk hard-cap: writable mounts that escape both caps keep the monitor', () => {
+  afterEach(() => sinon.restore())
+
+  const mount = (Target: string, ReadOnly: boolean) => ({
+    Type: 'volume',
+    Source: 's',
+    Target,
+    ReadOnly
+  })
+
+  it('capped /data volume + read-only input bind ⇒ no uncapped writable mount', () => {
+    const engine = makeEngine()
+    const hostConfig = {
+      Mounts: [mount('/data', false), mount('/data/inputs/0', true)]
+    }
+    expect(engine.hasUncappedWritableMount(hostConfig)).to.equal(false)
+  })
+
+  it('writable output-bucket bind at /data/outputs ⇒ uncapped (keep monitor)', () => {
+    const engine = makeEngine()
+    const hostConfig = {
+      Mounts: [mount('/data', false), mount('/data/outputs', false)]
+    }
+    expect(engine.hasUncappedWritableMount(hostConfig)).to.equal(true)
+  })
+
+  it('operator Binds: writable ⇒ uncapped; a :ro bind alone ⇒ not', () => {
+    const engine = makeEngine()
+    expect(engine.hasUncappedWritableMount({ Binds: ['/h/out:/work:rw'] })).to.equal(true)
+    expect(engine.hasUncappedWritableMount({ Binds: ['/h/in:/ref'] })).to.equal(true) // no opts ⇒ rw
+    expect(engine.hasUncappedWritableMount({ Binds: ['/h/in:/ref:ro'] })).to.equal(false)
+    expect(engine.hasUncappedWritableMount({ Binds: ['/h/in:/ref:ro,z'] })).to.equal(
+      false
+    )
+  })
+
+  it('no mounts/binds ⇒ false', () => {
+    expect(makeEngine().hasUncappedWritableMount({})).to.equal(false)
+  })
+})
+
 describe('disk hard-cap: diskGb<=0 ⇒ no caps (monitor normal)', () => {
   afterEach(() => sinon.restore())
   it('getDiskQuota 0 means wantHardCap false (monitor path)', () => {

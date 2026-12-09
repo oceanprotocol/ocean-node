@@ -3406,13 +3406,18 @@ export class C2DEngineDocker extends C2DEngine {
       )
       if (container) {
         // Turn the disk monitor OFF for this job ONLY when BOTH caps actually took (the volume
-        // size and the root StorageOpt were not stripped by a fallback). If either was stripped
-        // despite the probe, leave the flag false so monitorDiskUsage keeps enforcing.
-        job.diskHardCapped = wantHardCap && volumeQuotaApplied && storageOptApplied
+        // size and the root StorageOpt were not stripped by a fallback) AND no writable mount
+        // escapes those caps. If a quota was stripped despite the probe, or a RW output-bucket /
+        // operator bind leaves an uncapped area, leave the flag false so monitorDiskUsage keeps
+        // enforcing (du(/) counts those mounts).
+        const uncappedWritableMount = this.hasUncappedWritableMount(hostConfig)
+        job.diskHardCapped =
+          wantHardCap && volumeQuotaApplied && storageOptApplied && !uncappedWritableMount
         if (wantHardCap && !job.diskHardCapped) {
           CORE_LOGGER.warn(
-            `Job ${job.jobId}: disk hard-cap requested but a quota was stripped at create ` +
-              `(volume=${volumeQuotaApplied}, root=${storageOptApplied}) — keeping the disk monitor`
+            `Job ${job.jobId}: disk hard-cap requested but not fully applied — keeping the disk ` +
+              `monitor (volume=${volumeQuotaApplied}, root=${storageOptApplied}, ` +
+              `uncappedWritableMount=${uncappedWritableMount})`
           )
         }
         job.status = C2DStatusNumber.Provisioning
@@ -4043,6 +4048,23 @@ export class C2DEngineDocker extends C2DEngine {
       )
       return null
     }
+  }
+
+  // A writable mount the hard caps do NOT bound. The caps cover exactly two areas: the container
+  // root (HostConfig.StorageOpt) and the /data volume (DriverOpts size). Any OTHER writable mount
+  // escapes both — a RW output-bucket bind at /data/outputs, or a writable operator
+  // advancedConfig.Binds entry. Such a mount must keep the du/df monitor ON (which sizes du(/),
+  // so it counts these): turning it off would leave that area unbounded under the rented disk.
+  // Read-only mounts (e.g. input-bucket binds) and the capped /data volume do not count.
+  private hasUncappedWritableMount(hostConfig: HostConfig): boolean {
+    const mountUncapped = (hostConfig.Mounts ?? []).some(
+      (m) => m.ReadOnly === false && m.Target !== '/data'
+    )
+    // Bind string: "src:dst[:opts]"; writable unless its comma-separated opts include "ro".
+    const bindUncapped = (hostConfig.Binds ?? []).some(
+      (b) => !b.split(':').slice(2).join(':').split(',').includes('ro')
+    )
+    return mountUncapped || bindUncapped
   }
 
   // Returns whether the job may keep running, plus the measured algorithm disk usage in
