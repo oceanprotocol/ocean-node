@@ -781,4 +781,21 @@ describe('restart cache behaviour (auto-wipe only on disk-quota)', () => {
     await drain(engine)
     expect(remove.called).to.equal(false)
   })
+
+  it('serviceCache disabled ⇒ monitor-only: no root StorageOpt even with hard-cap active', async () => {
+    const job = baseJob({
+      status: ServiceStatusNumber.Stopped,
+      containerId: '',
+      resources: [{ id: 'disk', amount: 20 } as any]
+    })
+    const engine = makeRestartEngine(job)
+    // cache off for this env: the ~2x both-areas cap cannot hold with no cache volume
+    engine.envs = [{ id: 'env-1', features: { serviceCache: false } }]
+    engine.diskHardCapCapability = { root: true, volume: true }
+    await engine.restartService('svc-1', OWNER)
+    await drain(engine)
+    const hostConfig = engine.docker.createContainer.firstCall.args[0].HostConfig
+    expect(hostConfig.StorageOpt).to.equal(undefined) // root NOT hard-capped
+    expect(job.diskHardCapped).to.equal(false) // monitor stays on
+  })
 })

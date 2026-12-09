@@ -6106,8 +6106,13 @@ export class C2DEngineDocker extends C2DEngine {
       // Refused when the image declares any VOLUME other than /tmp/cache_bucket (the only capped
       // mount): that volume would be uncapped with the monitor off, so we keep the monitor.
       const diskGb = job.resources?.find((r) => r.id === 'disk')?.amount ?? 0
+      // Only hard-cap when the cache is enabled: the ~2x cap design caps BOTH the container root
+      // and the cache volume. With the cache off there is no cache volume, so requesting a root
+      // StorageOpt while the monitor stays on (cacheQuotaApplied is false) would mix a capped area
+      // with the sampling monitor. Keep the historical monitor-only behaviour instead.
       const wantHardCap =
         this.isDiskHardCapActive() &&
+        this.serviceCacheEnabled(cacheEnv) &&
         diskGb > 0 &&
         (await this.imageHasOnlyCappedVolumes(job.containerImage, [SERVICE_CACHE_PATH]))
       const { quotaApplied: cacheQuotaApplied } = await this.ensureServiceCacheVolume(
@@ -8077,8 +8082,11 @@ export class C2DEngineDocker extends C2DEngine {
       // untouched cache keeps its original quota, trusted via the prior flag inside
       // ensureServiceCacheVolume. Refused if the image declares a VOLUME outside the cache path.
       const diskGb = job.resources?.find((r) => r.id === 'disk')?.amount ?? 0
+      // Cache disabled ⇒ monitor-only (see the matching note on the start path): no cache volume
+      // means the ~2x both-areas cap cannot hold, so do not request the root StorageOpt either.
       const wantHardCap =
         this.isDiskHardCapActive() &&
+        this.serviceCacheEnabled(cacheEnv) &&
         diskGb > 0 &&
         (await this.imageHasOnlyCappedVolumes(effContainerImage, [SERVICE_CACHE_PATH]))
       const { quotaApplied: cacheQuotaApplied } = await this.ensureServiceCacheVolume(

@@ -81,6 +81,12 @@ export function jobToBody(job: DBComputeJob): any {
     jobIdHash: job.jobIdHash,
     buildStartTimestamp: job.buildStartTimestamp,
     buildStopTimestamp: job.buildStopTimestamp,
+    // Disk hard-cap flag MUST round-trip: DBComputeJob declares it "persisted so the monitor
+    // re-reads it after a restart/reboot". Without it, a reloaded hard-capped job silently
+    // reverts to the du/df sampling monitor. Legacy rows without it read back undefined (monitor
+    // mode), which is the safe default. It stays node-internal on the way out —
+    // omitDBComputeFieldsFromComputeJob strips it from the status response and the escrow proof.
+    diskHardCapped: job.diskHardCapped,
     // Runtime metrics snapshot. It MUST round-trip through the body: it is what the owner
     // reads back on COMPUTE_GET_STATUS, and it is also the previous-sample accumulator every
     // next sample needs — without it persisted, every sample is a "first sample", so CPU %

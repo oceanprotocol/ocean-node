@@ -109,8 +109,11 @@ transition: `[disk] hard-cap capability changed: now ENABLED/DISABLED …`.
 Set `DISK_HARD_CAP=false` (also accepts `0`, `off`, `no`, case-insensitive, whitespace trimmed)
 to force monitor-only mode even on a quota-capable host (useful if a host reports support but
 misbehaves). Default (unset, or any other value such as `true`/`auto`) is *auto*: hard-cap is
-used when the probe passes. The toggle takes effect at the next periodic re-probe without a
-restart. See [env.md](env.md).
+used when the probe passes. `DISK_HARD_CAP` is read from the process environment at startup, so
+**changing the variable itself requires restarting the Node process** — a running process cannot
+observe an edited env var. What the periodic re-probe picks up *without* a restart is a change in
+the **host's** capability (project quotas added or removed, or a transient boot-time probe
+failure clearing); it does not re-read the environment. See [env.md](env.md).
 
 ---
 
@@ -173,17 +176,28 @@ mount -o prjquota /dev/sdX /var/lib/docker
 
 1. **Read the node's startup log** for the `[disk] hard-cap ENABLED/DISABLED …` line above —
    this is the node's own probe result and the authoritative answer.
-2. **Manual check** with Docker directly:
+2. **Manual check** with Docker directly. Do it in two steps so a near-full host is not mistaken
+   for a working quota — first prove the write *succeeds* on an **uncapped control** volume on the
+   same filesystem, then prove the **same** write is *blocked* on a capped one:
 
    ```bash
+   # control: uncapped volume, same backing filesystem — the 20 MB write MUST succeed
+   docker volume create quota-control
+   docker run --rm -v quota-control:/t busybox \
+     sh -c 'dd if=/dev/zero of=/t/f bs=1M count=20 && echo CONTROL_OK'
+   docker volume rm quota-control
+
+   # test: 10 MB-capped volume — the same 20 MB write MUST be blocked
    docker volume create -o size=10m quota-test
    docker run --rm -v quota-test:/t busybox \
      sh -c 'dd if=/dev/zero of=/t/f bs=1M count=20 || echo CAPPED'
    docker volume rm quota-test
    ```
 
-   If quotas work you'll see a `No space left on device` / `CAPPED` line. If the 20 MB write
-   succeeds, the quota is **not** being enforced — the node will use the sampling monitor.
+   Quotas enforce only when you see **both** `CONTROL_OK` (control succeeded) **and**
+   `No space left on device` / `CAPPED` (capped blocked). If the capped 20 MB write *succeeds*,
+   the quota is **not** being enforced. If the **control** write *also* fails, the host is simply
+   low on free space — that is not quota enforcement; the node will use the sampling monitor.
 
 If neither is in place, no action is required: the node runs the sampling monitor and enforces
 `disk` exactly as it always has.

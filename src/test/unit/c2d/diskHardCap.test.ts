@@ -35,6 +35,9 @@ describe('disk hard-cap: capability probe', () => {
   let originalHardCap: string | undefined
   beforeEach(() => {
     originalHardCap = ENVIRONMENT_VARIABLES.DISK_HARD_CAP.value
+    // Force 'auto' so the resolver reaches the (stubbed) Docker probe regardless of an operator
+    // env override (DISK_HARD_CAP=false in the ambient environment would short-circuit it).
+    ENVIRONMENT_VARIABLES.DISK_HARD_CAP.value = 'auto'
   })
   afterEach(() => {
     ENVIRONMENT_VARIABLES.DISK_HARD_CAP.value = originalHardCap
@@ -199,7 +202,17 @@ describe('disk hard-cap: DISK_HARD_CAP escape hatch variants', () => {
 })
 
 describe('disk hard-cap: per-daemon cache reuse, eviction, re-probe', () => {
-  afterEach(() => sinon.restore())
+  let originalHardCap: string | undefined
+  beforeEach(() => {
+    originalHardCap = ENVIRONMENT_VARIABLES.DISK_HARD_CAP.value
+    // Force 'auto' so the resolver reaches the (stubbed) Docker probe regardless of an operator
+    // env override (DISK_HARD_CAP=false in the ambient environment would short-circuit it).
+    ENVIRONMENT_VARIABLES.DISK_HARD_CAP.value = 'auto'
+  })
+  afterEach(() => {
+    ENVIRONMENT_VARIABLES.DISK_HARD_CAP.value = originalHardCap
+    sinon.restore()
+  })
 
   function keyedEngine(): any {
     // A real socketPath → the per-daemon cache key is defined, so results are cached/shared.
