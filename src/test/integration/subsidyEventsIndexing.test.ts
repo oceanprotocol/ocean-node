@@ -389,22 +389,28 @@ describe('Subsidy provider indexing (events + characteristics + query commands)'
     expect(bad.status.httpStatus).to.equal(400)
   })
 
-  it('discovers both provider addresses from the escrow `provider` field', async function () {
-    if (!escrowAddress || !paymentToken || !opfProviderAddress || !oneTimeProviderAddress)
-      this.skip()
-    this.timeout(DEFAULT_TEST_TIMEOUT * 3)
-    const opf = opfProviderAddress!.toLowerCase()
-    const one = oneTimeProviderAddress!.toLowerCase()
-    // The prepaid/refund flows above emitted escrow LockSponsored/Subsidized carrying `provider`;
-    // EscrowEventProcessor validates on-chain (subsidyKind()) and registers the address.
+  it('discovers a provider address from the escrow `provider` field (runtime, not pre-configured)', async function () {
+    if (!escrowAddress || !paymentToken) this.skip()
+    this.timeout(DEFAULT_TEST_TIMEOUT * 5)
+    // Deploy a provider that is NOT registered in `config.subsidyProviders`, so the ONLY way it can
+    // enter the subsidy set is runtime discovery: its prepaid LockSponsored names it in the escrow
+    // `provider` field, EscrowEventProcessor validates subsidyKind() on-chain, then
+    // addDiscoveredSubsidyProvider stores it. Configured / address-book ("static") providers are
+    // intentionally excluded from the discovered set (they are always in getSubsidyAddressesForChain's
+    // union regardless and are not bounded by the cap), so the discovered set is only a meaningful
+    // signal for a provider that is NOT otherwise configured — hence this uses an unconfigured one.
+    const discoveredProvider = await deployProvider(OPFSubsidyProvider)
+    const lower = discoveredProvider.toLowerCase()
+    expect(getDiscoveredSubsidyProviders(chainId)).to.not.include(lower)
+
+    await configureProvider('opf', discoveredProvider, MODE_PREPAID_ONLY)
+    await prepaidLock(discoveredProvider)
+
     await waitForCondition(() => {
-      const discovered = getDiscoveredSubsidyProviders(chainId)
       return Promise.resolve(
-        discovered.includes(opf) && discovered.includes(one) ? discovered : null
+        getDiscoveredSubsidyProviders(chainId).includes(lower) ? lower : null
       )
-    }, DEFAULT_TEST_TIMEOUT * 2)
-    const discovered = getDiscoveredSubsidyProviders(chainId)
-    expect(discovered).to.include(opf)
-    expect(discovered).to.include(one)
+    }, DEFAULT_TEST_TIMEOUT * 3)
+    expect(getDiscoveredSubsidyProviders(chainId)).to.include(lower)
   })
 })
