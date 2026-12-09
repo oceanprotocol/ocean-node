@@ -23,10 +23,17 @@ const subsidyProbeInterface = new Interface([
   'function subsidyKind() view returns (uint8)'
 ])
 
-// Addresses already probed for discovery (per `${chainId}-${address}`), so we eth_call at most
-// once per address. A transport failure does NOT record the address here (it is re-probed later),
-// so a transient RPC error does not permanently drop a real provider.
-const probedForDiscovery = new Set<string>()
+// Addresses CONFIRMED to be subsidy providers (subsidyKind() resolved), per `${chainId}-${address}`.
+// On every later escrow event that names one, it is re-registered (idempotently) WITHOUT re-probing,
+// so a provider evicted from the discovered-provider cap (address.ts) returns to subsidy queries the
+// next time it sponsors/reimburses a lock. The classification is immutable, so the eth_call probe
+// runs at most once per address.
+const confirmedSubsidyProviders = new Set<string>()
+// Addresses probed and REJECTED (subsidyKind() reverted / not a contract) — not a subsidy provider.
+// Never re-probed and never registered (closes the hijack where a crafted `provider` value would
+// divert a core contract's logs). A transport failure records NEITHER set, so it is re-probed on a
+// later escrow event rather than permanently dropped.
+const rejectedForDiscovery = new Set<string>()
 
 const addr = (v: any): string => v?.toString().toLowerCase()
 const num = (v: any): string => v?.toString()
@@ -194,11 +201,13 @@ export class EscrowEventProcessor extends BaseEventProcessor {
   /**
    * Validate a discovered `provider` address on-chain and, only if it is really a subsidy
    * provider, register it in the discovered set. We `eth_call subsidyKind()`:
-   *   - resolves           → it is a subsidy provider → register (and mark probed).
-   *   - reverts/not-a-fn   → NOT a subsidy provider (datatoken, Escrow, EOA, …) → mark probed so
+   *   - resolves           → it is a subsidy provider → confirm + register (probe once).
+   *   - reverts/not-a-fn   → NOT a subsidy provider (datatoken, Escrow, EOA, …) → mark rejected so
    *                          we never re-probe it, and never register it (closes the hijack where
    *                          a crafted `provider` value diverts a core contract's logs).
-   *   - transport failure  → leave UN-probed so a later escrow event re-attempts it.
+   *   - transport failure  → record neither set, so a later escrow event re-attempts it.
+   * A provider already CONFIRMED is re-registered (idempotently) without re-probing, so one that was
+   * evicted from the discovered-provider cap returns to subsidy queries when it is next named.
    * At most one eth_call per address.
    */
   private async discoverSubsidyProvider(
@@ -209,13 +218,20 @@ export class EscrowEventProcessor extends BaseEventProcessor {
     provider: FallbackProvider
   ): Promise<void> {
     const key = `${chainId}-${providerAddress.toLowerCase()}`
-    if (probedForDiscovery.has(key)) return
+    // Already confirmed: re-register (idempotent — restores an evicted entry) and skip the probe.
+    // The forward sweep then covers it again; we do not re-run the one-shot backfill.
+    if (confirmedSubsidyProviders.has(key)) {
+      addDiscoveredSubsidyProvider(chainId, providerAddress, this.getConfig())
+      return
+    }
+    // Already probed and rejected: not a subsidy provider, never register.
+    if (rejectedForDiscovery.has(key)) return
     const contract = new ethers.Contract(providerAddress, subsidyProbeInterface, provider)
     try {
       await contract.subsidyKind()
       // resolved → genuine subsidy provider
-      probedForDiscovery.add(key)
-      addDiscoveredSubsidyProvider(chainId, providerAddress)
+      confirmedSubsidyProviders.add(key)
+      addDiscoveredSubsidyProvider(chainId, providerAddress, this.getConfig())
       // One-shot bounded backfill: the forward subsidy query for THIS range already ran without
       // this provider, so its same-tx / recent events were missed. Catch them now.
       await this.backfillSubsidyProvider(
@@ -226,9 +242,9 @@ export class EscrowEventProcessor extends BaseEventProcessor {
         provider
       )
     } catch (err) {
-      // A transport/RPC error must be retried later, so do NOT mark it probed. A contract revert
-      // (not a subsidy provider) is final → mark probed so we stop calling it.
-      if (!isProviderError(err)) probedForDiscovery.add(key)
+      // A transport/RPC error must be retried later, so record NEITHER set. A contract revert
+      // (not a subsidy provider) is final → mark rejected so we stop calling it.
+      if (!isProviderError(err)) rejectedForDiscovery.add(key)
     }
   }
 

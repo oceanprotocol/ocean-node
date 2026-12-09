@@ -117,16 +117,62 @@ export function getEscrowAddressForChain(
  */
 const discoveredSubsidyProviders: Map<number, Set<string>> = new Map()
 
+// Shape of the (optional) config the subsidy-address helpers read: the per-chain `SUBSIDY_PROVIDERS`
+// map plus the enterprise flag used to resolve the Escrow address.
+type SubsidyConfig = {
+  subsidyProviders?: Record<string, string[]> | null
+  isEnterprise?: boolean
+}
+
+/**
+ * Config (`SUBSIDY_PROVIDERS`) + address-book (`SubsidyProviders`) subsidy-provider addresses for a
+ * chain, lower-cased. These "static" sources are ALWAYS part of getSubsidyAddressesForChain's union
+ * and are NOT subject to the discovered-provider cap, so they are also excluded from the discovered
+ * set itself (see addDiscoveredSubsidyProvider). `config` is optional; when absent only the address
+ * book is included.
+ */
+function getStaticSubsidyAddresses(chainId: number, config?: SubsidyConfig): Set<string> {
+  const out = new Set<string>()
+  // 1) node config (per-chain map { [chainId]: string[] })
+  const fromConfig = config?.subsidyProviders?.[String(chainId)]
+  if (Array.isArray(fromConfig)) {
+    for (const a of fromConfig) if (typeof a === 'string') out.add(a.toLowerCase())
+  }
+  // 2) address book `SubsidyProviders` for the chain (single address or array; tolerate absent)
+  try {
+    const book = getOceanArtifactsAdressesByChainId(chainId)
+    const fromBook = book?.SubsidyProviders
+    if (Array.isArray(fromBook)) {
+      for (const a of fromBook) if (typeof a === 'string') out.add(a.toLowerCase())
+    } else if (typeof fromBook === 'string') {
+      out.add(fromBook.toLowerCase())
+    }
+  } catch {
+    // address book is best-effort; config still applies
+  }
+  return out
+}
+
 /**
  * Register a subsidy-provider address discovered from an escrow `provider` field. The caller is
  * responsible for having validated on-chain that the address is actually a subsidy provider (see
- * EscrowEventProcessor) — this function only sanitizes and bounds the set.
+ * EscrowEventProcessor) — this function only sanitizes and bounds the set. Pass `config` so a
+ * configured / address-book provider is NOT stored here (it is already in the union and uncapped).
  */
-export function addDiscoveredSubsidyProvider(chainId: number, address: string): void {
+export function addDiscoveredSubsidyProvider(
+  chainId: number,
+  address: string,
+  config?: SubsidyConfig
+): void {
   if (!address || typeof address !== 'string') return
   const lower = address.toLowerCase()
   // ignore the zero address / obviously invalid values
   if (!/^0x[0-9a-f]{40}$/.test(lower) || /^0x0{40}$/.test(lower)) return
+  // Never store a configured / address-book ("static") provider in the discovered set: those
+  // sources are always in getSubsidyAddressesForChain's union regardless and are not bounded by
+  // the cap, so storing one here would only consume a capped slot and could FIFO-evict a genuine
+  // discovery-only provider. Excluding them keeps the cap accounting to discovery-only addresses.
+  if (getStaticSubsidyAddresses(chainId, config).has(lower)) return
   let set = discoveredSubsidyProviders.get(chainId)
   if (!set) {
     set = new Set<string>()
@@ -166,34 +212,15 @@ export function clearDiscoveredSubsidyProviders(): void {
  */
 export function getSubsidyAddressesForChain(
   chainId: number,
-  config?: {
-    subsidyProviders?: Record<string, string[]> | null
-    isEnterprise?: boolean
-  }
+  config?: SubsidyConfig
 ): string[] {
   const out = new Set<string>()
 
-  // 1) node config (checksummed per-chain map { [chainId]: string[] })
-  const fromConfig = config?.subsidyProviders?.[String(chainId)]
-  if (Array.isArray(fromConfig)) {
-    for (const a of fromConfig) if (typeof a === 'string') out.add(a.toLowerCase())
-  }
+  // 1) + 2) config (`SUBSIDY_PROVIDERS`) + address book (`SubsidyProviders`), the static, uncapped
+  // sources — same set excluded from the discovered registry by addDiscoveredSubsidyProvider.
+  for (const a of getStaticSubsidyAddresses(chainId, config)) out.add(a)
 
-  // 2) address book `SubsidyProviders` for the chain (may be a single address or an array;
-  // tolerate the key being absent — it is not deployed on most chains).
-  try {
-    const book = getOceanArtifactsAdressesByChainId(chainId)
-    const fromBook = book?.SubsidyProviders
-    if (Array.isArray(fromBook)) {
-      for (const a of fromBook) if (typeof a === 'string') out.add(a.toLowerCase())
-    } else if (typeof fromBook === 'string') {
-      out.add(fromBook.toLowerCase())
-    }
-  } catch {
-    // address book is best-effort; config + discovered still apply
-  }
-
-  // 3) discovered from escrow events already indexed
+  // 3) discovered from escrow events already indexed (bounded by the per-chain cap)
   for (const a of getDiscoveredSubsidyProviders(chainId)) out.add(a)
 
   // ENFORCE disjointness from the core Escrow contract: the dispatcher routes EVERY log from an

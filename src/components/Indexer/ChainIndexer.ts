@@ -249,7 +249,9 @@ export class ChainIndexer {
         if (!rows || rows.length === 0) break
         for (const row of rows) {
           if (row?.address) {
-            addDiscoveredSubsidyProvider(chainId, String(row.address))
+            // Pass config so a configured / address-book provider is not stored in (and does not
+            // consume a capped slot of) the discovery-only set during startup hydration.
+            addDiscoveredSubsidyProvider(chainId, String(row.address), this.config)
             count++
           }
         }
@@ -844,6 +846,13 @@ export class ChainIndexer {
       targetBlock
     )
     this.subsidyCursor = null
+    // Also drop this run's PINNED baseline target so the next loadOrInitSubsidyCursor re-pins it to
+    // the rewound resume point (the reset core cursor), not the run's original (higher) pin. This
+    // matters only when nothing is stored (the baseline branch) — e.g. if the updateSubsidyCursor
+    // above did not persist: without the reset, a stale pin ahead of the rewound cursor could skip
+    // the re-crawled range. A normal forward tick never touches the pin, so forward progress keeps
+    // its pin; only a reindex rewind lowers it.
+    this.subsidyBaselineTarget = null
 
     // Success — including when zero assets were deleted (res === 0).
     return true
