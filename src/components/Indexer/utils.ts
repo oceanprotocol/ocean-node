@@ -5,6 +5,7 @@ import {
   EVENT_HASHES,
   ESCROW_EVENTS,
   SUBSIDY_EVENT_SIGNATURES,
+  getSubsidyGetLogsAddressBatchSize,
   isDefined
 } from '../../utils/index.js'
 import { NetworkEvent } from '../../@types/blockchain.js'
@@ -214,13 +215,38 @@ export const retrieveSubsidyChunkEvents = async (
   if (subsidyAddresses.length === 0) return []
   const startIndex = lastIndexedBlock + 1
   const toBlock = lastIndexedBlock + count
-  const logs = await provider.getLogs({
-    fromBlock: startIndex,
-    toBlock,
-    address: subsidyAddresses,
-    topics: [SUBSIDY_EVENT_HASHES]
-  })
-  // Chain order (block, then log index) so characteristics/config events apply oldest-first.
+
+  // Split the address set into batches and fetch each with its own getLogs, so the combined set
+  // (config + address book + discovered) can exceed any single RPC's address-filter/body limit
+  // without the request being rejected. Batch size is tunable per RPC
+  // (SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE). A single batch (the common case) is one getLogs call, as
+  // before. Any batch failure rejects the whole call (Promise.all) so the caller holds its subsidy
+  // cursor and re-sweeps the range — a partial result must never be mistaken for the full range.
+  const batchSize = getSubsidyGetLogsAddressBatchSize()
+  const batches: string[][] = []
+  for (let i = 0; i < subsidyAddresses.length; i += batchSize) {
+    batches.push(subsidyAddresses.slice(i, i + batchSize))
+  }
+
+  const perBatch = await Promise.all(
+    batches.map((address) =>
+      provider.getLogs({
+        fromBlock: startIndex,
+        toBlock,
+        address,
+        topics: [SUBSIDY_EVENT_HASHES]
+      })
+    )
+  )
+
+  // De-duplicate by (txHash, logIndex) — defensive: address batches are disjoint so no log should
+  // appear twice, but this keeps processing idempotent regardless. Then chain order (block, then
+  // log index) so characteristics/config events apply oldest-first.
+  const byId = new Map<string, ethers.Log>()
+  for (const log of perBatch.flat()) {
+    byId.set(`${log.transactionHash}-${log.index}`, log)
+  }
+  const logs = Array.from(byId.values())
   logs.sort((a, b) => a.blockNumber - b.blockNumber || a.index - b.index)
   return logs
 }

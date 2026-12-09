@@ -4,6 +4,7 @@ import { CORE_LOGGER } from './logging/common.js'
 import { LOG_LEVELS_STR } from './logging/Logger.js'
 import { errorSummary } from './logging/redact.js'
 import { isDefined } from './util.js'
+import { getMaxDiscoveredSubsidyProvidersPerChain } from './constants.js'
 
 /**
  * Get the artifacts address from the address.json file
@@ -116,11 +117,6 @@ export function getEscrowAddressForChain(
  */
 const discoveredSubsidyProviders: Map<number, Set<string>> = new Map()
 
-// Max discovered providers retained per chain. Config + address-book providers are unaffected by
-// this cap (they are not stored here); this bounds only the runtime-discovered set so it cannot
-// grow the subsidy getLogs address array without limit (availability).
-const MAX_DISCOVERED_PROVIDERS_PER_CHAIN = 1024
-
 /**
  * Register a subsidy-provider address discovered from an escrow `provider` field. The caller is
  * responsible for having validated on-chain that the address is actually a subsidy provider (see
@@ -137,10 +133,14 @@ export function addDiscoveredSubsidyProvider(chainId: number, address: string): 
     discoveredSubsidyProviders.set(chainId, set)
   }
   if (set.has(lower)) return
-  // FIFO eviction when at capacity (Set preserves insertion order).
-  if (set.size >= MAX_DISCOVERED_PROVIDERS_PER_CHAIN) {
+  // FIFO eviction when at capacity (Set preserves insertion order). The cap is read fresh each
+  // time so MAX_DISCOVERED_SUBSIDY_PROVIDERS can be tuned per deployment; only the discovered set
+  // is bounded (config + address-book providers are never stored here).
+  const cap = getMaxDiscoveredSubsidyProvidersPerChain()
+  while (set.size >= cap) {
     const oldest = set.values().next().value
-    if (oldest !== undefined) set.delete(oldest)
+    if (oldest === undefined) break
+    set.delete(oldest)
   }
   set.add(lower)
 }

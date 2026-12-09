@@ -605,6 +605,21 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
     value: process.env.SUBSIDY_PROVIDER_ALLOWED_IMAGES,
     required: false
   },
+  MAX_DISCOVERED_SUBSIDY_PROVIDERS: {
+    // optional positive integer; cap on runtime-discovered subsidy-provider addresses retained
+    // per chain (default 1024). Config/address-book providers are not counted. See
+    // getSubsidyAddressesForChain / addDiscoveredSubsidyProvider.
+    name: 'MAX_DISCOVERED_SUBSIDY_PROVIDERS',
+    value: process.env.MAX_DISCOVERED_SUBSIDY_PROVIDERS,
+    required: false
+  },
+  SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE: {
+    // optional positive integer; number of addresses per subsidy eth_getLogs request (default
+    // 500). Tune to your RPC provider's address-filter limit. See retrieveSubsidyChunkEvents.
+    name: 'SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE',
+    value: process.env.SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE,
+    required: false
+  },
   ASSET_PURGATORY_URL: {
     name: 'ASSET_PURGATORY_URL',
     value: process.env.ASSET_PURGATORY_URL,
@@ -1022,6 +1037,43 @@ export const MAX_ESCROW_CLIENT_SCAN = 2000
 // the last this-many blocks up to the discovery block. Bounded so discovery can never trigger an
 // unbounded historical rescan; a full-history reindex of a provider is a separate operation.
 export const SUBSIDY_BACKFILL_LOOKBACK_BLOCKS = 5000
+
+// Default cap on how many runtime-DISCOVERED subsidy-provider addresses are retained per chain
+// (config + address-book providers are never counted — see getSubsidyAddressesForChain). The cap
+// bounds the discovered contribution to the subsidy getLogs `address` array; override with the
+// MAX_DISCOVERED_SUBSIDY_PROVIDERS env var. Since the getLogs call is now address-batched
+// (SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE), this is a memory/sanity bound, not an RPC-filter bound.
+export const DEFAULT_MAX_DISCOVERED_SUBSIDY_PROVIDERS_PER_CHAIN = 1024
+
+// Default number of addresses per subsidy getLogs request. The combined provider set (config +
+// address book + discovered) is split into batches of this size, each fetched with its own
+// `eth_getLogs`, so the set can grow past any single RPC's address-filter limit. Override with the
+// SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE env var; tune it to your RPC provider's documented limit.
+export const DEFAULT_SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE = 500
+
+// Parse a positive-integer env var, falling back to `fallback` when unset, empty, non-numeric,
+// zero or negative. Shared by the two subsidy tunables above so a bad value can never make the
+// cap/batch non-positive (which would drop every address or loop forever).
+export function positiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]
+  if (raw === undefined || raw === null || raw === '') return fallback
+  const parsed = parseInt(raw, 10)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback
+}
+
+export function getMaxDiscoveredSubsidyProvidersPerChain(): number {
+  return positiveIntEnv(
+    'MAX_DISCOVERED_SUBSIDY_PROVIDERS',
+    DEFAULT_MAX_DISCOVERED_SUBSIDY_PROVIDERS_PER_CHAIN
+  )
+}
+
+export function getSubsidyGetLogsAddressBatchSize(): number {
+  return positiveIntEnv(
+    'SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE',
+    DEFAULT_SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE
+  )
+}
 
 // Sentinel recorded in place of a real tx hash (lockTx/claimTx) when the escrow amount is 0 and
 // the node is configured to skip the on-chain transaction (ESCROW_EMPTY_TX off — the default).
