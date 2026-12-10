@@ -811,6 +811,15 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
     value: process.env.GPU_METRICS,
     required: false
   },
+  DISK_HARD_CAP: {
+    // C2D disk hard-cap operator escape hatch (false/0/off/no ⇒ monitor-only). Read from the
+    // process environment at startup, so CHANGING IT REQUIRES RESTARTING THE NODE — the periodic
+    // re-probe in compute_engine_docker.ts reacts to HOST capability changes (quotas added or
+    // removed), not to an edited env var. See docs/diskQuota.md.
+    name: 'DISK_HARD_CAP',
+    value: process.env.DISK_HARD_CAP,
+    required: false
+  },
   OTEL_EXPORTER_OTLP_ENDPOINT: {
     name: 'OTEL_EXPORTER_OTLP_ENDPOINT',
     value: process.env.OTEL_EXPORTER_OTLP_ENDPOINT,

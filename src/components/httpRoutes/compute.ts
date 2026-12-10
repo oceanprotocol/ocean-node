@@ -586,6 +586,8 @@ computeRoutes.post(`${SERVICES_API_BASE_PATH}/serviceRestart`, async (req, res) 
     // Restart accepts ONLY `ports` (not the legacy `exposedPorts`) — see ServiceRestartCommand.
     ports: (req.body.ports as ServicePortRequest[]) || undefined,
     secureTls: req.body.secureTls ?? undefined,
+    // Normalize only null/undefined to undefined; a malformed value reaches validation (400).
+    wipeCache: req.body.wipeCache ?? undefined,
     authorization: req.headers?.authorization,
     caller: req.caller
   }
