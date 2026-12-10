@@ -209,6 +209,24 @@ receives it. Instances that share one `PRIVATE_KEY` (HA) share one peer id, so e
 sets its own `INSTANCE_ID` (see [env.md](env.md)). Retention runs per instance id, so the node
 never sweeps the rows of a retired `INSTANCE_ID`: keep it stable.
 
+## Metadata collections / indices
+
+The metadata store (SQL tables on SQLite and PostgreSQL, or Elasticsearch indices, chosen by
+`DB_TYPE`) holds the node's indexed state behind the `Abstract*Database` interfaces: DDOs,
+`ddoState`, orders, logs, indexer cursor, access lists, and the escrow (`escrow`) events. Two
+collections cover
+subsidy-provider indexing (see [subsidyProviders.md](subsidyProviders.md) and [API.md](API.md)):
+
+| Collection | Keyed by | Holds | Query command |
+|---|---|---|---|
+| `subsidy_events` | `${txHash}-${logIndex}` | one row per subsidy-provider event (`SubsidyGranted`, `SubsidyLocked`, `SubsidyRefunded`, `SubsidyModeConfigSet`, `TokenLimitsSet`, `TokenConfigSet`, credit events, `Withdraw`) | `getSubsidyEvents` |
+| `subsidy_providers` | `${chainId}-${address}` | one row per provider — its characteristics (`mode`, `kind`, `version`, per-token limits/credit) | `getSubsidyProviders` |
+
+Both are created automatically on first use (like the other collections) and need no migration.
+`subsidy_events` is append-only (idempotent on its id); `subsidy_providers` rows are upserted as a
+provider's config changes. The in-memory set of providers discovered at runtime is re-hydrated from
+`subsidy_providers` when a chain's indexer starts, so a discovered provider survives a restart.
+
 ## Runtime metrics on C2D job records
 
 While a compute job or Service-on-Demand container runs, the node periodically samples live

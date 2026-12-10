@@ -25,6 +25,8 @@ export type ElasticsearchSchemas = {
   ddoStateSchema: ElasticsearchSchema
   accessListSchema: ElasticsearchSchema
   escrowSchema: ElasticsearchSchema
+  subsidyEventSchema: ElasticsearchSchema
+  subsidyProviderSchema: ElasticsearchSchema
 }
 
 // not part of the DDO spec, so its mappings stay here rather than in @oceanprotocol/ddo-js
@@ -207,6 +209,58 @@ export const elasticSchemas: ElasticsearchSchemas = {
           bonusAmount: { type: 'text' },
           expiryTimestamp: { type: 'text' },
           reclaimable: { type: 'boolean' }
+        }
+      }
+    }
+  },
+  subsidyEventSchema: {
+    index: 'subsidy_events',
+    body: {
+      mappings: {
+        properties: {
+          id: { type: 'keyword' },
+          eventType: { type: 'keyword' },
+          chainId: { type: 'long' },
+          provider: { type: 'keyword' },
+          block: { type: 'long' },
+          txHash: { type: 'keyword' },
+          escrow: { type: 'keyword' },
+          node: { type: 'keyword' },
+          payer: { type: 'keyword' },
+          token: { type: 'keyword' },
+          amount: { type: 'text' },
+          lockId: { type: 'keyword' },
+          to: { type: 'keyword' },
+          dayIndex: { type: 'text' },
+          weekIndex: { type: 'text' },
+          monthIndex: { type: 'text' },
+          round: { type: 'text' },
+          mode: { type: 'integer' },
+          pctBps: { type: 'text' },
+          daily: { type: 'text' },
+          weekly: { type: 'text' },
+          monthly: { type: 'text' },
+          defaultCredit: { type: 'text' },
+          enabled: { type: 'boolean' }
+        }
+      }
+    }
+  },
+  subsidyProviderSchema: {
+    index: 'subsidy_providers',
+    body: {
+      mappings: {
+        properties: {
+          id: { type: 'keyword' },
+          chainId: { type: 'long' },
+          address: { type: 'keyword' },
+          kind: { type: 'keyword' },
+          mode: { type: 'keyword' },
+          version: { type: 'integer' },
+          // per-token config captured as-is; not individually queried
+          tokens: { type: 'object', enabled: false },
+          firstSeenBlock: { type: 'long' },
+          lastUpdatedBlock: { type: 'long' }
         }
       }
     }
