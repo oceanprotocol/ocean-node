@@ -298,8 +298,8 @@ Deriving the path from the `bucketId` (and pinning it under the already-reserved
 
 `buckets[]` is validated **before escrow is claimed**, so a bad bucket never burns the caller's payment. Each entry must:
 
-- have a path-safe `bucketId` that exists, and a `mode` of `ro`/`rw` → otherwise **400**;
-- pass the bucket ACL for the consumer at the requested mode → otherwise **403**: an `ro` mount needs read (or write) access, an `rw` mount needs **write** access (owner, or on the bucket's `writeAccessLists`). A read-only member asking for `rw` is rejected here, before payment.
+- have a path-safe `bucketId` and a `mode` of `ro`/`rw` → otherwise **400** (`mode` defaults to `ro` when omitted);
+- pass the bucket ACL for the consumer at the requested mode → otherwise **403**: an `ro` mount needs read (or write) access, an `rw` mount needs **write** access (owner, or on the bucket's `writeAccessLists`). A read-only member asking for `rw` is rejected here, before payment. A well-formed `bucketId` that does **not** exist also returns **403** (not 404/400) — existence is checked at the ACL step and a missing bucket is reported as access-denied so the API does not reveal which bucket ids exist.
 
 Additionally the list must have **no duplicate `bucketId`**, must **not** repeat the `outputBucketId` (a bucket may be mounted at most once — the output bucket is already mounted at `/data/outputs`), and must contain at most **8** entries (`MAX_BUCKET_MOUNTS`, a mount-flooding guard) → otherwise **400**.
 
@@ -336,7 +336,7 @@ At startup the node **probes** the localfs folder for project-quota support (it 
 | `true`  | yes | hard quotas applied + existing buckets reconciled from the DB |
 | `true`  | **no** | **fatal log + the node exits** (refuses to start) |
 | `false` | yes | hard quotas applied (best-effort upgrade) |
-| `false` | no  | warn once, continue with soft `du` accounting (rw mounts are not hard-capped) |
+| `false` | no  | warn once, continue with soft `du` accounting; `ro` whole-bucket mounts stay available, `rw` whole-bucket mounts are **refused** (they cannot be hard-capped) |
 
 Only the `localfs` backend supports quotas; for other backends `quotaEnforced: true` logs that it is not applicable instead of crashing.
 
@@ -358,19 +358,31 @@ XFS has project quotas built in.
 
    (Remount / reboot so it takes effect; `pquota` must be set at mount time — it cannot be enabled on an already-mounted XFS.)
 
-2. Run the node container with the capability and the storage bind-mounted:
+2. Run the node container with the capability and the storage bind-mounted. Make sure the mounted
+   directory is **writable by the container's runtime user** (`node`) — the entrypoint drops to
+   `node` and the node creates `buckets/` under `folder` at startup, so a freshly mounted
+   root-owned `0755` directory fails with `EACCES` before the quota probe even runs. Grant access
+   on the host before start, e.g. `chown -R <node-uid>:<node-gid> /srv/ocean-storage` (the image's
+   `node` uid/gid), or mount a directory the runtime user already owns.
 
    ```yaml
    services:
      ocean-node:
        cap_add: [SYS_ADMIN]
        volumes:
-         - /srv/ocean-storage:/usr/src/app/persistentStorage
+         - /srv/ocean-storage:/srv/ocean-storage
        environment:
-         PERSISTENT_STORAGE: '{"enabled":true,"type":"localfs","options":{"folder":"/usr/src/app/persistentStorage"}}'
+         PERSISTENT_STORAGE: '{"enabled":true,"type":"localfs","options":{"folder":"/srv/ocean-storage"}}'
          PERSISTENT_STORAGE_QUOTA_ENFORCED: "true"
          PERSISTENT_STORAGE_MAX_BUCKET_SIZE: "107374182400"
    ```
+
+   Mount the storage at the **same path inside the container as on the host** (here
+   `/srv/ocean-storage` on both sides) and point `folder` at it. For C2D the node reaches the host
+   Docker daemon over its socket, and a bucket bind mount's source is the node's own
+   `folder/buckets/<bucketId>` path, which the daemon resolves **on the host**. If the container
+   path differs from the host path, that source does not exist on the host and the workload bucket
+   mount fails even though the quota probe passed.
 
 The node assigns a project id per bucket and runs `xfs_quota -x -c 'project -s -p <dir> <projid>'` then `xfs_quota -x -c 'limit -p bhard=<bytes> <projid>'`.
 

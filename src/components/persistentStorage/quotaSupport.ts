@@ -128,6 +128,16 @@ export async function applyProjectQuota(
 ): Promise<void> {
   const absolute = path.resolve(folder)
   if (fsType === 'xfs') {
+    // xfs_quota parses the `-c` command string and splits it on whitespace, so a path containing
+    // a space (e.g. "/srv/ocean storage") is truncated at the first space: the subtree is tagged
+    // under the wrong (or nonexistent) path while the separate limit command can still succeed,
+    // leaving an UNTAGGED, uncapped bucket. execFile cannot help — the split is inside xfs_quota.
+    // Fail closed rather than silently mis-tag (ext4 uses argv and is unaffected).
+    if (/\s/.test(absolute)) {
+      throw new Error(
+        `XFS project-quota path must not contain whitespace (xfs_quota -c splits on spaces): ${absolute}`
+      )
+    }
     // tag the subtree with the project id, then set the hard block limit
     await run('xfs_quota', [
       '-x',

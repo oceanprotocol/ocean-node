@@ -148,7 +148,11 @@ async function checkAndApplyPersistentStorageQuota(
   }
   const storage = oceanNode.getPersistentStorage()
   if (!(storage instanceof PersistentStorageLocalFS)) return
-  const baseFolder = storage.getBaseFolder()
+  // Probe the directory that actually holds the bucket subtrees (baseFolder/buckets), not the base
+  // folder: the quota commands act on dirs under here, so the probe must detect THIS filesystem's
+  // type and mount point. If `buckets` is a different mount than baseFolder, probing baseFolder
+  // would apply the wrong fs/mount point to every bucket quota (uncapped buckets, or false abort).
+  const baseFolder = storage.getBucketsFolder()
 
   let support: QuotaSupport
   try {
@@ -208,7 +212,8 @@ async function checkAndApplyPersistentStorageQuota(
   }
   OCEAN_NODE_LOGGER.warn(
     `Persistent-storage kernel disk quotas are UNAVAILABLE on ${baseFolder}: ${detail}. ` +
-      `Falling back to soft (du) accounting; rw bucket mounts are not hard-capped. ` +
+      `Falling back to soft (du) accounting. ro whole-bucket mounts remain available, but rw ` +
+      `whole-bucket mounts are REFUSED (they cannot be hard-capped). ` +
       `See docs/persistentStorage.md "Configuring XFS/ext4 project quotas".`
   )
 }

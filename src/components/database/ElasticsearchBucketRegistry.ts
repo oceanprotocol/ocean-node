@@ -3,6 +3,7 @@ import { OceanNodeDBConfig } from '../../@types/OceanNode.js'
 import { MAX_RESULT_WINDOW } from './BaseDatabase.js'
 import { BucketRegistry, BucketRow } from './BucketRegistry.js'
 import {
+  assertCompleteSearch,
   createElasticsearchClientWithRetry,
   ensureIndex,
   getOrNull,
@@ -106,11 +107,17 @@ export class ElasticsearchBucketRegistry implements BucketRegistry {
   // stale max that would let allocateProjectId re-issue a live id. size:0 fetches no documents.
   async getMaxProjectId(): Promise<number> {
     const client = await this.client()
+    // Refuse a partial result: Elasticsearch returns one by default when a shard fails, and if
+    // the shard holding the highest projectId is missing the max comes back too low — which would
+    // let allocateProjectId re-issue a live id and merge two buckets into one kernel quota pool.
+    // Fail the allocation instead (same guarantee as searchAllPages / ElasticsearchNodeMetrics).
     const result = await client.search<BucketDoc>({
       index: INDEX,
       size: 0,
+      allow_partial_search_results: false,
       aggs: { maxProjectId: { max: { field: 'projectId' } } }
     })
+    assertCompleteSearch(result, INDEX)
     const agg = result.aggregations?.maxProjectId as { value: number | null } | undefined
     return agg?.value ?? 0
   }

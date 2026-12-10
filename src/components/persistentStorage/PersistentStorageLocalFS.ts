@@ -68,6 +68,13 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     return this.baseFolder
   }
 
+  // The directory that actually holds the bucket subtrees (baseFolder/buckets). The startup quota
+  // probe must test THIS filesystem, not baseFolder: the quota commands tag dirs under here, so if
+  // `buckets` is a different mount than baseFolder the probe would detect the wrong fs/mount point.
+  public getBucketsFolder(): string {
+    return path.join(this.baseFolder, 'buckets')
+  }
+
   private bucketPath(bucketId: string): string {
     return path.join(this.baseFolder, 'buckets', bucketId)
   }
@@ -171,7 +178,12 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
               'Failed to apply the required per-bucket disk quota; bucket not created'
             )
           } else {
-            await persist(null, null) // not applied; leave it unquota'd for reconcile to retry
+            // Not applied (best-effort), but the apply may have partially tagged the tree before
+            // failing (quotaSupport tags the subtree, then sets the limit). Reserve the project id
+            // on the row — size null — so allocateProjectId (max(projectId)+1) can never hand the
+            // same id to another bucket, which would merge both trees into one kernel quota pool.
+            // reconcile retries applying the cap using this reserved id.
+            await persist(null, projectId)
           }
         })
       } catch (e) {
@@ -208,6 +220,10 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       // readdir withFileTypes uses lstat semantics: a planted symlink is isSymbolicLink()
       // (not isFile()) and is skipped here, so it is never listed and never lstat'd further.
       if (!ent.isFile()) continue
+      // Skip our own in-progress upload staging files (.upload-<uuid>): they are regular files in
+      // the bucket dir until the atomic rename publishes them, and must not surface as a partial
+      // object under a name the caller never uploaded.
+      if (ent.name.startsWith('.upload-')) continue
       const filePath = path.join(dir, ent.name)
       const st = await fsp.lstat(filePath)
       if (!st.isFile()) continue
@@ -245,6 +261,11 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       // is not allowed, so (re)apply the quota and refuse the upload if it cannot be enforced.
       // (Best-effort leaves it soft-accounted, as for any bucket created while support was down.)
       if (!(await this.ensureBucketQuotaApplied(bucketId))) {
+        // Remove the dir we just recreated: if it is left behind untagged, the NEXT upload sees
+        // dirExisted===true, skips this restore, and writes to an uncapped bucket under
+        // enforcement. Removing it forces a retry (the row still records the bucket). The dir was
+        // created empty in this call, so nothing of the caller's is lost.
+        await fsp.rm(targetDir, { recursive: true, force: true }).catch(() => {})
         throw new PersistentStorageQuotaExceededError(
           `Bucket ${bucketId} directory was recreated but could not be brought under its disk ` +
             `quota; refusing the upload`
@@ -754,8 +775,16 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       const dir = path.resolve(this.bucketPath(row.bucketId))
       try {
         await fsp.access(dir)
-      } catch {
-        continue // dir not on this disk — nothing to clear here
+      } catch (e: any) {
+        // Only a confirmed absence (ENOENT) means the bucket is not on this disk. Any other error
+        // (e.g. EACCES on an existing dir) leaves a real bucket whose old kernel limit may still
+        // reject writes even though the configured limit is now 0 — report it and continue.
+        if (e?.code !== 'ENOENT') {
+          CORE_LOGGER.error(
+            `Quota clear: cannot access bucket dir ${dir}: ${e?.message ?? e}`
+          )
+        }
+        continue
       }
       const ok = await this.applyBucketQuota(dir, row.projectId, 0)
       if (!ok) {

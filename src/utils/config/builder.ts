@@ -318,11 +318,23 @@ export function buildMergedConfig(): OceanNodeConfig {
   }
 
   // PERSISTENT_STORAGE_QUOTA_ENFORCED overrides persistentStorage.quotaEnforced (bool).
+  // Parse strictly and case-insensitively: the shared booleanFromString only matches lowercase
+  // `true`/`1`/`yes`, so `TRUE` would resolve to false and SILENTLY DISABLE an enforced config —
+  // a fail-open for a security control. An unrecognized value must not override the configured
+  // value either; log it and keep whatever the config file set.
   if (config.PERSISTENT_STORAGE_QUOTA_ENFORCED !== undefined) {
     if (config.persistentStorage) {
-      config.persistentStorage.quotaEnforced = booleanFromString.parse(
-        config.PERSISTENT_STORAGE_QUOTA_ENFORCED
-      )
+      const raw = String(config.PERSISTENT_STORAGE_QUOTA_ENFORCED).trim().toLowerCase()
+      if (['true', '1', 'yes'].includes(raw)) {
+        config.persistentStorage.quotaEnforced = true
+      } else if (['false', '0', 'no'].includes(raw)) {
+        config.persistentStorage.quotaEnforced = false
+      } else if (raw !== '') {
+        CONFIG_LOGGER.error(
+          `PERSISTENT_STORAGE_QUOTA_ENFORCED="${config.PERSISTENT_STORAGE_QUOTA_ENFORCED}" is not a ` +
+            `recognized boolean; keeping the configured value (${config.persistentStorage.quotaEnforced === true})`
+        )
+      }
     }
     delete config.PERSISTENT_STORAGE_QUOTA_ENFORCED
   }
@@ -336,8 +348,16 @@ export function buildMergedConfig(): OceanNodeConfig {
       // quota). An explicit '0' stays valid so an operator can deliberately disable the quota.
       if (typeof raw !== 'string' || raw.trim() !== '') {
         const parsed = Number(raw)
-        if (Number.isFinite(parsed) && parsed >= 0) {
-          config.persistentStorage.maxBucketSizeBytes = Math.floor(parsed)
+        // Require a nonnegative safe integer (bytes). Do NOT floor: this runs after schema
+        // validation, so flooring a fractional value like 0.5 would silently become 0 (no quota)
+        // and reconcile would then clear existing kernel caps. Reject it and keep the config value.
+        if (Number.isSafeInteger(parsed) && parsed >= 0) {
+          config.persistentStorage.maxBucketSizeBytes = parsed
+        } else {
+          CONFIG_LOGGER.error(
+            `PERSISTENT_STORAGE_MAX_BUCKET_SIZE="${raw}" is not a nonnegative integer (bytes); ` +
+              `keeping the configured value`
+          )
         }
       }
     }
