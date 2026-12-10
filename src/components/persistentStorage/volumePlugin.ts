@@ -25,20 +25,33 @@ export function getConfiguredVolumePlugin(config: OceanNodeConfig): string {
 }
 
 /**
+ * Normalize a plugin reference the way Docker resolves a volume driver: lowercase/trim, and default
+ * the tag to `latest` when absent — treating a `:` as a tag separator ONLY when it comes after the
+ * last `/` (so a `registry:port/name` port is not mistaken for a tag). Returns '' for an empty ref.
+ */
+function normalizePluginRef(ref: string): string {
+  const v = (ref || '').trim().toLowerCase()
+  if (!v) return ''
+  const lastSlash = v.lastIndexOf('/')
+  const lastColon = v.lastIndexOf(':')
+  return lastColon > lastSlash ? v : `${v}:latest`
+}
+
+/**
  * Whether an installed plugin name refers to the configured plugin. Docker resolves a volume driver
- * by its **normalized plugin name** — the install `--alias` (e.g. `rclone`), or the full
- * `repo[:tag]` reference — NOT by a segment of the repository path. So matching is an **exact** name
- * comparison, tolerating only the managed-plugin arch `:tag` suffix that `docker plugin ls` appends
- * (e.g. `rclone:latest` vs `rclone`, or `rclone/docker-volume-rclone:amd64` vs
- * `rclone/docker-volume-rclone`). A non-alias install such as `rclone/docker-volume-rclone` does
- * therefore NOT satisfy the default `rclone`: the operator must set `volumePlugin` to the exact
- * installed name (what `docker plugin ls` shows and what `docker volume create -d <name>` needs),
- * because the gate otherwise passes while volume creation later fails to resolve the driver.
+ * by its **normalized reference** — the install `--alias` (e.g. `rclone`) or the full `repo[:tag]`,
+ * with an absent tag defaulting to `:latest` — NOT by a repository-path segment. So matching is an
+ * exact comparison of the normalized references. Consequences: the documented `--alias rclone`
+ * install (`rclone:latest`) satisfies the default `rclone` (→ `rclone:latest`); a **non-alias**
+ * install (`rclone/docker-volume-rclone:amd64`) does NOT satisfy the default `rclone`, and because
+ * the tag is significant it also does not match an untagged `rclone/docker-volume-rclone`
+ * (→ `:latest`) — the operator must set `volumePlugin` to the exact name `docker plugin ls` shows,
+ * including its tag. Otherwise the gate would pass while `docker volume create -d <name>` later
+ * fails to resolve the driver.
  */
 export function pluginNameMatches(installed: string, configured: string): boolean {
-  const strip = (s: string): string => (s || '').split(':')[0].trim().toLowerCase()
-  const a = strip(installed)
-  const b = strip(configured)
+  const a = normalizePluginRef(installed)
+  const b = normalizePluginRef(configured)
   return Boolean(a) && Boolean(b) && a === b
 }
 
@@ -112,6 +125,21 @@ export async function assertVolumePluginAvailable(
   CORE_LOGGER.info(
     `S3 persistent storage: Docker volume plugin '${match.Name}' is installed and enabled${where}.`
   )
+}
+
+/**
+ * Human-readable endpoint for a Docker cluster connection, for failure diagnostics. It mirrors the
+ * client `C2DEngineDocker` actually builds: a TCP connection (`host`+`port`) OVERWRITES a socket
+ * client in the engine constructor, so when both are present the TCP endpoint is the one in use and
+ * is reported here; otherwise the socket path. Returns undefined when neither is set.
+ */
+export function dockerDaemonEndpoint(connection: any): string | undefined {
+  if (!connection || typeof connection !== 'object') return undefined
+  if (connection.host && connection.port) return `${connection.host}:${connection.port}`
+  if (typeof connection.socketPath === 'string' && connection.socketPath) {
+    return connection.socketPath
+  }
+  return undefined
 }
 
 /** Resolve a Docker socket path from the first Docker C2D cluster, else the daemon default. */

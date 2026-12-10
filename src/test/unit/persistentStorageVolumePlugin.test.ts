@@ -6,6 +6,7 @@ import {
   DEFAULT_VOLUME_PLUGIN,
   assertVolumePluginAvailable,
   checkVolumePluginForConfig,
+  dockerDaemonEndpoint,
   getConfiguredVolumePlugin,
   pluginNameMatches
 } from '../../components/persistentStorage/volumePlugin.js'
@@ -35,25 +36,39 @@ describe('persistent storage volume-plugin gate (unit)', () => {
   })
 
   describe('pluginNameMatches', () => {
-    it('matches exactly', () => {
+    it('matches exactly (both untagged default to :latest)', () => {
       expect(
         pluginNameMatches('rclone/docker-volume-rclone', 'rclone/docker-volume-rclone')
-      ).to.equal(true)
-    })
-    it('ignores the arch :tag suffix', () => {
-      expect(
-        pluginNameMatches(
-          'rclone/docker-volume-rclone:amd64',
-          'rclone/docker-volume-rclone'
-        )
       ).to.equal(true)
     })
     it('matches the documented --alias install (installed rclone:latest vs configured rclone)', () => {
       expect(pluginNameMatches('rclone:latest', 'rclone')).to.equal(true)
     })
+    it('treats the tag as significant: :amd64 install does not match an untagged ref', () => {
+      // Docker normalizes an untagged name to :latest, so `:amd64` ≠ untagged (→ :latest). The
+      // operator must set volumePlugin to the exact installed name including its tag.
+      expect(
+        pluginNameMatches(
+          'rclone/docker-volume-rclone:amd64',
+          'rclone/docker-volume-rclone'
+        )
+      ).to.equal(false)
+      expect(
+        pluginNameMatches(
+          'rclone/docker-volume-rclone:amd64',
+          'rclone/docker-volume-rclone:amd64'
+        )
+      ).to.equal(true)
+    })
+    it('does not mistake a registry port for a tag', () => {
+      expect(
+        pluginNameMatches('localhost:5000/rclone:latest', 'localhost:5000/rclone')
+      ).to.equal(true)
+      expect(
+        pluginNameMatches('localhost:5000/rclone:v2', 'localhost:5000/rclone')
+      ).to.equal(false)
+    })
     it('does NOT treat a non-alias full install as the default rclone', () => {
-      // Docker resolves the exact driver name, not a repo-path segment: a full-name install does
-      // not satisfy the default `rclone`; the operator must set volumePlugin to the exact name.
       expect(pluginNameMatches('rclone/docker-volume-rclone', 'rclone')).to.equal(false)
       expect(pluginNameMatches('rclone:latest', 'rclone/docker-volume-rclone')).to.equal(
         false
@@ -70,15 +85,39 @@ describe('persistent storage volume-plugin gate (unit)', () => {
     })
   })
 
+  describe('dockerDaemonEndpoint', () => {
+    it('returns the socket path for a socket-only connection', () => {
+      expect(dockerDaemonEndpoint({ socketPath: '/var/run/docker.sock' })).to.equal(
+        '/var/run/docker.sock'
+      )
+    })
+    it('prefers host:port (the client the engine ends up using) over a socket path', () => {
+      // C2DEngineDocker builds a socket client first, then overwrites it with a TCP client when
+      // host+port are set — so when both exist the TCP endpoint is the one actually in use.
+      expect(
+        dockerDaemonEndpoint({
+          socketPath: '/var/run/docker.sock',
+          protocol: 'https',
+          host: 'dockerd.internal',
+          port: 2376
+        })
+      ).to.equal('dockerd.internal:2376')
+    })
+    it('returns undefined when neither is set', () => {
+      expect(dockerDaemonEndpoint({})).to.equal(undefined)
+      expect(dockerDaemonEndpoint(undefined)).to.equal(undefined)
+    })
+  })
+
   describe('assertVolumePluginAvailable', () => {
     const okClient = (plugins: Array<{ Name: string; Enabled: boolean }>) => ({
       listPlugins: async () => plugins
     })
 
-    it('resolves when the plugin is installed and enabled', async () => {
+    it('resolves when the plugin is installed and enabled (exact name incl. tag)', async () => {
       await assertVolumePluginAvailable(
         okClient([{ Name: 'rclone/docker-volume-rclone:amd64', Enabled: true }]),
-        'rclone/docker-volume-rclone'
+        'rclone/docker-volume-rclone:amd64'
       )
     })
 
@@ -107,7 +146,7 @@ describe('persistent storage volume-plugin gate (unit)', () => {
       try {
         await assertVolumePluginAvailable(
           okClient([{ Name: 'rclone/docker-volume-rclone:amd64', Enabled: false }]),
-          'rclone/docker-volume-rclone'
+          'rclone/docker-volume-rclone:amd64'
         )
       } catch (e: any) {
         caught = e
@@ -192,19 +231,21 @@ describe('persistent storage volume-plugin gate (unit)', () => {
       ])
     })
 
-    it('throws naming the first daemon that is missing the plugin', async () => {
+    it('throws naming the endpoint of the daemon missing the plugin', async () => {
+      // Labels carry the real daemon endpoint (as index.ts derives via dockerDaemonEndpoint), so the
+      // failure points at the daemon the operator must fix.
       let caught: any
       try {
         await checkVolumePluginForConfig(cfg(), [
-          { docker: okClient(installed), label: 'docker engine #0' },
-          { docker: okClient([]), label: 'docker engine #1' }
+          { docker: okClient(installed), label: 'docker engine /var/run/docker.sock' },
+          { docker: okClient([]), label: 'docker engine dockerd.internal:2376' }
         ])
       } catch (e: any) {
         caught = e
       }
       expect(caught, 'expected a missing-plugin error').to.be.an('error')
       expect(caught.message).to.contain('not installed')
-      expect(caught.message).to.contain('docker engine #1')
+      expect(caught.message).to.contain('dockerd.internal:2376')
     })
   })
 })

@@ -13,6 +13,7 @@ import { PersistentStorageS3 } from '../../components/persistentStorage/Persiste
 import { PersistentStorageAccessDeniedError } from '../../components/persistentStorage/PersistentStorageFactory.js'
 import { PersistentStorageConfigSchema } from '../../utils/config/schemas.js'
 import {
+  hasUnresolvedPersistentStorageSecret,
   redactPersistentStorageSecrets,
   restorePersistentStorageSecrets
 } from '../../utils/config/builder.js'
@@ -752,6 +753,84 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
       const parsed = JSON.parse(target.persistentStorage)
       expect(parsed.options.secretAccessKey).to.equal('supersecret')
       expect(parsed.options.accessKeyId).to.equal('AKIAREAL')
+    })
+
+    it('restores when target is a double-encoded JSON string', () => {
+      const target: any = {
+        persistentStorage: JSON.stringify(
+          JSON.stringify({ type: 's3', options: { ...masked } })
+        )
+      }
+      const source: any = { persistentStorage: { type: 's3', options: { ...real } } }
+      restorePersistentStorageSecrets(target, source)
+      // re-serialized to a single-encoded string, with the secrets restored
+      const parsed = JSON.parse(target.persistentStorage)
+      expect(parsed.options.secretAccessKey).to.equal('supersecret')
+    })
+  })
+
+  describe('hasUnresolvedPersistentStorageSecret (push poison-value guard)', () => {
+    it('is true when a secret is still the placeholder (no source to restore from)', () => {
+      const cfg: any = {
+        persistentStorage: {
+          type: 's3',
+          options: {
+            bucket: 'b',
+            accessKeyId: 'AKIAREAL',
+            secretAccessKey: '[*** HIDDEN CONTENT ***]'
+          }
+        }
+      }
+      expect(hasUnresolvedPersistentStorageSecret(cfg)).to.equal(true)
+    })
+
+    it('is false once real credentials are present', () => {
+      const cfg: any = {
+        persistentStorage: {
+          type: 's3',
+          options: { bucket: 'b', accessKeyId: 'AKIAREAL', secretAccessKey: 'real' }
+        }
+      }
+      expect(hasUnresolvedPersistentStorageSecret(cfg)).to.equal(false)
+    })
+
+    it('detects an unresolved placeholder inside a JSON-string config', () => {
+      const cfg: any = {
+        persistentStorage: JSON.stringify({
+          type: 's3',
+          options: { bucket: 'b', secretAccessKey: '[*** HIDDEN CONTENT ***]' }
+        })
+      }
+      expect(hasUnresolvedPersistentStorageSecret(cfg)).to.equal(true)
+    })
+
+    it('is false for localfs / missing options', () => {
+      expect(
+        hasUnresolvedPersistentStorageSecret({
+          persistentStorage: { type: 'localfs', options: { folder: '/x' } }
+        })
+      ).to.equal(false)
+      expect(hasUnresolvedPersistentStorageSecret({})).to.equal(false)
+    })
+  })
+
+  describe('redactPersistentStorageSecrets (double-encoded JSON string)', () => {
+    it('masks secrets inside a double-encoded persistentStorage string', () => {
+      const cfg: any = {
+        persistentStorage: JSON.stringify(
+          JSON.stringify({
+            type: 's3',
+            options: {
+              bucket: 'b',
+              accessKeyId: 'AKIAREAL',
+              secretAccessKey: 'supersecret'
+            }
+          })
+        )
+      }
+      redactPersistentStorageSecrets(cfg)
+      expect(cfg.persistentStorage).to.not.contain('supersecret')
+      expect(cfg.persistentStorage).to.not.contain('AKIAREAL')
     })
   })
 

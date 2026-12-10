@@ -8,7 +8,10 @@ import { KeyManager } from './components/KeyManager/index.js'
 import { BlockchainRegistry } from './components/BlockchainRegistry/index.js'
 import { httpRoutes } from './components/httpRoutes/index.js'
 import { getConfiguration, computeCodebaseHash } from './utils/index.js'
-import { checkVolumePluginForConfig } from './components/persistentStorage/volumePlugin.js'
+import {
+  checkVolumePluginForConfig,
+  dockerDaemonEndpoint
+} from './components/persistentStorage/volumePlugin.js'
 
 import {
   enableFileLoggingFallback,
@@ -226,11 +229,11 @@ if (config.persistentStorage?.enabled && config.persistentStorage.type === 's3')
   const dockerDaemons = (oceanNode.getC2DEngines()?.getAllEngines() ?? [])
     .map((engine: any, i: number) => {
       if (!engine?.docker) return null
-      // Label the daemon by its actual endpoint (socket path or host:port) so a multi-daemon
-      // failure names the daemon the operator must fix, not just an index.
-      const conn = engine.getC2DConfig?.()?.connection
+      // Label the daemon by the endpoint its client actually uses (TCP host:port when configured,
+      // since that overwrites a socket client; else the socket path) so a multi-daemon failure
+      // names the daemon the operator must fix, not just an index.
       const endpoint =
-        conn?.socketPath || (conn?.host ? `${conn.host}:${conn.port ?? ''}` : `#${i}`)
+        dockerDaemonEndpoint(engine.getC2DConfig?.()?.connection) || `#${i}`
       return { docker: engine.docker, label: `docker engine ${endpoint}` }
     })
     .filter((d: any): d is { docker: any; label: string } => d !== null)

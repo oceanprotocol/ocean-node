@@ -405,6 +405,31 @@ export const HIDDEN_SECRET_PLACEHOLDER = '[*** HIDDEN CONTENT ***]'
 
 const PERSISTENT_STORAGE_SECRET_KEYS = ['secretAccessKey', 'accessKeyId'] as const
 
+// Parse the string forms of `persistentStorage` that PersistentStorageConfigSchema accepts (a plain
+// JSON object string, a double-encoded JSON string, and a single-quoted variant), to an object.
+// Returns undefined when the value is not one of those.
+function parsePersistentStorageString(val: string): any | undefined {
+  const tryParse = (s: string): any => {
+    try {
+      return JSON.parse(s)
+    } catch {
+      return undefined
+    }
+  }
+  const parsed = tryParse(val)
+  if (parsed !== undefined) {
+    // double-encoded JSON (e.g. "\"{...}\"") parses first to a string, then to the object
+    if (typeof parsed === 'string') {
+      const twice = tryParse(parsed)
+      return twice && typeof twice === 'object' ? twice : undefined
+    }
+    return typeof parsed === 'object' ? parsed : undefined
+  }
+  // single-quoted JSON (a common docker-compose/shell mistake the schema also tolerates)
+  const normalized = tryParse(val.replace(/'/g, '"'))
+  return normalized && typeof normalized === 'object' ? normalized : undefined
+}
+
 // `persistentStorage` may be an object (config file) or a JSON string (the env-var form the schema
 // also accepts, which can be saved back verbatim by pushConfig). This resolves its `options` to a
 // mutable object either way and returns a `writeBack` that re-serializes a string form after
@@ -417,12 +442,7 @@ function accessPersistentStorageOptions(
     return { options: ps.options, writeBack: () => {} }
   }
   if (typeof ps === 'string') {
-    let parsed: any
-    try {
-      parsed = JSON.parse(ps)
-    } catch {
-      return null
-    }
+    const parsed = parsePersistentStorageString(ps)
     if (!parsed || typeof parsed !== 'object') return null
     return {
       options: parsed.options,
@@ -471,6 +491,19 @@ export function restorePersistentStorageSecrets(target: any, source: any): void 
     }
   }
   if (changed) tAccess.writeBack()
+}
+
+// Whether any persistent-storage S3 secret is still the redaction placeholder — i.e. an echoed
+// config whose masked credential could not be restored (no stored value to restore from, e.g. S3
+// configured only through the PERSISTENT_STORAGE env var). Saving such a value would write the
+// placeholder as the credential, so pushConfig rejects it rather than persist a poison value.
+// Handles the object and JSON-string forms of `persistentStorage`.
+export function hasUnresolvedPersistentStorageSecret(config: any): boolean {
+  const options = accessPersistentStorageOptions(config)?.options
+  if (!options || typeof options !== 'object') return false
+  return PERSISTENT_STORAGE_SECRET_KEYS.some(
+    (key) => options[key] === HIDDEN_SECRET_PLACEHOLDER
+  )
 }
 
 export async function printCurrentConfig() {
