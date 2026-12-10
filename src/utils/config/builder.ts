@@ -405,16 +405,49 @@ export const HIDDEN_SECRET_PLACEHOLDER = '[*** HIDDEN CONTENT ***]'
 
 const PERSISTENT_STORAGE_SECRET_KEYS = ['secretAccessKey', 'accessKeyId'] as const
 
-// Redact persistent-storage S3 credentials in place. Used by the admin config-read/write
-// endpoints, which echo the config back to the caller and must not leak long-lived secrets
-// (parity with the privateKey redaction). Safe to call on any config shape.
-export function redactPersistentStorageSecrets(config: any): void {
-  const options = config?.persistentStorage?.options
-  if (options && typeof options === 'object') {
-    for (const key of PERSISTENT_STORAGE_SECRET_KEYS) {
-      if (options[key]) options[key] = HIDDEN_SECRET_PLACEHOLDER
+// `persistentStorage` may be an object (config file) or a JSON string (the env-var form the schema
+// also accepts, which can be saved back verbatim by pushConfig). This resolves its `options` to a
+// mutable object either way and returns a `writeBack` that re-serializes a string form after
+// mutation, so the secret helpers below cover both shapes (an object is mutated in place).
+function accessPersistentStorageOptions(
+  config: any
+): { options: any; writeBack: () => void } | null {
+  const ps = config?.persistentStorage
+  if (ps && typeof ps === 'object') {
+    return { options: ps.options, writeBack: () => {} }
+  }
+  if (typeof ps === 'string') {
+    let parsed: any
+    try {
+      parsed = JSON.parse(ps)
+    } catch {
+      return null
+    }
+    if (!parsed || typeof parsed !== 'object') return null
+    return {
+      options: parsed.options,
+      writeBack: () => (config.persistentStorage = JSON.stringify(parsed))
     }
   }
+  return null
+}
+
+// Redact persistent-storage S3 credentials in place. Used by the admin config-read/write
+// endpoints, which echo the config back to the caller and must not leak long-lived secrets
+// (parity with the privateKey redaction). Safe to call on any config shape, including the
+// JSON-string form of `persistentStorage` (parsed, redacted, and re-serialized).
+export function redactPersistentStorageSecrets(config: any): void {
+  const access = accessPersistentStorageOptions(config)
+  const options = access?.options
+  if (!options || typeof options !== 'object') return
+  let changed = false
+  for (const key of PERSISTENT_STORAGE_SECRET_KEYS) {
+    if (options[key]) {
+      options[key] = HIDDEN_SECRET_PLACEHOLDER
+      changed = true
+    }
+  }
+  if (changed) access.writeBack()
 }
 
 // Undo an echoed redaction before a config is persisted. pushConfig may receive back a config that
@@ -422,14 +455,22 @@ export function redactPersistentStorageSecrets(config: any): void {
 // HIDDEN_SECRET_PLACEHOLDER — writing that placeholder would clobber the real credential (and the
 // handler would then echo it back masked, hiding the corruption). For each secret still equal to
 // the placeholder, restore the real value from `source` (the current on-disk config). A credential
-// the caller actually changed is not the placeholder, so it passes through unchanged.
+// the caller actually changed is not the placeholder, so it passes through unchanged. Both
+// `target` and `source` may carry `persistentStorage` as an object or a JSON string.
 export function restorePersistentStorageSecrets(target: any, source: any): void {
-  const t = target?.persistentStorage?.options
-  const s = source?.persistentStorage?.options
+  const tAccess = accessPersistentStorageOptions(target)
+  const sAccess = accessPersistentStorageOptions(source)
+  const t = tAccess?.options
+  const s = sAccess?.options
   if (!t || typeof t !== 'object' || !s || typeof s !== 'object') return
+  let changed = false
   for (const key of PERSISTENT_STORAGE_SECRET_KEYS) {
-    if (t[key] === HIDDEN_SECRET_PLACEHOLDER) t[key] = s[key]
+    if (t[key] === HIDDEN_SECRET_PLACEHOLDER) {
+      t[key] = s[key]
+      changed = true
+    }
   }
+  if (changed) tAccess.writeBack()
 }
 
 export async function printCurrentConfig() {

@@ -181,8 +181,13 @@ container, so the untrusted job container does **not** need `CAP_SYS_ADMIN`.
   docker plugin install rclone/docker-volume-rclone:amd64 --alias rclone \
     --grant-all-permissions args="-v --allow-other"
   ```
-  The plugin name is configurable via `options.volumePlugin`; matching tolerates the `:tag` suffix
-  and an install `--alias`.
+  The plugin name is configurable via `options.volumePlugin`. Detection is an **exact** match of the
+  configured name against an installed plugin, tolerating only the arch `:tag` suffix that
+  `docker plugin ls` appends (so the documented `--alias rclone` install, shown as `rclone:latest`,
+  satisfies the default `rclone`). An install **without** `--alias` (shown as
+  `rclone/docker-volume-rclone:…`) does **not** satisfy the default `rclone` — Docker resolves the
+  exact driver name, not a repository-path segment — so set `volumePlugin` to the exact installed
+  name (as `docker plugin ls` shows it) in that case.
 
 > **Size enforcement is the object store's job, and may be eventual.** A plugin live-mount is a FUSE
 > view of the remote, not a fixed-size filesystem. With `vfs-cache-mode: minimal` a write-only output
@@ -192,6 +197,14 @@ container, so the untrusted job container does **not** need `CAP_SYS_ADMIN`.
 > over quota can still be accepted, with rejection only on later writes once usage stats catch up. Do
 > not rely on the mount for exact, immediate quota enforcement. The `vfs-cache-max-size` cap above
 > bounds only the **local** read+write cache (host disk), not the object store's total usage.
+>
+> **Plan for local cache disk, and note the cap is not a hard limit.** A file opened **read+write**
+> on a writable mount is buffered to the volume plugin's local cache before upload, so the daemon
+> host needs free disk for it independently of the S3 bucket's own quota — a full cache filesystem
+> can fail writes **even when the bucket is below quota**. `vfs-cache-max-size` is a target rclone
+> works toward by evicting already-uploaded data, **not a hard ceiling**: it can be exceeded, in
+> particular by files that are still open (rclone cannot evict dirty or open files). Size the cap
+> below the daemon's free disk and leave headroom.
 
 > **Concurrent read-write of one bucket across containers is unsafe on S3** (no locking;
 > last-writer-wins at `PUT`; no cross-mount cache coherence). Mount a bucket read-write in at most
@@ -224,7 +237,9 @@ Key fields:
       mount buckets into compute (see [S3 + compute mounting](#s3--compute-mounting-phase-3)) — this
       is the install `--alias`, i.e. what `docker volume create -d <name>` uses, not the install
       image. Required to be installed+enabled at startup when the `s3` backend is enabled. Detection
-      tolerates the `:tag` suffix and the alias vs the full image reference.
+      is an **exact** name match, tolerating only the arch `:tag` suffix — a non-alias install must
+      set this to the exact name `docker plugin ls` reports (the default `rclone` matches only an
+      `--alias rclone` install).
     - `vfsCacheMaxSize` (optional): fallback cap for the writable-mount read+write VFS cache, as an
       rclone size string (e.g. `"2G"`, `"500M"`). Used only when a job/service has **no** disk
       reservation to size the cap from; when a reservation exists it is overridden by that per-job

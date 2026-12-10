@@ -32,6 +32,7 @@ import ipaddr from 'ipaddr.js'
 import {
   CreateBucketCommand,
   DeleteObjectCommand,
+  HeadBucketCommand,
   ListObjectsV2Command,
   S3Client
 } from '@aws-sdk/client-s3'
@@ -187,19 +188,36 @@ describe('PersistentStorageS3 integration (live S3 endpoint)', function () {
     }
     s3Client = createTestS3Client()
 
-    // Ensure the real bucket exists (idempotent: tolerate "already exists").
+    // Prefer a pre-provisioned bucket: HeadBucket first, so credentials that can read/write but
+    // NOT create buckets still run the suite. Only attempt CreateBucket when the bucket is missing.
+    let bucketExists = false
     try {
-      await s3Client.send(new CreateBucketCommand({ Bucket: S3_TEST_BUCKET }))
+      await s3Client.send(new HeadBucketCommand({ Bucket: S3_TEST_BUCKET }))
+      bucketExists = true
     } catch (err: any) {
-      const alreadyExists =
-        err.name === 'BucketAlreadyExists' ||
-        err.Code === 'BucketAlreadyExists' ||
-        err.Code === 'BucketAlreadyOwnedByYou' ||
-        err.$metadata?.httpStatusCode === 409
-      if (!alreadyExists) {
-        // Endpoint unreachable / auth failure → no S3 available: skip rather than fail.
+      const status = err.$metadata?.httpStatusCode
+      const missing =
+        status === 404 || err.name === 'NotFound' || err.name === 'NoSuchBucket'
+      if (!missing) {
+        // Not a "missing bucket" answer → endpoint unreachable / auth failure: no usable S3, skip.
         this.skip()
         return
+      }
+    }
+    if (!bucketExists) {
+      // Bucket missing: try to create it. If the credentials cannot create buckets, skip.
+      try {
+        await s3Client.send(new CreateBucketCommand({ Bucket: S3_TEST_BUCKET }))
+      } catch (err: any) {
+        const alreadyExists =
+          err.name === 'BucketAlreadyExists' ||
+          err.Code === 'BucketAlreadyExists' ||
+          err.Code === 'BucketAlreadyOwnedByYou' ||
+          err.$metadata?.httpStatusCode === 409
+        if (!alreadyExists) {
+          this.skip()
+          return
+        }
       }
     }
 

@@ -26,7 +26,9 @@ export interface PersistentStorageS3Options {
    * i.e. the name `docker volume create -d <name>` uses — the install `--alias`. Defaults to
    * `rclone` (we document installing `rclone/docker-volume-rclone` with `--alias rclone`). At startup
    * the node requires this plugin to be installed+enabled, else it refuses to enable S3 persistent
-   * storage. Detection is tolerant of the `:tag` suffix and of the alias vs the full image reference.
+   * storage. Detection is an exact name match tolerating only the arch `:tag` suffix, so a non-alias
+   * install must set this to the exact name `docker plugin ls` reports (the default `rclone` matches
+   * only an `--alias rclone` install).
    */
   volumePlugin?: string
   /**

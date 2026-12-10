@@ -12,7 +12,10 @@ import type {
 import { PersistentStorageS3 } from '../../components/persistentStorage/PersistentStorageS3.js'
 import { PersistentStorageAccessDeniedError } from '../../components/persistentStorage/PersistentStorageFactory.js'
 import { PersistentStorageConfigSchema } from '../../utils/config/schemas.js'
-import { redactPersistentStorageSecrets } from '../../utils/config/builder.js'
+import {
+  redactPersistentStorageSecrets,
+  restorePersistentStorageSecrets
+} from '../../utils/config/builder.js'
 
 // In-memory BucketRegistry so the backend's registry layer runs for real without a DB.
 class MemoryBucketRegistry implements BucketRegistry {
@@ -496,6 +499,19 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
       expect(put?.input.Key).to.equal(`root/buckets/${bucketId}/${FILE}`)
     })
 
+    it('returns the streamed byte count when the post-upload HEAD fails (upload committed)', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      // The multipart upload succeeds, then the follow-up HeadObject fails (e.g. a transient 503):
+      // the write is already committed, so uploadFile must NOT report it as a failure.
+      client.headError = { name: 'ServiceUnavailable', status: 503 }
+      const body = Buffer.from('abcde')
+      const info = await backend.uploadFile(bucketId, FILE, Readable.from(body), OWNER)
+      expect(info.name).to.equal(FILE)
+      expect(info.size).to.equal(body.length)
+      expect(info.lastModified).to.be.a('number').and.greaterThan(0)
+    })
+
     it('rejects an invalid fileName before any S3 call', async () => {
       const { backend, registry, client } = makeBackend()
       const bucketId = await seedBucket(registry)
@@ -670,6 +686,72 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
       expect(() => redactPersistentStorageSecrets(cfg)).to.not.throw()
       expect(() => redactPersistentStorageSecrets({})).to.not.throw()
       expect(cfg.persistentStorage.options.folder).to.equal('/x')
+    })
+
+    it('masks secrets when persistentStorage is a JSON string (env-var form)', () => {
+      const cfg: any = {
+        persistentStorage: JSON.stringify({
+          type: 's3',
+          options: {
+            bucket: 'b',
+            accessKeyId: 'AKIAREAL',
+            secretAccessKey: 'supersecret'
+          }
+        })
+      }
+      redactPersistentStorageSecrets(cfg)
+      // still a string, but the secrets inside are masked (no plaintext echoed)
+      expect(cfg.persistentStorage).to.be.a('string')
+      expect(cfg.persistentStorage).to.not.contain('supersecret')
+      expect(cfg.persistentStorage).to.not.contain('AKIAREAL')
+      const parsed = JSON.parse(cfg.persistentStorage)
+      expect(parsed.options.secretAccessKey).to.equal('[*** HIDDEN CONTENT ***]')
+      expect(parsed.options.accessKeyId).to.equal('[*** HIDDEN CONTENT ***]')
+      expect(parsed.options.bucket).to.equal('b')
+    })
+  })
+
+  describe('restorePersistentStorageSecrets (push round-trip safety)', () => {
+    const real = { bucket: 'b', accessKeyId: 'AKIAREAL', secretAccessKey: 'supersecret' }
+    const masked = {
+      bucket: 'b',
+      accessKeyId: '[*** HIDDEN CONTENT ***]',
+      secretAccessKey: '[*** HIDDEN CONTENT ***]'
+    }
+
+    it('restores placeholder secrets from the source (object form)', () => {
+      const target: any = { persistentStorage: { type: 's3', options: { ...masked } } }
+      const source: any = { persistentStorage: { type: 's3', options: { ...real } } }
+      restorePersistentStorageSecrets(target, source)
+      expect(target.persistentStorage.options.secretAccessKey).to.equal('supersecret')
+      expect(target.persistentStorage.options.accessKeyId).to.equal('AKIAREAL')
+    })
+
+    it('leaves an explicitly changed secret untouched', () => {
+      const target: any = {
+        persistentStorage: {
+          type: 's3',
+          options: { ...masked, secretAccessKey: 'brand-new-secret' }
+        }
+      }
+      const source: any = { persistentStorage: { type: 's3', options: { ...real } } }
+      restorePersistentStorageSecrets(target, source)
+      expect(target.persistentStorage.options.secretAccessKey).to.equal(
+        'brand-new-secret'
+      )
+      // the still-masked accessKeyId is restored
+      expect(target.persistentStorage.options.accessKeyId).to.equal('AKIAREAL')
+    })
+
+    it('restores when target persistentStorage is a JSON string', () => {
+      const target: any = {
+        persistentStorage: JSON.stringify({ type: 's3', options: { ...masked } })
+      }
+      const source: any = { persistentStorage: { type: 's3', options: { ...real } } }
+      restorePersistentStorageSecrets(target, source)
+      const parsed = JSON.parse(target.persistentStorage)
+      expect(parsed.options.secretAccessKey).to.equal('supersecret')
+      expect(parsed.options.accessKeyId).to.equal('AKIAREAL')
     })
   })
 

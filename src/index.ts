@@ -224,9 +224,15 @@ registerComputeGauges(oceanNode.getC2DEngines())
 // that cannot mount. (With no Docker engines it falls back to a one-off socket probe.)
 if (config.persistentStorage?.enabled && config.persistentStorage.type === 's3') {
   const dockerDaemons = (oceanNode.getC2DEngines()?.getAllEngines() ?? [])
-    .map((engine: any, i: number) =>
-      engine?.docker ? { docker: engine.docker, label: `docker engine #${i}` } : null
-    )
+    .map((engine: any, i: number) => {
+      if (!engine?.docker) return null
+      // Label the daemon by its actual endpoint (socket path or host:port) so a multi-daemon
+      // failure names the daemon the operator must fix, not just an index.
+      const conn = engine.getC2DConfig?.()?.connection
+      const endpoint =
+        conn?.socketPath || (conn?.host ? `${conn.host}:${conn.port ?? ''}` : `#${i}`)
+      return { docker: engine.docker, label: `docker engine ${endpoint}` }
+    })
     .filter((d: any): d is { docker: any; label: string } => d !== null)
   try {
     await checkVolumePluginForConfig(config, dockerDaemons)

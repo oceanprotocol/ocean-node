@@ -48,11 +48,16 @@ describe('persistent storage volume-plugin gate (unit)', () => {
         )
       ).to.equal(true)
     })
-    it('matches an alias against the full reference (either direction)', () => {
+    it('matches the documented --alias install (installed rclone:latest vs configured rclone)', () => {
+      expect(pluginNameMatches('rclone:latest', 'rclone')).to.equal(true)
+    })
+    it('does NOT treat a non-alias full install as the default rclone', () => {
+      // Docker resolves the exact driver name, not a repo-path segment: a full-name install does
+      // not satisfy the default `rclone`; the operator must set volumePlugin to the exact name.
+      expect(pluginNameMatches('rclone/docker-volume-rclone', 'rclone')).to.equal(false)
       expect(pluginNameMatches('rclone:latest', 'rclone/docker-volume-rclone')).to.equal(
-        true
+        false
       )
-      expect(pluginNameMatches('rclone/docker-volume-rclone', 'rclone')).to.equal(true)
     })
     it('does not match a different plugin', () => {
       expect(pluginNameMatches('rexray/s3fs', 'rclone/docker-volume-rclone')).to.equal(
@@ -77,10 +82,10 @@ describe('persistent storage volume-plugin gate (unit)', () => {
       )
     })
 
-    it('resolves matching by alias', async () => {
+    it('resolves matching by alias (installed rclone:latest, configured default rclone)', async () => {
       await assertVolumePluginAvailable(
         okClient([{ Name: 'rclone:latest', Enabled: true }]),
-        'rclone/docker-volume-rclone'
+        'rclone'
       )
     })
 
@@ -160,7 +165,9 @@ describe('persistent storage volume-plugin gate (unit)', () => {
     const okClient = (plugins: Array<{ Name: string; Enabled: boolean }>) => ({
       listPlugins: async () => plugins
     })
-    const installed = [{ Name: 'rclone/docker-volume-rclone:amd64', Enabled: true }]
+    // cfg() sets no volumePlugin → the default `rclone` is expected, so the installed name must
+    // normalize to `rclone` (the documented `--alias rclone` install shows `rclone:latest`).
+    const installed = [{ Name: 'rclone:latest', Enabled: true }]
 
     it('is a no-op when persistent storage is disabled or not s3', async () => {
       const bad = okClient([]) // would throw if ever checked

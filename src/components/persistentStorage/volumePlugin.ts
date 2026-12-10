@@ -25,26 +25,21 @@ export function getConfiguredVolumePlugin(config: OceanNodeConfig): string {
 }
 
 /**
- * Whether an installed plugin name refers to the configured plugin. Docker reports managed plugins
- * with an arch `:tag` (e.g. `rclone/docker-volume-rclone:amd64`) and an operator may install under
- * an `--alias` (e.g. just `rclone`). Matching is therefore tolerant of the `:tag` suffix, of a
- * shared repo (last) `/`-segment, and of a single-segment alias equal to any segment of the full
- * reference (e.g. alias `rclone` vs `rclone/docker-volume-rclone`).
+ * Whether an installed plugin name refers to the configured plugin. Docker resolves a volume driver
+ * by its **normalized plugin name** — the install `--alias` (e.g. `rclone`), or the full
+ * `repo[:tag]` reference — NOT by a segment of the repository path. So matching is an **exact** name
+ * comparison, tolerating only the managed-plugin arch `:tag` suffix that `docker plugin ls` appends
+ * (e.g. `rclone:latest` vs `rclone`, or `rclone/docker-volume-rclone:amd64` vs
+ * `rclone/docker-volume-rclone`). A non-alias install such as `rclone/docker-volume-rclone` does
+ * therefore NOT satisfy the default `rclone`: the operator must set `volumePlugin` to the exact
+ * installed name (what `docker plugin ls` shows and what `docker volume create -d <name>` needs),
+ * because the gate otherwise passes while volume creation later fails to resolve the driver.
  */
 export function pluginNameMatches(installed: string, configured: string): boolean {
   const strip = (s: string): string => (s || '').split(':')[0].trim().toLowerCase()
   const a = strip(installed)
   const b = strip(configured)
-  if (!a || !b) return false
-  if (a === b) return true
-  const aSegs = a.split('/')
-  const bSegs = b.split('/')
-  // same repo (last) segment, e.g. '.../docker-volume-rclone' on both sides
-  if (aSegs[aSegs.length - 1] === bSegs[bSegs.length - 1]) return true
-  // a single-segment alias that equals any segment of the fuller reference, either direction
-  if (aSegs.length === 1 && bSegs.includes(a)) return true
-  if (bSegs.length === 1 && aSegs.includes(b)) return true
-  return false
+  return Boolean(a) && Boolean(b) && a === b
 }
 
 /** Minimal shape of the Docker client used here (keeps the plugin check unit-testable). */
@@ -96,10 +91,12 @@ export async function assertVolumePluginAvailable(
   const match = (plugins ?? []).find((p) => pluginNameMatches(p.Name, pluginName))
   if (!match) {
     // Only suggest the rclone install command when the default plugin is the one missing; for a
-    // custom-configured plugin, naming an rclone command would be misleading.
+    // custom-configured plugin, naming an rclone command would be misleading. For the default,
+    // also point at the common case of an already-installed plugin under a non-matching name.
     const hint =
       pluginName === DEFAULT_VOLUME_PLUGIN
-        ? ` Install it, e.g. '${VOLUME_PLUGIN_INSTALL_HINT}'.`
+        ? ` Install it, e.g. '${VOLUME_PLUGIN_INSTALL_HINT}', or if it is already installed under ` +
+          `a different name set persistentStorage.options.volumePlugin to that exact name.`
         : ' Install and enable it on the Docker daemon.'
     throw new Error(
       `S3 persistent storage requires the Docker volume plugin '${pluginName}'${where}, which is ` +
