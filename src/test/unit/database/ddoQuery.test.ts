@@ -3,15 +3,20 @@ import { getAddress } from 'ethers'
 import type { Client } from '@elastic/elasticsearch'
 import {
   AbstractDdoDatabase,
-  QueryError,
-  TagCount
+  QueryError
 } from '../../../components/database/BaseDatabase.js'
+import { Readable } from 'stream'
 import {
+  DDO_FIELDS,
   assetConditions,
-  pageOf,
   parseQueryRequest,
   sortOf
 } from '../../../components/database/assetQuery.js'
+import { QueryHandler } from '../../../components/core/handler/queryHandler.js'
+import { PROTOCOL_COMMANDS } from '../../../utils/constants.js'
+import { streamToObject } from '../../../utils/util.js'
+import { runItemQuery } from '../../../components/core/handler/itemQueryHandler.js'
+import { parseItemQuery } from '../../../components/database/itemQuery.js'
 import { SqlDdoDatabase } from '../../../components/database/sql/SqlDdo.js'
 import { SqlDocuments } from '../../../components/database/sql/SqlDocuments.js'
 import type { SqlClient } from '../../../components/database/sql/SqlClient.js'
@@ -147,7 +152,8 @@ const C = v5(
       name: 'Sea level archive',
       description: { value: 'Tide gauges' },
       author: 'OPF',
-      tags: ['climate'],
+      // more than 100 tags; in text order, tag99 is the last
+      tags: ['climate', ...Array.from({ length: 100 }, (_, i) => `tag${i}`)],
       created: '2026-03-10T00:00:00Z'
     },
     services: [
@@ -172,6 +178,10 @@ const C = v5(
     symbol: 'SEA'
   }
 )
+// more than 100 prices, as many exchanges of one datatoken give; 399 is the last
+C.indexedMetadata.stats[0].prices.push(
+  ...Array.from({ length: 100 }, (_, i) => ({ type: 'fixedrate', price: `${300 + i}` }))
+)
 const D = v5(
   'did:op:query-d',
   {
@@ -182,7 +192,10 @@ const D = v5(
       name: 'Unlisted weather set',
       description: { value: 'Unlisted' },
       author: 'OPF',
-      tags: ['weather'],
+      // capital letters outside A-Z: the lower case of ẞ is ß, but the upper case of ß is
+      // SS; \u212A is the Kelvin sign, whose lower case is k; \u{10400} is outside the
+      // first 65536 characters
+      tags: ['weather', 'Énergie', 'STRAẞE', '\u212AELVIN', '\u{10400}'],
       created: '2026-04-10T00:00:00Z'
     },
     services: [
@@ -210,7 +223,8 @@ const E = {
     name: 'Weather stations',
     description: 'Daily weather station readings',
     author: 'Met',
-    tags: ['weather'],
+    // the same tag two times, in two letter cases: it counts the asset one time
+    tags: ['Weather', 'weather'],
     created: '2025-12-01T00:00:00Z'
   },
   services: [{ type: 'access', datatokenAddress: address('d6'), serviceEndpoint: NODE1 }],
@@ -219,7 +233,7 @@ const E = {
     block: 50,
     orders: 2,
     priceType: 'fixedrate',
-    price: '5',
+    price: '10',
     symbol: 'STN'
   })
 }
@@ -247,7 +261,8 @@ interface Case {
   ids?: string[]
   anyOrder?: boolean
   total?: number
-  tags?: TagCount[]
+  // the whole list of results, for the queries that group DDOs
+  answer?: Record<string, any>[]
 }
 
 const onChain = (filter: Record<string, any> = {}) => ({ chainIds: [CHAIN], ...filter })
@@ -270,6 +285,59 @@ const CASES: Case[] = [
     name: 'search box: the start of a word',
     body: { filter: onChain({ text: 'classif' }) },
     ids: [B.id]
+  },
+  {
+    name: 'search box: the start of a tag, in another letter case',
+    body: { filter: onChain({ text: 'Clim' }) },
+    ids: [A.id]
+  },
+  {
+    name: 'search box: the start of a tag with a letter outside A-Z',
+    body: { filter: onChain({ text: 'éner', includeUnlisted: true }) },
+    ids: [D.id]
+  },
+  {
+    name: 'a tag with a letter outside A-Z, in another letter case',
+    body: { filter: onChain({ tags: ['énergie'], includeUnlisted: true }) },
+    ids: [D.id]
+  },
+  {
+    name: 'a tag with ß finds the same tag with ẞ',
+    body: { filter: onChain({ tags: ['straße'], includeUnlisted: true }) },
+    ids: [D.id]
+  },
+  {
+    name: 'a tag finds the same tag with the Kelvin sign',
+    body: { filter: onChain({ tags: ['kelvin'], includeUnlisted: true }) },
+    ids: [D.id]
+  },
+  {
+    name: 'a tag outside the first 65536 characters, in another letter case',
+    body: { filter: onChain({ tags: ['\u{10428}'], includeUnlisted: true }) },
+    ids: [D.id]
+  },
+  {
+    name: 'a tag after the first 100 tags of a DDO',
+    body: { filter: onChain({ tags: ['TAG99'], includePurgatory: true }) },
+    ids: [C.id]
+  },
+  {
+    name: 'search box: a tag after the first 100 tags of a DDO',
+    body: { filter: onChain({ text: 'tag99', includePurgatory: true }) },
+    ids: [C.id]
+  },
+  {
+    name: 'a price after the first 100 prices of a DDO',
+    body: { filter: onChain({ priceMin: 399, priceMax: 399, includePurgatory: true }) },
+    ids: [C.id]
+  },
+  {
+    name: 'a DDO with more than 100 prices: the price sort still answers',
+    body: {
+      filter: onChain({ includePurgatory: true }),
+      sort: { by: 'price', order: 'asc' }
+    },
+    ids: [B.id, C.id, A.id, E.id, F.id]
   },
   {
     name: 'search box with relevance sort',
@@ -454,9 +522,20 @@ const CASES: Case[] = [
     ids: [B.id, A.id, E.id, F.id]
   },
   {
-    name: 'sort by price, the lowest first',
+    name: 'sort by price as a number, the lowest first',
     body: { filter: onChain(), sort: { by: 'price', order: 'asc' } },
-    ids: [B.id, E.id, A.id, F.id]
+    ids: [B.id, A.id, E.id, F.id]
+  },
+  {
+    name: 'most sales: at least 5 orders',
+    body: { filter: onChain({ ordersMin: 5 }) },
+    ids: [A.id, B.id],
+    anyOrder: true
+  },
+  {
+    name: 'a price range: one price meets both bounds',
+    body: { filter: onChain({ priceMin: 1, priceMax: 9 }) },
+    ids: [A.id]
   },
   {
     name: 'sort by token symbol',
@@ -475,42 +554,105 @@ const CASES: Case[] = [
     total: 4
   },
   {
-    name: 'tags of the assets that match',
+    name: 'tags of the assets that match, the most used first',
     body: { type: 'tags', filter: onChain() },
-    tags: [
-      { tag: 'weather', count: 2 },
-      { tag: 'climate', count: 1 },
-      { tag: 'ml', count: 1 }
+    answer: [
+      { tag: 'weather', count: 2, orders: 7 },
+      { tag: 'climate', count: 1, orders: 5 },
+      { tag: 'ml', count: 1, orders: 12 }
     ]
+  },
+  {
+    name: 'top tags by sales',
+    body: { type: 'tags', filter: onChain(), by: 'orders' },
+    answer: [
+      { tag: 'ml', count: 1, orders: 12 },
+      { tag: 'weather', count: 2, orders: 7 },
+      { tag: 'climate', count: 1, orders: 5 }
+    ]
+  },
+  {
+    name: 'publishers with most sales, the owner in lower case',
+    body: { type: 'owners', filter: onChain() },
+    answer: [
+      { owner: OWNER_B.toLowerCase(), assets: 1, orders: 12 },
+      { owner: OWNER_A.toLowerCase(), assets: 2, orders: 7 }
+    ]
+  },
+  {
+    name: 'market stats: assets and orders of each chain',
+    body: { type: 'stats', filter: onChain() },
+    answer: [{ chainId: CHAIN, count: 4, orders: 19 }]
+  },
+  {
+    name: 'market stats when no asset matches',
+    body: { type: 'stats', filter: { chainIds: [1] } },
+    answer: []
   }
 ]
 
-async function run(store: AbstractDdoDatabase, body: Record<string, any>) {
-  const request = parseQueryRequest(body)
-  if (request.type === 'tags') {
-    return { tags: await store.tags(assetConditions(request.filter), request.size) }
+// the query item as the handler runs it, on a database with this DDO store only
+function run(store: AbstractDdoDatabase, body: Record<string, any>) {
+  const { type = 'assets', ...request } = body
+  return runItemQuery({ ddo: store } as any, type, parseItemQuery(type, request))
+}
+
+// the deprecated query of 6.0.0 (POST /api/query), as its handler runs it
+async function runQuery600(store: AbstractDdoDatabase, body: Record<string, any>) {
+  const node: any = {
+    getRequestMap: () => new Map(),
+    getConfig: () => ({ rateLimit: 1000 }),
+    getDatabase: () => Promise.resolve({ ddo: store })
   }
-  if (request.type !== 'assets') throw new Error('not a DDO query')
-  return await store.find(
-    assetConditions(request.filter),
-    sortOf(request.sort),
-    pageOf(request)
-  )
+  const response = await new QueryHandler(node).handle({
+    command: PROTOCOL_COMMANDS.QUERY,
+    query: body,
+    caller: '127.0.0.1'
+  })
+  return streamToObject(response.stream as Readable)
+}
+
+// a case that the 6.0.0 query also accepts
+function in600(body: Record<string, any>): boolean {
+  try {
+    parseQueryRequest(body)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function checkAnswer(answer: any, c: Case, query600: boolean): void {
+  if (c.answer) {
+    // 6.0.0 tags have no orders
+    const results = query600
+      ? c.answer.map(({ tag, count }) => ({ tag, count }))
+      : c.answer
+    expect(answer).to.deep.equal({ results, totalResults: results.length })
+    return
+  }
+  const ids = answer.results.map((ddo: any) => ddo.id)
+  if (c.anyOrder) expect([...ids].sort()).to.deep.equal([...c.ids].sort())
+  else expect(ids).to.deep.equal(c.ids)
+  if (c.total !== undefined) expect(answer.totalResults).to.equal(c.total)
 }
 
 function checkCases(getStore: () => AbstractDdoDatabase): void {
+  it('counts every tag of a DDO with more than 100 tags', async () => {
+    const ofC = [{ paths: DDO_FIELDS.id, anyOf: [C.id] }]
+    const groups = await getStore().groups(DDO_FIELDS.tags, ofC, 1000, 'assets')
+    expect(groups).to.have.length(101)
+    expect(groups.map((group) => group.value)).to.include('tag99')
+  })
   for (const c of CASES) {
     it(c.name, async () => {
-      const answer: any = await run(getStore(), c.body)
-      if (c.tags) {
-        expect(answer.tags).to.deep.equal(c.tags)
-        return
-      }
-      const ids = answer.results.map((ddo: any) => ddo.id)
-      if (c.anyOrder) expect([...ids].sort()).to.deep.equal([...c.ids].sort())
-      else expect(ids).to.deep.equal(c.ids)
-      if (c.total !== undefined) expect(answer.totalResults).to.equal(c.total)
+      checkAnswer(await run(getStore(), c.body), c, false)
     })
+    if (in600(c.body)) {
+      it(`${c.name} (6.0.0 query)`, async () => {
+        checkAnswer(await runQuery600(getStore(), c.body), c, true)
+      })
+    }
   }
 }
 
@@ -600,6 +742,9 @@ describe('Query of the node: the request', () => {
     expect(invalid({ filter: { types: ['movie'] } })).to.contain('filter.types')
     expect(invalid({ filter: { createdAfter: 'yesterday' } })).to.contain('ISO date')
     expect(invalid({ type: 'logs' })).to.contain('type')
+    // the filters and the types of the query items are not part of it
+    expect(invalid({ filter: { ordersMin: 1 } })).to.contain('ordersMin')
+    expect(invalid({ type: 'owners' })).to.contain('type')
   })
 
   it('refuses a page past the first 10000 documents', () => {
@@ -627,5 +772,54 @@ describe('Query of the node: the request', () => {
       { paths: ['indexedMetadata.nft.state'], noneOf: [5] },
       { paths: ['indexedMetadata.purgatory.state'], noneOf: [true] }
     ])
+  })
+})
+
+describe('Query items: the request', () => {
+  const invalid = (item: any, body: unknown) => {
+    try {
+      parseItemQuery(item, body)
+    } catch (error) {
+      expect(error).to.be.instanceOf(QueryError)
+      return error.message
+    }
+    throw new Error('no error')
+  }
+
+  it('each item takes only its own fields', () => {
+    expect(invalid('accessLists', { filter: { color: 'red' } })).to.contain('color')
+    expect(invalid('tags', { page: 2 })).to.contain('page')
+    expect(invalid('stats', { size: 10 })).to.contain('size')
+    expect(invalid('tags', { filter: { text: 'x' } })).to.contain('text')
+    expect(invalid('owners', { filter: { owners: ['0x1'] } })).to.contain('owners')
+    expect(invalid('stats', { filter: { ordersMin: 1 } })).to.contain('ordersMin')
+  })
+
+  it('refuses an Elasticsearch body, and names the format of an item', () => {
+    expect(invalid('assets', { query: { match_all: {} } })).to.contain(
+      '{ filter, sort, page, size }'
+    )
+  })
+
+  it('refuses a page past the first 10000 documents', () => {
+    expect(
+      invalid('orders', { filter: { payer: '0x1' }, page: 101, size: 100 })
+    ).to.contain('10000')
+  })
+
+  it('an orders query names an account or an asset', () => {
+    for (const filter of [{}, { nftAddresses: ['0x1'] }, { types: ['startOrder'] }]) {
+      expect(invalid('orders', { filter })).to.contain(
+        'consumer, payer, dids or datatokenAddresses'
+      )
+    }
+    expect(invalid('orders', { filter: { consumer: '0x1', after: -1 } })).to.contain(
+      'filter.after'
+    )
+    expect(parseItemQuery('orders', { filter: { payer: '0x1' } })).to.deep.equal({
+      filter: { payer: '0x1' },
+      page: 1,
+      size: 1000
+    })
   })
 })

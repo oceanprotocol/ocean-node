@@ -17,6 +17,7 @@ import { maintenanceRoutes } from './maintenance.js'
 import { persistentStorageRoutes } from './persistentStorage.js'
 import { accessListRoutes } from './accessList.js'
 import { escrowRoutes } from './escrow.js'
+import { queryRoutes } from './query.js'
 import { subsidyRoutes } from './subsidy.js'
 import { nodeMetricsRoutes } from './nodeMetrics.js'
 
@@ -47,7 +48,9 @@ httpRoutes.use(fileInfoRoute)
 // /api/services/initialize
 // /api/services/nonce
 httpRoutes.use(providerRoutes)
-// /api/query
+// /api/query/{item}
+httpRoutes.use(queryRoutes)
+// /api/query (deprecated)
 // /api/ddo/state
 // /api/ddo/validate
 // /api/ddo/:did

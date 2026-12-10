@@ -1,4 +1,5 @@
 import { Client } from '@elastic/elasticsearch'
+import type { estypes } from '@elastic/elasticsearch'
 import {
   AbstractAccessListDatabase,
   AbstractDdoDatabase,
@@ -17,15 +18,17 @@ import {
   OrderOwner,
   Page,
   SortSpec,
+  Group,
   TagCount
 } from './BaseDatabase.js'
 import { DDO_FIELDS } from './assetQuery.js'
-import { esQuery, esSort, totalOf } from './esConditions.js'
+import { esQuery, esSort, groupValues, totalOf } from './esConditions.js'
 import { AccessListUser } from '../../@types/AccessList.js'
 import { EscrowEvent } from '../../@types/Escrow.js'
 import { SubsidyEvent, SubsidyProvider } from '../../@types/Subsidy.js'
 import { buildElasticQuery, escrowPage } from './escrowSearch.js'
 import {
+  assertCompleteSearch,
   createElasticsearchClientWithRetry,
   deleteMatching,
   ensureIndex,
@@ -456,12 +459,17 @@ export class ElasticsearchOrderDatabase extends AbstractOrderDatabase {
       from: page.offset,
       size: page.limit
     })
-    return {
-      results: result.hits.hits.map((hit: any) =>
-        normalizeDocumentId(hit._source, hit._id)
-      ),
-      totalResults: totalOf(result.hits.total)
-    }
+    return foundOf(result)
+  }
+
+  // orders of one second: by id, for a stable page
+  async query(conditions: Condition[], page: Page): Promise<Found> {
+    const sort: estypes.Sort = [
+      { timestamp: { order: 'desc' } },
+      { 'orderId.keyword': { order: 'asc', unmapped_type: 'keyword' } }
+    ]
+    const request = { index: this.index, query: esQuery(conditions), sort }
+    return searchPage(await this.client(), request, page)
   }
 
   async create(
@@ -488,10 +496,12 @@ export class ElasticsearchOrderDatabase extends AbstractOrderDatabase {
         did,
         startOrderId
       }
+      // the indexer counts the orders right after a create
       await client.index({
         index: this.index,
         id: orderId,
-        body: document
+        body: document,
+        refresh: true
       })
       return document
     } catch (error) {
@@ -639,6 +649,15 @@ export class ElasticsearchEscrowDatabase extends AbstractEscrowDatabase {
       DATABASE_LOGGER.error(errorMsg)
       return null
     }
+  }
+
+  async query(conditions: Condition[], sort: SortSpec[], page: Page): Promise<Found> {
+    const request = {
+      index: this.index,
+      query: esQuery(conditions),
+      sort: esSort(sort, 'id')
+    }
+    return searchPage(await this.client(), request, page)
   }
 
   async delete(id: string) {
@@ -933,19 +952,27 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
       from: page.offset,
       size: page.limit
     })
-    return {
-      results: result.hits.hits.map((hit: any) =>
-        normalizeDocumentId(hit._source, hit._id)
-      ),
-      totalResults: totalOf(result.hits.total)
+    return foundOf(result)
+  }
+
+  async query(conditions: Condition[], sort: SortSpec[], page: Page): Promise<Found> {
+    const request = {
+      index: this.indices(),
+      ignore_unavailable: true,
+      query: esQuery(conditions, true),
+      sort: esSort(sort, 'id')
     }
+    return searchPage(await this.client(), request, page)
   }
 
   // one terms aggregation for each place of the tags (v4 and v5), added together
   async tags(conditions: Condition[], limit: number): Promise<TagCount[]> {
     const client = await this.client()
     const aggs = Object.fromEntries(
-      DDO_FIELDS.tags.map((field, i) => [`tags${i}`, { terms: { field, size: limit } }])
+      DDO_FIELDS.tags.map((field, i) => [
+        `tags${i}`,
+        { terms: { ...groupValues(field), size: limit } }
+      ])
     )
     const result = await client.search({
       index: this.indices(),
@@ -963,6 +990,52 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     return [...counts]
       .map(([tag, count]) => ({ tag, count }))
       .sort((a, b) => b.count - a.count || (a.tag < b.tag ? -1 : 1))
+      .slice(0, limit)
+  }
+
+  // one terms aggregation for each place of the field (v4, v5), merged in lower case
+  async groups(
+    paths: string[],
+    conditions: Condition[],
+    limit: number,
+    by: 'assets' | 'orders'
+  ): Promise<Group[]> {
+    const client = await this.client()
+    const orders = { sum: { field: DDO_FIELDS.orders[0] } }
+    // each aggregation keeps the top values of the rank
+    const order =
+      by === 'orders' ? { orders: 'desc' as const } : { _count: 'desc' as const }
+    const aggs = Object.fromEntries(
+      paths.map((path, i) => [
+        `values${i}`,
+        {
+          terms: { ...groupValues(path), size: MAX_RESULT_WINDOW, order },
+          aggs: { orders }
+        }
+      ])
+    )
+    const result = await client.search({
+      index: this.indices(),
+      ignore_unavailable: true,
+      query: esQuery(conditions),
+      size: 0,
+      aggs
+    })
+    // a failed index must not give low counts
+    assertCompleteSearch(result, this.indices())
+    const groups = new Map<string, Group>()
+    for (const agg of Object.values(result.aggregations ?? {}) as any[]) {
+      for (const bucket of agg.buckets ?? []) {
+        const value = String(bucket.key).toLowerCase()
+        const group = groups.get(value) ?? { value, count: 0, orders: 0 }
+        group.count += bucket.doc_count
+        group.orders += bucket.orders?.value ?? 0
+        groups.set(value, group)
+      }
+    }
+    const rank = by === 'orders' ? 'orders' : 'count'
+    return [...groups.values()]
+      .sort((a, b) => b[rank] - a[rank] || (a.value < b.value ? -1 : 1))
       .slice(0, limit)
   }
 
@@ -1503,6 +1576,16 @@ export class ElasticsearchAccessListDatabase extends AbstractAccessListDatabase 
     }
   }
 
+  async query(conditions: Condition[], page: Page): Promise<Found> {
+    const sort: estypes.Sort = [
+      { deploymentBlock: { order: 'desc' } },
+      { chainId: { order: 'asc' } },
+      { contractAddress: { order: 'asc' } }
+    ]
+    const request = { index: this.index, query: esQuery(conditions), sort }
+    return searchPage(await this.client(), request, page)
+  }
+
   async delete(chainId: number, contractAddress: string) {
     const id = this.docId(chainId, contractAddress)
     try {
@@ -1532,4 +1615,29 @@ export function normalizeDocumentId(dbResult: any, _id?: any): any {
     dbResult.id = _id
   }
   return dbResult
+}
+
+function foundOf(result: estypes.SearchResponse): Found {
+  return {
+    results: result.hits.hits.map((hit: any) =>
+      normalizeDocumentId(hit._source, hit._id)
+    ),
+    totalResults: totalOf(result.hits.total)
+  }
+}
+
+// one page and the total of the matches; a partial answer fails, so no total is low
+async function searchPage(
+  client: Client,
+  request: estypes.SearchRequest & { index: estypes.Indices },
+  page: Page
+): Promise<Found> {
+  const result = await client.search({
+    ...request,
+    track_total_hits: true,
+    from: page.offset,
+    size: page.limit
+  })
+  assertCompleteSearch(result, request.index)
+  return foundOf(result)
 }

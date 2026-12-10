@@ -171,6 +171,35 @@ export class SqlDocuments {
     return rows.map((row) => ({ value: row.value, count: Number(row.count) }))
   }
 
+  // each distinct value (lower case) of the matches: documents, and the sum of `sumPaths`
+  async groups(
+    paths: string[],
+    conditions: Condition[],
+    limit: number,
+    sumPaths: string[],
+    rankBy: 'count' | 'sum'
+  ): Promise<{ value: string; count: number; sum: number }[]> {
+    const where = this.where(conditions)
+    const rows = await this.db.all<{ value: string; count: number; sum: number }>(
+      `WITH m AS (SELECT d."id" FROM ${this.table} d WHERE ${where.sql})
+       SELECT g."value", COUNT(*) AS "count", COALESCE(SUM(s."total"), 0) AS "sum"
+       FROM (SELECT DISTINCT f."id", f."str" AS "value" FROM ${this.fields} f
+             WHERE f."path" IN (${placeholders(paths.length)})
+               AND f."id" IN (SELECT "id" FROM m)) g
+       LEFT JOIN (SELECT f."id", SUM(f."num") AS "total" FROM ${this.fields} f
+                  WHERE f."path" IN (${placeholders(sumPaths.length)})
+                    AND f."id" IN (SELECT "id" FROM m) GROUP BY f."id") s
+         ON s."id" = g."id"
+       GROUP BY g."value" ORDER BY "${rankBy}" DESC, g."value" ASC LIMIT ?`,
+      [...where.params, ...paths, ...sumPaths, limit]
+    )
+    return rows.map((row) => ({
+      value: row.value,
+      count: Number(row.count),
+      sum: Number(row.sum)
+    }))
+  }
+
   // returns the number of deleted documents
   deleteMatching(conditions: Condition[]): Promise<number> {
     const where = this.where(conditions)

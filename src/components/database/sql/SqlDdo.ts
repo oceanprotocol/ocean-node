@@ -6,6 +6,7 @@ import {
   Condition,
   DdoSchema,
   Found,
+  Group,
   Page,
   SortSpec,
   TagCount
@@ -37,10 +38,33 @@ export class SqlDdoDatabase extends AbstractDdoDatabase {
     return this.ddos.find(conditions, sort, page)
   }
 
+  // SQL has no text score: the same search as find
+  query(conditions: Condition[], sort: SortSpec[], page: Page): Promise<Found> {
+    return this.ddos.find(conditions, sort, page)
+  }
+
   // the field table keeps text in lower case, so the tags are in lower case
   async tags(conditions: Condition[], limit: number): Promise<TagCount[]> {
     const counts = await this.ddos.valueCounts(DDO_FIELDS.tags, conditions, limit)
     return counts.map(({ value, count }) => ({ tag: value, count }))
+  }
+
+  // the field table keeps text in lower case, so the values are in lower case
+  async groups(
+    paths: string[],
+    conditions: Condition[],
+    limit: number,
+    by: 'assets' | 'orders'
+  ): Promise<Group[]> {
+    const rankBy = by === 'orders' ? 'sum' : 'count'
+    const counts = await this.ddos.groups(
+      paths,
+      conditions,
+      limit,
+      DDO_FIELDS.orders,
+      rankBy
+    )
+    return counts.map(({ value, count, sum }) => ({ value, count, orders: sum }))
   }
 
   create(ddo: Record<string, any>): Promise<any> {

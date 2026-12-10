@@ -1,6 +1,8 @@
 import { RangeFilter } from '../../@types/commands.js'
-import { Condition, DEFAULT_PAGE_SIZE } from './BaseDatabase.js'
 import { MAX_ESCROW_CLIENT_SCAN, ESCROW_SCAN_PAGE_SIZE } from '../../utils/constants.js'
+import type { AbstractEscrowDatabase, Found, Page, SortSpec } from './BaseDatabase.js'
+import { Condition, DEFAULT_PAGE_SIZE, QueryError } from './BaseDatabase.js'
+import type { EscrowEventsFilter } from '../../@types/Query.js'
 import { CORE_LOGGER } from '../../utils/logging/common.js'
 
 // Fields stored as native numeric types (ES long).
@@ -214,6 +216,53 @@ export function buildElasticQuery(filters: Record<string, any>): Record<string, 
     else emit(field, value)
   }
   return must.length ? { bool: { must } } : { match_all: {} }
+}
+
+// the equality filters as store conditions; the addresses are stored in lower case
+function equalityConditions(filter: EscrowEventsFilter): Condition[] {
+  return escrowConditions({
+    chainId: filter.chainId,
+    eventType: filter.eventType,
+    payer: filter.payer?.toLowerCase(),
+    payee: filter.payee?.toLowerCase(),
+    token: filter.token?.toLowerCase(),
+    provider: filter.provider?.toLowerCase(),
+    contract: filter.contract?.toLowerCase(),
+    jobId: filter.jobId,
+    txHash: filter.txId?.toLowerCase(),
+    reclaimable: filter.reclaimable
+  })
+}
+
+// One page of the escrow events that match the filter, and their number. The uint256
+// ranges (stored as text) run here, on MAX_ESCROW_CLIENT_SCAN store rows at most; when more
+// events match the other filters, a total from part of them would look exact: QueryError.
+export async function searchEscrowEvents(
+  store: AbstractEscrowDatabase,
+  filter: EscrowEventsFilter,
+  sort: SortSpec[],
+  page: Page
+): Promise<Found> {
+  const { nativeRanges, clientRanges } = splitRanges(filter.ranges)
+  const conditions = [...equalityConditions(filter), ...escrowConditions(nativeRanges)]
+  if (Object.keys(clientRanges).length === 0) return store.query(conditions, sort, page)
+  // one row more than the scan: the rows of one statement show that more events match
+  const { results } = await store.query(conditions, sort, {
+    offset: 0,
+    limit: MAX_ESCROW_CLIENT_SCAN + 1
+  })
+  if (results.length > MAX_ESCROW_CLIENT_SCAN) {
+    throw new QueryError(
+      `More than ${MAX_ESCROW_CLIENT_SCAN} escrow events match the other filters, so the ` +
+        `node cannot check the amount range on all of them. Narrow the filter: chainId, ` +
+        `eventType or a block range.`
+    )
+  }
+  const matched = results.filter((record) => passesClientRanges(record, clientRanges))
+  return {
+    results: matched.slice(page.offset, page.offset + page.limit),
+    totalResults: matched.length
+  }
 }
 
 // Range filters on uint256 fields (stored as strings) can't be pushed to the store, so we page

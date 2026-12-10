@@ -58,6 +58,13 @@ export interface TagCount {
   count: number
 }
 
+// the DDOs that hold one value of a field: their number and the sum of their orders
+export interface Group {
+  value: string
+  count: number
+  orders: number
+}
+
 // one of the three keys of a DDO state
 export type DdoStateKey = { did: string } | { nft: string } | { txId: string }
 
@@ -128,6 +135,10 @@ export abstract class AbstractAccessListDatabase extends AbstractDatabase {
   ): Promise<any>
 
   abstract searchByWallet(wallet: string, chainId?: number): Promise<any[]>
+
+  // the lists that meet all conditions, the newest deployment first
+  abstract query(conditions: Condition[], page: Page): Promise<Found>
+
   abstract delete(chainId: number, contractAddress: string): Promise<any>
 }
 
@@ -196,6 +207,9 @@ export abstract class AbstractOrderDatabase extends AbstractDatabase {
   // the newest orders first
   abstract find(owner: OrderOwner, page: Page): Promise<Found>
 
+  // the orders that meet all conditions, the newest first
+  abstract query(conditions: Condition[], page: Page): Promise<Found>
+
   abstract create(
     orderId: string,
     type: string,
@@ -233,6 +247,9 @@ export abstract class AbstractEscrowDatabase extends AbstractDatabase {
     offset?: number,
     size?: number
   ): Promise<Record<string, any>[] | null>
+
+  // the events that meet all conditions, sorted by `sort` and then by id
+  abstract query(conditions: Condition[], sort: SortSpec[], page: Page): Promise<Found>
 
   abstract delete(id: string): Promise<any>
 }
@@ -277,6 +294,17 @@ export abstract class AbstractDdoDatabase extends AbstractDatabase {
 
   // the distinct tags of the DDOs that match, the most used first
   abstract tags(conditions: Condition[], limit: number): Promise<TagCount[]>
+
+  // as find; on Elasticsearch the text search gives the score, and a partial answer fails
+  abstract query(conditions: Condition[], sort: SortSpec[], page: Page): Promise<Found>
+
+  // the distinct values of a field in the DDOs that match, ranked by `by`
+  abstract groups(
+    paths: string[],
+    conditions: Condition[],
+    limit: number,
+    by: 'assets' | 'orders'
+  ): Promise<Group[]>
 
   abstract create(ddo: Record<string, any>): Promise<any>
 

@@ -2,7 +2,12 @@ import { DDOManager } from '@oceanprotocol/ddo-js'
 import { ethers, Signer, FallbackProvider } from 'ethers'
 import { EVENTS } from '../../../utils/constants.js'
 import { INDEXER_LOGGER } from '../../../utils/logging/common.js'
-import { getDtContract, retrieveDdoByNft, getPricesByDt } from '../utils.js'
+import {
+  IndexerRetryError,
+  getDtContract,
+  retrieveDdoByNft,
+  getPricesByDt
+} from '../utils.js'
 import { BaseEventProcessor } from './BaseProcessor.js'
 import ERC20Template from '@oceanprotocol/contracts/artifacts/contracts/templates/ERC20TemplateEnterprise.sol/ERC20TemplateEnterprise.json' with { type: 'json' }
 
@@ -38,14 +43,25 @@ export class OrderStartedEventProcessor extends BaseEventProcessor {
         )
         return
       }
-      const existingOrder = await orderDatabase.retrieve(event.transactionHash)
-      if (existingOrder) {
-        INDEXER_LOGGER.debug(
-          `OrderStarted already processed for tx ${event.transactionHash}, skipping duplicate`
-        )
-        return ddo
-      }
       const ddoInstance = DDOManager.getDDOClass(ddo)
+      // a replayed order is not stored twice; it only repairs a wrong count
+      const replayed = await orderDatabase.retrieve(event.transactionHash)
+      if (!replayed) {
+        const created = await orderDatabase.create(
+          event.transactionHash,
+          'startOrder',
+          timestamp,
+          consumer,
+          payer,
+          event.address,
+          nftAddress,
+          did
+        )
+        if (!created) {
+          throw new IndexerRetryError(`order ${event.transactionHash} was not stored`)
+        }
+      }
+      const orders = await this.orderCount(did, event.address)
       if (!ddoInstance.getAssetFields().indexedMetadata) {
         ddoInstance.updateFields({ indexedMetadata: {} })
       }
@@ -54,42 +70,32 @@ export class OrderStartedEventProcessor extends BaseEventProcessor {
         ddoInstance.updateFields({ indexedMetadata: { stats: [] } })
       }
 
-      if (
-        ddoInstance.getAssetFields().indexedMetadata.stats.length !== 0 &&
+      const { stats } = ddoInstance.getAssetFields().indexedMetadata
+      const stat = stats.find(
+        (s) => s.datatokenAddress.toLowerCase() === event.address?.toLowerCase()
+      )
+      if (replayed && stat?.orders === orders) return ddo
+
+      // only the datatoken of the ordered service counts: any contract can emit the event
+      const ordered =
         ddoInstance
           .getDDOFields()
-          .services[serviceIndex].datatokenAddress?.toLowerCase() ===
-          event.address?.toLowerCase()
-      ) {
-        for (const stat of ddoInstance.getAssetFields().indexedMetadata.stats) {
-          if (stat.datatokenAddress.toLowerCase() === event.address?.toLowerCase()) {
-            stat.orders += 1
-            break
-          }
-        }
-      } else if (ddoInstance.getAssetFields().indexedMetadata.stats.length === 0) {
-        const existingStats = ddoInstance.getAssetFields().indexedMetadata.stats
-        existingStats.push({
+          .services[serviceIndex]?.datatokenAddress?.toLowerCase() ===
+        event.address?.toLowerCase()
+      if (ordered && stat) {
+        stat.orders = orders
+      } else if (ordered) {
+        stats.push({
           datatokenAddress: event.address,
           name: await datatokenContract.name(),
           symbol: await datatokenContract.symbol(),
           serviceId: ddoInstance.getDDOFields().services[serviceIndex].id,
-          orders: 1,
+          orders,
           prices: await getPricesByDt(datatokenContract, signer)
         })
 
-        ddoInstance.updateFields({ indexedMetadata: { stats: existingStats } })
+        ddoInstance.updateFields({ indexedMetadata: { stats } })
       }
-      await orderDatabase.create(
-        event.transactionHash,
-        'startOrder',
-        timestamp,
-        consumer,
-        payer,
-        ddoInstance.getDDOFields().services[serviceIndex].datatokenAddress,
-        nftAddress,
-        did
-      )
       INDEXER_LOGGER.debug(`Found did ${did} for order starting on network ${chainId}`)
       const savedDDO = await this.createOrUpdateDDO(ddoInstance, EVENTS.ORDER_STARTED)
       return savedDDO

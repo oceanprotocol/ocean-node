@@ -8,6 +8,12 @@ import { isDefined } from '../../utils/util.js'
 import { ElasticsearchNonceDatabase } from '../../components/database/ElasticSearchDatabase.js'
 import { createElasticsearchClientWithRetry } from '../../components/database/ElasticsearchConfigHelper.js'
 import { elasticSchemas } from '../../components/database/ElasticSchemas.js'
+import {
+  accessListConditions,
+  orderConditions
+} from '../../components/database/itemQuery.js'
+import type { AccessListsFilter } from '../../@types/Query.js'
+import { escrowConditions } from '../../components/database/escrowSearch.js'
 
 const elasticConfig: OceanNodeDBConfig = {
   dbType: 'elasticsearch',
@@ -206,6 +212,26 @@ describeOnElasticsearch('**********         OrderDatabase CRUD', () => {
     expect(result?.datatokenAddress).to.equal('0x1111')
   })
 
+  it('counts an order at once after its create', async () => {
+    const datatoken = Wallet.createRandom().address
+    await database.order.create(
+      'order-count-1',
+      'startOrder',
+      1678593728,
+      '0x1234',
+      '0x4567',
+      datatoken,
+      '0x1',
+      'did'
+    )
+    const { totalResults } = await database.order.query(
+      orderConditions({ datatokenAddresses: [datatoken] }),
+      { offset: 0, limit: 0 }
+    )
+    await database.order.delete('order-count-1')
+    expect(totalResults).to.equal(1)
+  })
+
   it('retrieve order', async () => {
     const result = await database.order.retrieve('order1.0')
     expect(result?.id).to.equal('order1.0')
@@ -296,5 +322,62 @@ describeOnElasticsearch('**********         DDO state and order search', () => {
     ])
     await database.order.delete('0xorder-query-1')
     await database.order.delete('0xorder-query-2')
+  })
+
+  it('searches the escrow events: a filter, a block range, the block order and the total', async () => {
+    const ids = ['escrow-query-a', 'escrow-query-b', 'escrow-query-c']
+    for (const [i, id] of ids.entries()) {
+      await database.escrow.create({
+        id,
+        eventType: 'Lock',
+        chainId: 8996,
+        contract: '0xescrow',
+        block: (i + 1) * 100,
+        txHash: `0xtx-${id}`,
+        payer: i < 2 ? payer.toLowerCase() : '0xother',
+        amount: '5'
+      } as any)
+    }
+    await client.indices.refresh({ index: 'escrow' })
+    const found = await database.escrow.query(
+      escrowConditions({ payer: payer.toLowerCase(), block: { min: '50' } }),
+      [{ paths: ['block'], order: 'desc' }],
+      { offset: 0, limit: 1 }
+    )
+    expect(found.results.map((event: any) => event.id)).to.deep.equal(['escrow-query-b'])
+    expect(found.totalResults).to.equal(2)
+    for (const id of ids) await database.escrow.delete(id)
+  })
+
+  it('queries the access lists: wallet, chains and contracts, the newest deployment first', async () => {
+    const wallet = Wallet.createRandom().address
+    const older = Wallet.createRandom().address
+    const newer = Wallet.createRandom().address
+    await database.accessList.create(8996, older, true, 10, '0xdeploy-older')
+    await database.accessList.create(8996, newer, true, 20, '0xdeploy-newer')
+    const user = { wallet, tokenId: 1, block: 30, txId: '0xtx' }
+    for (const list of [older, newer]) await database.accessList.addUser(8996, list, user)
+    await client.indices.refresh({ index: 'access_list' })
+    const query = async (filter: AccessListsFilter) => {
+      const found = await database.accessList.query(accessListConditions(filter), {
+        offset: 0,
+        limit: 10
+      })
+      return {
+        lists: found.results.map((list: any) => list.contractAddress),
+        total: found.totalResults
+      }
+    }
+    // the stored addresses are in lower case; the filters take any letter case
+    expect(await query({ wallet })).to.deep.equal({
+      lists: [newer.toLowerCase(), older.toLowerCase()],
+      total: 2
+    })
+    expect(await query({ wallet, contractAddresses: [newer] })).to.deep.equal({
+      lists: [newer.toLowerCase()],
+      total: 1
+    })
+    expect(await query({ wallet, chainIds: [1] })).to.deep.equal({ lists: [], total: 0 })
+    for (const list of [older, newer]) await database.accessList.delete(8996, list)
   })
 })

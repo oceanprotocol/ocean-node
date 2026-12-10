@@ -26,6 +26,11 @@ import { ServicePrice } from '../../@types/IndexedMetadata.js'
 import { DDOManager, VersionedDDO, deriveDidCandidates } from '@oceanprotocol/ddo-js'
 import FactoryRouter from '@oceanprotocol/contracts/artifacts/contracts/pools/FactoryRouter.sol/FactoryRouter.json' with { type: 'json' }
 
+// a database error while the node stores or counts orders: the order and its count must not
+// be lost, so it counts as a provider error: the crawler retries the block range and the
+// reindex queue keeps the task
+export class IndexerRetryError extends Error {}
+
 /**
  * Distinguishes a transient provider/RPC failure (destroyed provider, network error, timeout,
  * cancelled in-flight request) from a legitimate business outcome, so contract-call catches can
@@ -33,6 +38,7 @@ import FactoryRouter from '@oceanprotocol/contracts/artifacts/contracts/pools/Fa
  * cursor past an asset it never stored.
  */
 export function isProviderError(err: any): boolean {
+  if (err instanceof IndexerRetryError) return true
   const code = err?.code
   const msg = String(err?.message ?? err ?? '')
   return (
