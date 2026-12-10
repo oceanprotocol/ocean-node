@@ -66,6 +66,8 @@ export const PROTOCOL_COMMANDS = {
   GET_ACCESS_LIST: 'getAccessList',
   SEARCH_ACCESS_LIST: 'searchAccessList',
   GET_ESCROW_EVENTS: 'getEscrowEvents',
+  GET_SUBSIDY_EVENTS: 'getSubsidyEvents',
+  GET_SUBSIDY_PROVIDERS: 'getSubsidyProviders',
   SERVICE_GET_TEMPLATES: 'serviceGetTemplates',
   SERVICE_START: 'serviceStart',
   SERVICE_STOP: 'serviceStop',
@@ -139,6 +141,8 @@ export const SUPPORTED_PROTOCOL_COMMANDS: string[] = [
   PROTOCOL_COMMANDS.GET_ACCESS_LIST,
   PROTOCOL_COMMANDS.SEARCH_ACCESS_LIST,
   PROTOCOL_COMMANDS.GET_ESCROW_EVENTS,
+  PROTOCOL_COMMANDS.GET_SUBSIDY_EVENTS,
+  PROTOCOL_COMMANDS.GET_SUBSIDY_PROVIDERS,
   PROTOCOL_COMMANDS.SERVICE_GET_TEMPLATES,
   PROTOCOL_COMMANDS.SERVICE_START,
   PROTOCOL_COMMANDS.SERVICE_STOP,
@@ -265,7 +269,15 @@ export const EVENTS = {
   ESCROW_SUBSIDIZED: 'Subsidized',
   // Escrow v2 lock-time ("prepaid") sponsorship events.
   ESCROW_LOCK_SPONSORED: 'LockSponsored',
-  ESCROW_SPONSOR_REFUNDED: 'SponsorRefunded'
+  ESCROW_SPONSOR_REFUNDED: 'SponsorRefunded',
+  // Subsidy-provider contracts (OPFSubsidyProvider / OneTimeSubsidyProvider). A SINGLE logical
+  // type used as the address-routing dispatch key (see processChunkLogs): every log emitted by a
+  // known subsidy-provider address resolves to this type and the SubsidyEventProcessor. The
+  // concrete on-chain event name is read from the decoded log and stored as the record's
+  // `eventType` — it is NOT enumerated here, and these events are deliberately kept OUT of
+  // EVENT_HASHES so a subsidy event that shares a signature/topic0 with an escrow event (e.g.
+  // `Withdraw(address,address,uint256)`) is routed by its emitting address, not by topic0.
+  SUBSIDY: 'Subsidy'
 }
 
 export const ESCROW_EVENTS = [
@@ -279,6 +291,47 @@ export const ESCROW_EVENTS = [
   EVENTS.ESCROW_SUBSIDIZED,
   EVENTS.ESCROW_LOCK_SPONSORED,
   EVENTS.ESCROW_SPONSOR_REFUNDED
+]
+
+// On-chain event names emitted by the subsidy-provider contracts that we index. Used by the
+// getSubsidyEvents command to validate an `eventType` filter. These are the decoded event
+// NAMES (what lands in a SubsidyEvent.eventType), NOT dispatch keys — dispatch is by address.
+export const SUBSIDY_EVENT_NAMES = [
+  'SubsidyGranted',
+  'SubsidyLocked',
+  'SubsidyRefunded',
+  'SubsidyModeConfigSet',
+  'TokenLimitsSet',
+  'TokenConfigSet',
+  'UserCreditSet',
+  'UserCreditUnset',
+  'UserReset',
+  'AllUsersReset',
+  'Withdraw'
+]
+
+// Canonical event signatures emitted by the subsidy-provider contracts. The topic0 of each is
+// derived from these via `ethers.id(sig)` in src/components/Indexer/utils.ts (SUBSIDY_EVENT_HASHES)
+// and used ONLY as the `topics` filter of the address-scoped subsidy getLogs query — never for
+// dispatch/identification (that is by emitting address). A unit test asserts each hash equals the
+// topic0 computed from the shipped OPF/OneTime ABIs, so these are checked, not hand-trusted.
+// NOTE: `Withdraw(address,address,uint256)` is byte-identical to the Escrow `Withdraw` signature,
+// so the two share a topic0 — exactly why subsidy dispatch is address-based.
+export const SUBSIDY_EVENT_SIGNATURES = [
+  // OPFSubsidyProvider SubsidyGranted (rolling-window: day/week/month indices)
+  'SubsidyGranted(address,address,address,address,uint256,uint256,uint256,uint256)',
+  // OneTimeSubsidyProvider SubsidyGranted (per-round)
+  'SubsidyGranted(address,address,address,address,uint256,uint256)',
+  'SubsidyLocked(address,bytes32,address,address,address,uint256)',
+  'SubsidyRefunded(address,bytes32,address,address,uint256)',
+  'SubsidyModeConfigSet(uint8)',
+  'TokenLimitsSet(address,uint256,uint256,uint256,uint256,bool)',
+  'TokenConfigSet(address,uint256,uint256,bool)',
+  'UserCreditSet(address,address,uint256)',
+  'UserCreditUnset(address,address)',
+  'UserReset(address,uint256)',
+  'AllUsersReset(uint256)',
+  'Withdraw(address,address,uint256)'
 ]
 
 export const INDEXER_CRAWLING_EVENTS = {
@@ -566,6 +619,21 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
     // means no gating (see docs/subsidyProviders.md)
     name: 'SUBSIDY_PROVIDER_ALLOWED_IMAGES',
     value: process.env.SUBSIDY_PROVIDER_ALLOWED_IMAGES,
+    required: false
+  },
+  MAX_DISCOVERED_SUBSIDY_PROVIDERS: {
+    // optional positive integer; cap on runtime-discovered subsidy-provider addresses retained
+    // per chain (default 1024). Config/address-book providers are not counted. See
+    // getSubsidyAddressesForChain / addDiscoveredSubsidyProvider.
+    name: 'MAX_DISCOVERED_SUBSIDY_PROVIDERS',
+    value: process.env.MAX_DISCOVERED_SUBSIDY_PROVIDERS,
+    required: false
+  },
+  SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE: {
+    // optional positive integer; number of addresses per subsidy eth_getLogs request (default
+    // 500). Tune to your RPC provider's address-filter limit. See retrieveSubsidyChunkEvents.
+    name: 'SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE',
+    value: process.env.SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE,
     required: false
   },
   ASSET_PURGATORY_URL: {
@@ -977,6 +1045,51 @@ export const ESCROW_SCAN_PAGE_SIZE = 250
 // (BigInt) range filter is active. Keeps deep pagination bounded; beyond this the result is
 // whatever matched within the scanned window.
 export const MAX_ESCROW_CLIENT_SCAN = 2000
+
+// When a NEW subsidy provider is discovered mid-crawl (from an escrow `provider` field), the
+// forward subsidy query for the range that revealed it has already run WITHOUT it — so subsidy
+// events that provider emitted in the same tx (or shortly before) are not caught by the forward
+// crawl. On first discovery we run a one-shot, BOUNDED backfill of that provider's own events over
+// the last this-many blocks up to the discovery block. Bounded so discovery can never trigger an
+// unbounded historical rescan; a full-history reindex of a provider is a separate operation.
+export const SUBSIDY_BACKFILL_LOOKBACK_BLOCKS = 5000
+
+// Default cap on how many runtime-DISCOVERED subsidy-provider addresses are retained per chain
+// (config + address-book providers are never counted — see getSubsidyAddressesForChain). The cap
+// bounds the discovered contribution to the subsidy getLogs `address` array; override with the
+// MAX_DISCOVERED_SUBSIDY_PROVIDERS env var. Since the getLogs call is now address-batched
+// (SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE), this is a memory/sanity bound, not an RPC-filter bound.
+export const DEFAULT_MAX_DISCOVERED_SUBSIDY_PROVIDERS_PER_CHAIN = 1024
+
+// Default number of addresses per subsidy getLogs request. The combined provider set (config +
+// address book + discovered) is split into batches of this size, each fetched with its own
+// `eth_getLogs`, so the set can grow past any single RPC's address-filter limit. Override with the
+// SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE env var; tune it to your RPC provider's documented limit.
+export const DEFAULT_SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE = 500
+
+// Parse a positive-integer env var, falling back to `fallback` when unset, empty, non-numeric,
+// zero or negative. Shared by the two subsidy tunables above so a bad value can never make the
+// cap/batch non-positive (which would drop every address or loop forever).
+export function positiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]
+  if (raw === undefined || raw === null || raw === '') return fallback
+  const parsed = parseInt(raw, 10)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback
+}
+
+export function getMaxDiscoveredSubsidyProvidersPerChain(): number {
+  return positiveIntEnv(
+    'MAX_DISCOVERED_SUBSIDY_PROVIDERS',
+    DEFAULT_MAX_DISCOVERED_SUBSIDY_PROVIDERS_PER_CHAIN
+  )
+}
+
+export function getSubsidyGetLogsAddressBatchSize(): number {
+  return positiveIntEnv(
+    'SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE',
+    DEFAULT_SUBSIDY_GETLOGS_ADDRESS_BATCH_SIZE
+  )
+}
 
 // Sentinel recorded in place of a real tx hash (lockTx/claimTx) when the escrow amount is 0 and
 // the node is configured to skip the on-chain transaction (ESCROW_EMPTY_TX off — the default).

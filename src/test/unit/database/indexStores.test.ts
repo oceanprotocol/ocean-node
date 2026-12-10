@@ -70,6 +70,27 @@ describe('SQL index stores', () => {
       expect(await stores.indexer.delete(8996)).to.deep.equal({ id: '8996' })
       expect(await stores.indexer.delete(8996)).to.equal(null)
     })
+
+    it('keeps a per-chain subsidy cursor, separate from the chain cursor', async () => {
+      // null until stored
+      expect(await stores.indexer.retrieveSubsidyCursor(8996)).to.equal(null)
+
+      await stores.indexer.updateSubsidyCursor(8996, 42)
+      expect(await stores.indexer.retrieveSubsidyCursor(8996)).to.equal(42)
+
+      // upsert (advances in place)
+      await stores.indexer.updateSubsidyCursor(8996, 99)
+      expect(await stores.indexer.retrieveSubsidyCursor(8996)).to.equal(99)
+
+      // independent per chain
+      await stores.indexer.updateSubsidyCursor(137, 7)
+      expect(await stores.indexer.retrieveSubsidyCursor(137)).to.equal(7)
+
+      // the subsidy cursor does NOT collide with the chain's own last-indexed-block row
+      await stores.indexer.update(8996, 20)
+      expect(await stores.indexer.retrieve(8996)).to.deep.equal({ lastIndexedBlock: 20 })
+      expect(await stores.indexer.retrieveSubsidyCursor(8996)).to.equal(99)
+    })
   })
 
   describe('ddo state', () => {

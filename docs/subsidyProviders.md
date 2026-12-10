@@ -242,7 +242,9 @@ address = open to everyone**, so an operator can run any of:
 
 ## Events & observability
 
-The node's indexer records these escrow events (query them via `getEscrowEvents`, see
+### Escrow-side events (`getEscrowEvents`)
+
+The node's indexer records these **Escrow** events (query them via `getEscrowEvents`, see
 [`API.md`](API.md)):
 
 | Event | Emitted when | Carries |
@@ -255,6 +257,41 @@ Accounting note for anyone reading escrow state directly: under Escrow v2, `getU
 and an authorization's `currentLockedAmount` track only the **payer-funded** portion `P = L − S`
 (not the gross lock `L`); the sponsored portion `S` lives in a separate bucket
 (`getSponsoredTotal(token)`, or `getSponsorship(payee, payer, jobId)` per lock).
+
+### Provider-side events & characteristics (`getSubsidyEvents` / `getSubsidyProviders`)
+
+The indexer also records the subsidy-provider contracts' **own** events and classifies each
+provider. It identifies providers by **address** (node config `SUBSIDY_PROVIDERS` + the address
+book + providers discovered from the escrow `provider` field) and dispatches their logs by emitting
+address — robust to event renames and to signatures that collide with Escrow events (both providers
+emit a generic `Withdraw`). Two collections, two public read commands (see [`API.md`](API.md)):
+
+- **`subsidy_events`** (via `getSubsidyEvents`) — one row per provider event: lifecycle
+  (`SubsidyGranted`, `SubsidyLocked`, `SubsidyRefunded`, `Withdraw`) and config
+  (`SubsidyModeConfigSet`, `TokenLimitsSet`, `TokenConfigSet`, `UserCreditSet/Unset`, `UserReset`,
+  `AllUsersReset`).
+- **`subsidy_providers`** (via `getSubsidyProviders`) — the characteristics registry, one row per
+  `(chainId, address)`: `mode` (`both`/`refund`/`prepaid`, from `subsidyModeConfig()`), `kind`
+  (`rolling-window` = OPF daily/weekly/monthly vs `one-time` = OneTime per-round), `version`, and
+  per-token limits/credit. `mode`/`kind`/`version` are seeded via `eth_call` on first sight of a
+  provider and kept current from its config events.
+
+Subsidy-provider events are crawled by an **independent sweep with its own cursor**, separate from
+the core indexing cursor. If a subsidy `getLogs` fails (e.g. the known-provider address set exceeds
+an RPC's filter limit) or a subsidy write fails transiently, that block range is **held and
+re-swept** on a later tick rather than skipped — without ever holding back core indexing (DDOs,
+orders, escrow). Writes are idempotent (`txHash-logIndex`), so a re-sweep never duplicates. The
+cursor is held in memory during a run and **persisted after each sweep step**: on restart it
+resumes from the stored value when that value is still behind the chunk's start block (re-sweeping a
+range the previous run had not finished), and re-anchors to the chunk's start block when no value is
+stored or the stored value is at or past it. A newly discovered provider's pre-registration events
+are additionally backfilled over a bounded window when it is first seen.
+
+A future subsidy-contract version is indexed by registering its ABI + address. Identification needs
+no change (dispatch is by emitting address), but any **new or renamed event signature** must also be
+added to `SUBSIDY_EVENT_SIGNATURES`, which feeds `SUBSIDY_EVENT_HASHES` — the `topics` filter of the
+address-scoped subsidy `getLogs` query. A signature missing from it is never fetched: ABI + address
+registration alone does not update that filter.
 
 ---
 

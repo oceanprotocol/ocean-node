@@ -1,6 +1,7 @@
 import { OceanNodeDBConfig } from '../../@types'
 import { AccessListUser } from '../../@types/AccessList.js'
 import { EscrowEvent } from '../../@types/Escrow.js'
+import { SubsidyEvent, SubsidyProvider } from '../../@types/Subsidy.js'
 import { DATABASE_LOGGER } from '../../utils/logging/common.js'
 
 // a group of DDOs of one version (see ddoSchemas.ts); `index` is its name
@@ -96,6 +97,17 @@ export abstract class AbstractIndexerDatabase extends AbstractDatabase {
   abstract retrieve(network: number): Promise<any>
   abstract update(network: number, lastIndexedBlock: number): Promise<any>
   abstract delete(network: number): Promise<any>
+  // The subsidy-provider sweep's own durable cursor for a chain, kept separately from the core
+  // `lastIndexedBlock` so a subsidy failure never advances/holds the core cursor. null = not yet
+  // stored. Persisting it lets the sweep resume across a restart instead of re-anchoring to the
+  // (already advanced) core cursor and skipping an un-swept range (see ChainIndexer.sweepSubsidyEvents).
+  abstract retrieveSubsidyCursor(network: number): Promise<number | null>
+  // Returns true only when the write actually persisted, so the caller can establish a durable
+  // baseline before advancing and not adopt it in memory on a swallowed write failure.
+  abstract updateSubsidyCursor(
+    network: number,
+    lastIndexedBlock: number
+  ): Promise<boolean>
 }
 
 export abstract class AbstractAccessListDatabase extends AbstractDatabase {
@@ -238,6 +250,38 @@ export abstract class AbstractEscrowDatabase extends AbstractDatabase {
 
   // the events that meet all conditions, sorted by `sort` and then by id
   abstract query(conditions: Condition[], sort: SortSpec[], page: Page): Promise<Found>
+
+  abstract delete(id: string): Promise<any>
+}
+
+// Indexed subsidy-provider EVENTS (mirrors AbstractEscrowDatabase).
+export abstract class AbstractSubsidyEventDatabase extends AbstractDatabase {
+  abstract create(event: SubsidyEvent): Promise<any>
+
+  abstract retrieve(id: string): Promise<Record<string, any> | null>
+
+  abstract search(
+    filters: Record<string, any>,
+    offset?: number,
+    size?: number
+  ): Promise<Record<string, any>[] | null>
+
+  abstract delete(id: string): Promise<any>
+}
+
+// Subsidy-provider CHARACTERISTICS registry (one row per (chainId,address)). `upsert` replaces
+// the row (the processor merges before calling), so re-reading a provider's current
+// classification is a single read.
+export abstract class AbstractSubsidyProviderDatabase extends AbstractDatabase {
+  abstract upsert(providerRow: SubsidyProvider): Promise<any>
+
+  abstract retrieve(id: string): Promise<Record<string, any> | null>
+
+  abstract search(
+    filters: Record<string, any>,
+    offset?: number,
+    size?: number
+  ): Promise<Record<string, any>[] | null>
 
   abstract delete(id: string): Promise<any>
 }

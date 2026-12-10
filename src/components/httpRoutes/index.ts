@@ -18,6 +18,7 @@ import { persistentStorageRoutes } from './persistentStorage.js'
 import { accessListRoutes } from './accessList.js'
 import { escrowRoutes } from './escrow.js'
 import { queryRoutes } from './query.js'
+import { subsidyRoutes } from './subsidy.js'
 import { nodeMetricsRoutes } from './nodeMetrics.js'
 
 export * from './getOceanPeers.js'
@@ -76,6 +77,10 @@ httpRoutes.use(accessListRoutes)
 // escrow events routes
 // /api/services/escrow/events
 httpRoutes.use(escrowRoutes)
+
+// subsidy events + provider characteristics routes
+// /api/query/subsidy/events , /api/query/subsidy/providers
+httpRoutes.use(subsidyRoutes)
 // node metrics routes
 // /nodeMetrics
 // /nodeMetrics/history
