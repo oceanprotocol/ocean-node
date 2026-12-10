@@ -35,6 +35,7 @@ import {
 import { ValidateParams } from '../httpRoutes/validateCommands.js'
 import { EncryptMethod } from '../../@types/fileObject.js'
 import { CORE_LOGGER } from '../../utils/logging/common.js'
+import { bucketQuotaSeccompSecurityOpt, hasWritableBucketMount } from './seccomp.js'
 import { DockerRegistryAuthSchema } from '../../utils/config/schemas.js'
 
 /**
@@ -1122,6 +1123,30 @@ export abstract class C2DEngine {
 
   public getConfig(): OceanNodeConfig {
     return this.config
+  }
+
+  // Whether a compute/service job mounts at least one WRITABLE bucket: an rw `buckets[]` entry or
+  // an `outputBucketId` (always mounted rw at /data/outputs). Only such a mount gives the workload
+  // a file it owns on a project-quota tree, i.e. the only case the seccomp guard protects.
+  protected jobHasRwBucketMount(job: {
+    buckets?: { mode?: string }[]
+    outputBucketId?: string
+  }): boolean {
+    return hasWritableBucketMount(job)
+  }
+
+  // The `seccomp=<json>` SecurityOpt for the bucket-quota guard, or null when it should not be
+  // applied. Added to compute and service containers so an rw-bucket workload cannot re-tag files'
+  // project ids to escape/forge their kernel disk quota (see components/c2d/seccomp.ts). It is
+  // ONLY useful — and only applied — when the container has a writable bucket mount; applying it
+  // otherwise is pointless overhead and needlessly replaces Docker's default seccomp profile.
+  protected bucketQuotaSeccompOpt(hasRwBucketMount: boolean): string | null {
+    if (!hasRwBucketMount) return null
+    const cfg = this.getConfig()
+    return bucketQuotaSeccompSecurityOpt(
+      cfg?.c2dBucketSeccompGuard,
+      cfg?.c2dSeccompBaseProfilePath
+    )
   }
 
   public async checkEncryptedDockerRegistryAuth(

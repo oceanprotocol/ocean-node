@@ -2877,9 +2877,17 @@ export class C2DEngineDocker extends C2DEngine {
         containerInfo.HostConfig.Devices = advancedConfig.Devices
       if (advancedConfig.GroupAdd)
         containerInfo.HostConfig.GroupAdd = advancedConfig.GroupAdd
+      const computeSeccompOpt = this.bucketQuotaSeccompOpt(this.jobHasRwBucketMount(job))
+      const operatorSecurityOpt = advancedConfig.SecurityOpt ?? []
       containerInfo.HostConfig.SecurityOpt = [
         'no-new-privileges',
-        ...(advancedConfig.SecurityOpt ?? [])
+        // Only add the bucket-quota seccomp profile when the operator has not supplied their own
+        // seccomp= (two seccomp profiles would conflict); theirs is assumed to already be hardened.
+        ...(computeSeccompOpt &&
+        !operatorSecurityOpt.some((o) => o.startsWith('seccomp='))
+          ? [computeSeccompOpt]
+          : []),
+        ...operatorSecurityOpt
       ]
       if (advancedConfig.Binds) containerInfo.HostConfig.Binds = advancedConfig.Binds
       containerInfo.HostConfig.CapDrop = ['ALL']
@@ -5627,6 +5635,7 @@ export class C2DEngineDocker extends C2DEngine {
       )
 
       const hfPlan = await this.serviceHfPlan(job.containerImage, env, serviceId)
+      const svcSeccompOpt = this.bucketQuotaSeccompOpt(this.jobHasRwBucketMount(job))
       const build = (spec: ServiceHfContainerSpec): ContainerCreateOptions => ({
         Image: job.containerImage,
         Cmd: cmd,
@@ -5640,7 +5649,8 @@ export class C2DEngineDocker extends C2DEngine {
           CpusetCpus,
           PortBindings,
           NetworkMode: network.id,
-          SecurityOpt: ['no-new-privileges'], // security plan #5
+          // security plan #5; seccomp guard denies the project-id ioctls on rw bucket mounts
+          SecurityOpt: ['no-new-privileges', ...(svcSeccompOpt ? [svcSeccompOpt] : [])],
           CapDrop: ['ALL'],
           // Operator-configured (init.advanced) or Docker's defaults. Omitting IpcMode and
           // ShmSize leaves the container with a private 64 MB /dev/shm, which multi-GPU
@@ -7511,6 +7521,7 @@ export class C2DEngineDocker extends C2DEngine {
       // 8. Create and start new container
       const bucketMounts = await this.serviceBucketMounts(job)
       const hfPlan = await this.serviceHfPlan(effContainerImage, env, serviceId)
+      const svcSeccompOpt = this.bucketQuotaSeccompOpt(this.jobHasRwBucketMount(job))
       const build = (spec: ServiceHfContainerSpec): ContainerCreateOptions => ({
         Image: effContainerImage,
         Cmd: cmd,
@@ -7524,7 +7535,8 @@ export class C2DEngineDocker extends C2DEngine {
           CpusetCpus,
           PortBindings,
           NetworkMode: network.id,
-          SecurityOpt: ['no-new-privileges'],
+          // seccomp guard denies the project-id ioctls on rw bucket mounts
+          SecurityOpt: ['no-new-privileges', ...(svcSeccompOpt ? [svcSeccompOpt] : [])],
           CapDrop: ['ALL'],
           ...(IpcMode ? { IpcMode } : {}),
           ...(ShmSize ? { ShmSize } : {}),

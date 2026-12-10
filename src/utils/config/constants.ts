@@ -22,6 +22,8 @@ export const ENV_TO_CONFIG_MAPPING = {
   ALLOWED_PRIVATE_URL_RANGES: 'allowedPrivateUrlRanges',
   ALLOWED_DOCKER_REGISTRIES: 'allowedDockerRegistries',
   ALLOWED_DOCKER_REGISTRY_REALMS: 'allowedDockerRegistryRealms',
+  C2D_BUCKET_SECCOMP_GUARD: 'c2dBucketSeccompGuard',
+  C2D_SECCOMP_BASE_PROFILE_PATH: 'c2dSeccompBaseProfilePath',
   FILEINFO_ALLOWED_HEADERS: 'fileInfoAllowedHeaders',
   FILEINFO_MAX_REQ_PER_MINUTE: 'fileInfoRateLimit',
   IS_BOOTSTRAP: 'isBootstrap',

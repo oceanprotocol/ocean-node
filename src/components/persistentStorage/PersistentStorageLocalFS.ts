@@ -271,6 +271,18 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
             `quota; refusing the upload`
         )
       }
+      this.quotaReconcileFailed.delete(bucketId)
+    } else if (this.isQuotaEnforced() && this.quotaReconcileFailed.has(bucketId)) {
+      // Startup reconcile could not hard-cap this (existing) bucket, so it is quarantined. Do NOT
+      // write to it uncapped under enforcement: re-verify (idempotent apply) and refuse if it still
+      // cannot be capped. The dir may hold the caller's existing files, so never remove it here.
+      if (!(await this.ensureBucketQuotaApplied(bucketId))) {
+        throw new PersistentStorageQuotaExceededError(
+          `Bucket ${bucketId} is quarantined: its disk quota could not be applied (it may contain ` +
+            `a symlink, an immutable file, or too many files to tag); refusing the upload until fixed`
+        )
+      }
+      this.quotaReconcileFailed.delete(bucketId)
     }
     const targetPath = path.join(targetDir, fileName)
 
@@ -540,6 +552,14 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   // break the chain for the next caller.
   private quotaAllocChain: Promise<unknown> = Promise.resolve()
 
+  // Buckets whose startup quota reconcile could not (re)apply the kernel cap — e.g. a workload
+  // planted a symlink or enough files in its rw bucket to make `chattr -R` fail/time out, or set
+  // an immutable file. These are QUARANTINED, not fatal: the node still boots and serves every
+  // other bucket, but writes to a quarantined bucket are re-verified and refused if still uncapped
+  // (see uploadFile / ensureRwBucketQuota). This stops one tenant from bricking an enforced node's
+  // startup while keeping the per-bucket "no write without a hard cap" guarantee.
+  private quotaReconcileFailed: Set<string> = new Set()
+
   private runExclusiveQuotaAlloc<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.quotaAllocChain.then(fn, fn)
     this.quotaAllocChain = run.then(
@@ -631,7 +651,11 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         if (!reserved) return false
       }
       const applied = await this.applyBucketQuota(dir, projectId, quotaBytes)
-      if (applied) await this.dbUpdateBucketQuota(bucketId, null, quotaBytes, projectId)
+      if (applied) {
+        await this.dbUpdateBucketQuota(bucketId, null, quotaBytes, projectId)
+        // Successfully (re)capped — lift any quarantine from a prior failed reconcile.
+        this.quotaReconcileFailed.delete(bucketId)
+      }
       return applied
     })
   }
@@ -703,6 +727,7 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
           `Quota reconcile: cannot access bucket dir ${dir}: ${e?.message ?? e}`
         )
         failed++
+        this.quotaReconcileFailed.add(row.bucketId)
         continue
       }
       const projectId = row.projectId ?? ++maxProjectId
@@ -722,15 +747,19 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
             `Quota reconcile: cannot reserve project id for ${row.bucketId}: ${e?.message ?? e}`
           )
           failed++
+          this.quotaReconcileFailed.add(row.bucketId)
           continue
         }
       }
       const ok = await this.applyBucketQuota(dir, projectId, quotaBytes)
       if (!ok) {
         failed++
+        this.quotaReconcileFailed.add(row.bucketId)
         continue
       }
       applied++
+      // Re-applied successfully — lift any prior quarantine on this bucket.
+      this.quotaReconcileFailed.delete(row.bucketId)
       if (row.maxSizeBytes !== quotaBytes) {
         await this.dbUpdateBucketQuota(row.bucketId, null, quotaBytes, projectId).catch(
           (e) =>
@@ -744,15 +773,26 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       `Persistent-storage quota reconcile: applied ${applied}/${rows.length} buckets (${quotaBytes} bytes each)` +
         (failed > 0 ? `, ${failed} failed` : '')
     )
-    // Under enforcement a bucket left without its hard cap is not acceptable: surface the
-    // failure so startup can abort (index.ts), instead of silently running with uncapped
-    // buckets. Best-effort (log-and-continue) only when enforcement is off.
+    // A bucket left without its hard cap is QUARANTINED, not fatal. Aborting the whole node here
+    // (the previous behaviour) let one tenant brick an enforced node at startup: a `chattr -R`
+    // that fails or times out on a symlink / huge / immutable file the tenant planted in its own
+    // rw bucket would stop the node from booting. Instead keep the node up and serving every other
+    // bucket; the per-bucket cap guarantee is preserved because writes to a quarantined bucket are
+    // re-verified and refused if still uncapped (uploadFile under enforcement; ensureRwBucketQuota
+    // for rw mounts). A global failure (cannot even list buckets, above) still aborts under
+    // enforcement — that is not attributable to one bucket.
     if (failed > 0 && enforced) {
-      throw new Error(
-        `Quota reconcile could not apply the required per-bucket disk quota to ${failed} ` +
-          `bucket(s) under PERSISTENT_STORAGE_QUOTA_ENFORCED`
+      CORE_LOGGER.error(
+        `Persistent-storage quota reconcile: ${failed} bucket(s) could not be hard-capped under ` +
+          `PERSISTENT_STORAGE_QUOTA_ENFORCED and are QUARANTINED (writes refused until they can be ` +
+          `capped): ${[...this.quotaReconcileFailed].join(', ')}`
       )
     }
+  }
+
+  // Test/introspection: bucketIds the last reconcile could not hard-cap (quarantined).
+  public getQuarantinedBuckets(): string[] {
+    return [...this.quotaReconcileFailed]
   }
 
   // Remove the node-applied hard limit from every bucket this node previously capped (called by

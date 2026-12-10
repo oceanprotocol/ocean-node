@@ -79,6 +79,8 @@ export interface AccessList {
 
 The **owner** always has full read + write access. A consumer on the read list only is **denied** a write/`rw` request (HTTP 403 / `PersistentStorageAccessDeniedError`). Both lists are set at bucket-create time and require [bucket sharing](#bucket-sharing-toggle) to be enabled; when sharing is off, only the owner can access the bucket at all.
 
+> **Upgrade note (read/write split).** Before this split a bucket had a **single** access list that governed read *and* write, so any shared member could upload, delete, or use the bucket as an `outputBucketId`. The write list is new, and buckets created by an older node upgrade with an **empty `writeAccessLists`** — so after upgrade **only the owner can write** to a pre-existing bucket. Previously-shared members will get **403** on upload/delete/output (and `serviceExtend`/`serviceRestart` for their running services that write to such a bucket will fail) until the owner **re-creates the bucket's access lists with the intended members on `writeAccessLists`**. This tightening is intentional (read-only sharing must not imply write); it only affects deployments that had sharing enabled with non-owner writers.
+
 ### Bucket sharing toggle
 
 Bucket sharing is **off by default**. Node operators turn it on with `persistentStorage.allowBucketSharing: true` (or the env var `PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING=true`, which overrides the config). While it is on, the bucket access list works as described above.
@@ -345,6 +347,14 @@ Only the `localfs` backend supports quotas; for other backends `quotaEnforced: t
 Applying a project quota needs two things the node cannot do by itself inside a container: the filesystem must be **mounted with project-quota support** (a host, root, mount-time action), and the process applying the limit needs **`CAP_SYS_ADMIN`**. This node ships the quota tooling (`xfs_quota`, `setquota`, `chattr`) in its image and grants those binaries file capabilities, so the unprivileged `node` user can invoke them **when the container is run with `cap_add: [SYS_ADMIN]`** (privilege Model 2 — "no additional builds"; one image, no sidecar).
 
 > **Security note.** `CAP_SYS_ADMIN` is broad (≈ root). Where C2D/localfs runs, the node already holds the Docker socket (docker group ≈ host root), so the marginal increase there is small; on a socket-less node it is a real escalation. Enable quotas only on nodes that need them.
+
+#### Hardening against quota tampering (seccomp guard)
+
+A project quota binds the inode subtree, but a workload with an `rw` bucket mount **owns** the files it writes there, and the kernel lets a file's owner reassign its project id (`ioctl` `FS_IOC_FSSETXATTR`) — so a hostile algorithm could re-tag its files to project `0` (unaccounted → escape its own cap) or to another bucket's id (ids are sequential from `100000` → fill another tenant's quota). `CapDrop: [ALL]` does **not** stop this (the ioctl is owner-gated, not capability-gated).
+
+Set **`C2D_BUCKET_SECCOMP_GUARD=true`** to attach a seccomp profile that denies the project-id / inode-flag ioctls (`FS_IOC_FSSETXATTR`, `FS_IOC_SETFLAGS`), closing the escape on both XFS and ext4 (and also the `+i`-immutable trick a root service could use to break the node's own re-tagging). The profile is attached **only to containers that actually mount a writable bucket** — a job with an `rw` `buckets[]` entry or an `outputBucketId` (mounted `rw` at `/data/outputs`); a job with no writable bucket mount owns no file on a quota tree, so the guard would be pointless and is not applied. This profile **replaces** Docker's default seccomp profile, so point **`C2D_SECCOMP_BASE_PROFILE_PATH`** at Docker's default profile (e.g. the host's `/etc/docker/seccomp.json`, or the upstream moby `default.json`) and the guard layers its deny rules on top; if omitted it falls back to an allow-all base that keeps only the deny rules (the containers still run with `CapDrop: [ALL]` + `no-new-privileges`). The guard is **off by default** — enable it on nodes that offer `rw` bucket mounts to untrusted workloads.
+
+> A workload can also plant a symlink, an immutable file, or a very large number of files in its own `rw` bucket, which makes the node's `chattr -R` (re)tagging fail or time out. Such a bucket is **quarantined** at startup rather than aborting the node: the node still boots and serves every other bucket, and writes to the quarantined bucket are re-verified on each attempt and **refused** until it can be capped again. This prevents one tenant from bricking an enforced node's startup while preserving the "no uncapped `rw`/upload" guarantee per bucket.
 
 #### XFS
 

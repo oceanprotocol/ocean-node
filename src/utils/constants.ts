@@ -666,6 +666,19 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
     value: process.env.ALLOWED_DOCKER_REGISTRIES,
     required: false
   },
+  C2D_BUCKET_SECCOMP_GUARD: {
+    // When true, compute/service containers get a seccomp profile denying the project-id/flag
+    // ioctls, so an rw-bucket workload cannot escape or forge its per-bucket kernel disk quota.
+    name: 'C2D_BUCKET_SECCOMP_GUARD',
+    value: process.env.C2D_BUCKET_SECCOMP_GUARD,
+    required: false
+  },
+  C2D_SECCOMP_BASE_PROFILE_PATH: {
+    // Optional base seccomp profile (ideally Docker's default) the guard layers deny rules onto.
+    name: 'C2D_SECCOMP_BASE_PROFILE_PATH',
+    value: process.env.C2D_SECCOMP_BASE_PROFILE_PATH,
+    required: false
+  },
   ALLOWED_DOCKER_REGISTRY_REALMS: {
     // ON-18: opt-in extra token-realm hosts trusted to receive registry credentials (JSON
     // array). Separate from ALLOWED_DOCKER_REGISTRIES so trusting a realm never enables the
