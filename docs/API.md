@@ -2220,7 +2220,8 @@ starts a free compute job and returns jobId if succesfull
 | queueMaxWaitTime            | number |          | optional max time in seconds a job can wait in the queue before being started                                                                                                                                                                      |
 | encryptedDockerRegistryAuth | string |          | Ecies encrypted docker auth schema for image (see [Private Docker Registries with Per-Job Authentication](../env.md#private-docker-registries-with-per-job-authentication))                                                                        |
 | output                      | string |          | Ecies encrypted with instructions for uploading compute results (see [C2D result upload to remote storage](../Storage.md#c2d-result-upload-to-remote-storage))                                                                                     |
-| outputBucketId              | string |          | persistent-storage bucket id; the bucket is mounted at /data/outputs and results are stored there as individual files. Mutually exclusive with `output` (see [persistent storage](../persistentStorage.md#using-a-bucket-for-compute-job-outputs)) |
+| outputBucketId              | string |          | persistent-storage bucket id; the bucket is mounted at /data/outputs and results are stored there as individual files. Mutually exclusive with `output` (see [persistent storage](persistentStorage.md#using-a-bucket-for-compute-job-outputs)) |
+| buckets                     | object |          | optional array of whole persistent-storage buckets to bind-mount, each `{ bucketId, mode }` where `mode` is `"ro"` (default) or `"rw"`. Mounted at the server-derived path `/data/persistentStorage/<bucketId>/`. Max 8, no duplicates, and must not repeat the outputBucketId; validated (identity + ACL) before payment (see [persistent storage](persistentStorage.md#mounting-whole-buckets-into-compute-jobs-and-services)) |
 
 #### Request
 
@@ -2228,6 +2229,7 @@ starts a free compute job and returns jobId if succesfull
 {
   "command": "freeStartCompute",
   "datasets": [],
+  "buckets": [{ "bucketId": "a4ad237d-dfd8-404c-a5d6-b8fc3a1f66d3", "mode": "ro" }],
   "algorithm": {
     "meta": { "container": { "image": "ubuntu", "entrypoint": "/bin/bash'" } }
   },
@@ -2534,7 +2536,44 @@ Create a new persistent storage bucket. Bucket ownership is set to the request `
   "consumerAddress": "0x...",
   "signature": "0x...",
   "nonce": "123",
-  "accessLists": []
+  "accessLists": [],
+  "writeAccessLists": [],
+  "label": "my-bucket"
+}
+```
+
+| field            | type     | required | description                                                                                                                                   |
+| ---------------- | -------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| accessLists      | object[] | v        | **read** access lists for sharing — members may read and mount `ro` (send `[]` when sharing is disabled)                                       |
+| writeAccessLists | object[] |          | **write** access lists — members may additionally upload/delete and mount `rw`. Write implies read. Requires sharing enabled. Default `[]`     |
+| label            | string   |          | optional human-readable name (≤256 chars)                                                                                                     |
+
+The node applies its configured [per-bucket disk quota](persistentStorage.md#per-bucket-disk-quotas) (`PERSISTENT_STORAGE_MAX_BUCKET_SIZE`) automatically; it is **not** a caller parameter in this phase.
+
+#### Response (200)
+
+```json
+{
+  "bucketId": "uuid",
+  "owner": "0x...",
+  "accessList": [],
+  "label": "my-bucket"
+}
+```
+
+---
+
+### `HTTP` PATCH /api/services/persistentStorage/buckets/:bucketId
+
+#### Description
+
+Owner-gated update of a bucket's `label`. `consumerAddress`, `signature` and `nonce` are passed as **query parameters**; `label` in the JSON body.
+
+#### Request Body
+
+```json
+{
+  "label": "renamed"
 }
 ```
 
@@ -2543,10 +2582,11 @@ Create a new persistent storage bucket. Bucket ownership is set to the request `
 ```json
 {
   "bucketId": "uuid",
-  "owner": "0x...",
-  "accessList": []
+  "label": "renamed"
 }
 ```
+
+Errors: `403` not the owner, `404` unknown bucket.
 
 ---
 
@@ -2899,6 +2939,8 @@ should keep watching `serviceStatus`, not just stop once they first see `Running
 | userData                     | string   |          | ECIES-encrypted (to the node pubkey) JSON of env vars             |
 | metadata                     | object   |          | arbitrary user labels (`string`/`number`/`boolean` values, ≤1 KB JSON); node-opaque. Returned on both `serviceStatus` and `serviceList` |
 | secureTls                    | number[] |          | exposed HTTP container ports to serve over HTTPS (unique). Needs `features.secureTls` on the environment (else 400). TLS only: authentication is the image's own job. See [services.md](services.md#https-endpoints-securetls) |
+| outputBucketId               | string   |          | persistent-storage bucket mounted read-write at `/data/outputs`                  |
+| buckets                      | object[] |          | optional whole persistent-storage buckets to bind-mount, each `{ bucketId, mode }` (`"ro"` default / `"rw"`), at `/data/persistentStorage/<bucketId>/`. Max 8, no duplicates, and must not repeat the outputBucketId; validated (identity + ACL) before payment. **Fixed at start — `serviceRestart` cannot change them** (carried over unchanged). See [persistent storage](persistentStorage.md#mounting-whole-buckets-into-compute-jobs-and-services) |
 | payment                      | object   | v        | `{ chainId, token }`                                              |
 
 #### Response (200)
@@ -3052,6 +3094,12 @@ Because `image` is mandatory whenever any container param is present, you cannot
 resources and duration are always preserved; only the container spec can change. A service whose
 start payment was **never claimed** (escrow lock failed or was refunded) cannot be restarted —
 start a new service instead.
+
+**Persistent-storage mounts are not restart parameters.** `serviceRestart` has no `buckets` or
+`outputBucketId` field: the `buckets` set and output bucket declared at `serviceStart` are fixed
+for the life of the service and are carried over to the new container unchanged on every restart
+(in both REUSE and RESPEC mode). To change which buckets a service mounts, stop it and start a new
+one.
 
 #### Request Body
 

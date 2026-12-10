@@ -1,7 +1,10 @@
 import { MetadataAlgorithm, ConsumerParameter } from '@oceanprotocol/ddo-js'
 import type { BaseFileObject, StorageObject, EncryptMethod } from '../fileObject.js'
 import type { AccessList } from '../AccessList.js'
+import type { BucketMount } from '../PersistentStorage.js'
 import type { ServiceOnDemandConfig } from './ServiceOnDemand.js'
+
+export type { BucketMount, BucketMountMode } from '../PersistentStorage.js'
 
 // Per-environment capability flags. Both default to true at config-parse and
 // at runtime construction; only an explicit false disables a capability.
@@ -476,6 +479,9 @@ export interface DBComputeJob extends ComputeJob {
   encryptedDockerRegistryAuth?: string
   output?: string // this is always an ECIES encrypted string, that decodes to ComputeOutput interface
   outputBucketId?: string
+  // User-declared whole-bucket mounts, each bind-mounted at /data/persistentStorage/<bucketId>/
+  // in the chosen mode. Validated (identity + ACL + dup + limit) before escrow is claimed.
+  buckets?: BucketMount[]
   jobIdHash: string
   buildStartTimestamp?: string
   buildStopTimestamp?: string

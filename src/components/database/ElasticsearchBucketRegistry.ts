@@ -19,8 +19,11 @@ function toRow(bucketId: string, doc: BucketDoc): BucketRow {
     bucketId,
     owner: doc.owner,
     accessListJson: doc.accessListJson,
+    writeAccessListJson: doc.writeAccessListJson ?? null,
     createdAt: doc.createdAt,
-    label: doc.label ?? null
+    label: doc.label ?? null,
+    maxSizeBytes: doc.maxSizeBytes ?? null,
+    projectId: doc.projectId ?? null
   }
 }
 
@@ -42,15 +45,26 @@ export class ElasticsearchBucketRegistry implements BucketRegistry {
     bucketId: string,
     owner: string,
     accessListJson: string,
+    writeAccessListJson: string | null,
     createdAt: number,
-    label: string | null
+    label: string | null,
+    maxSizeBytes: number | null = null,
+    projectId: number | null = null
   ): Promise<void> {
-    const upsert: BucketDoc = { owner, accessListJson, createdAt, label }
+    const upsert: BucketDoc = {
+      owner,
+      accessListJson,
+      writeAccessListJson,
+      createdAt,
+      label,
+      maxSizeBytes,
+      projectId
+    }
     const client = await this.client()
     await client.update({
       index: INDEX,
       id: bucketId,
-      doc: { accessListJson },
+      doc: { accessListJson, writeAccessListJson },
       upsert,
       refresh: 'wait_for'
     })
@@ -68,6 +82,20 @@ export class ElasticsearchBucketRegistry implements BucketRegistry {
       query: { term: { owner } },
       sort: [{ createdAt: { order: 'asc' } }],
       // an owner with more buckets sees the oldest MAX_RESULT_WINDOW
+      size: MAX_RESULT_WINDOW
+    })
+    return result.hits.hits.map((hit) => toRow(hit._id, hit._source))
+  }
+
+  // Used by the startup quota reconcile. Capped at MAX_RESULT_WINDOW: a deployment with more
+  // buckets than that on Elasticsearch would reconcile only the oldest window. SQLite/Postgres
+  // have no such cap. If very large bucket counts on ES become real, switch to search_after.
+  async listAllBuckets(): Promise<BucketRow[]> {
+    const client = await this.client()
+    const result = await client.search<BucketDoc>({
+      index: INDEX,
+      query: { match_all: {} },
+      sort: [{ createdAt: { order: 'asc' } }],
       size: MAX_RESULT_WINDOW
     })
     return result.hits.hits.map((hit) => toRow(hit._id, hit._source))
@@ -96,6 +124,25 @@ export class ElasticsearchBucketRegistry implements BucketRegistry {
       index: INDEX,
       id: bucketId,
       doc: { label },
+      refresh: 'wait_for'
+    })
+    return true
+  }
+
+  async updateBucketQuota(
+    bucketId: string,
+    owner: string | null,
+    maxSizeBytes: number | null,
+    projectId: number | null
+  ): Promise<boolean> {
+    const client = await this.client()
+    const row = await getOrNull<BucketDoc>(client, INDEX, bucketId)
+    if (!row) return false
+    if (owner && row.source.owner !== owner) return false
+    await client.update({
+      index: INDEX,
+      id: bucketId,
+      doc: { maxSizeBytes, projectId },
       refresh: 'wait_for'
     })
     return true

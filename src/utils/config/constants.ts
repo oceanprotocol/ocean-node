@@ -142,8 +142,10 @@ export const ENV_TO_CONFIG_MAPPING = {
   ENABLE_BENCHMARK: 'enableBenchmark',
   PERSISTENT_STORAGE: 'persistentStorage',
   // NOTE: deliberately flat (not under persistentStorage.*) — PERSISTENT_STORAGE is a JSON
-  // string until the schema parses it, so buildMergedConfig() applies this after parsing.
-  PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING: 'PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING'
+  // string until the schema parses it, so buildMergedConfig() applies these after parsing.
+  PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING: 'PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING',
+  PERSISTENT_STORAGE_QUOTA_ENFORCED: 'PERSISTENT_STORAGE_QUOTA_ENFORCED',
+  PERSISTENT_STORAGE_MAX_BUCKET_SIZE: 'PERSISTENT_STORAGE_MAX_BUCKET_SIZE'
 } as const
 
 // Configuration defaults

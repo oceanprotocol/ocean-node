@@ -775,7 +775,7 @@ describe('restartService with an output bucket the owner can no longer use', () 
     const container = stubContainer()
     engine.docker.getContainer.returns(container)
     // e.g. bucket sharing was turned off and the bucket belongs to someone else
-    engine.serviceOutputMounts = sinon
+    engine.serviceBucketMounts = sinon
       .stub()
       .rejects(new PersistentStorageAccessDeniedError())
 

@@ -7,6 +7,7 @@ import {
 
 import type { AccessList } from '../../@types/AccessList.js'
 import type {
+  BucketMountMode,
   DockerMountObject,
   PersistentStorageS3Options,
   PersistentStorageObject
@@ -36,7 +37,8 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
   async createNewBucket(
     accessList: AccessList[],
     _owner: string,
-    _label?: string
+    _label?: string,
+    _writeAccessList?: AccessList[]
   ): Promise<CreateBucketResult> {
     throw new Error('PersistentStorageS3 is not implemented yet')
   }
@@ -90,6 +92,15 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
   async getDockerOutputMountObject(
     _bucketId: string,
     _consumerAddress: string
+  ): Promise<DockerMountObject> {
+    throw new Error('PersistentStorageS3 is not implemented yet')
+  }
+
+  // eslint-disable-next-line require-await
+  async getDockerBucketMountObject(
+    _bucketId: string,
+    _consumerAddress: string,
+    _mode: BucketMountMode
   ): Promise<DockerMountObject> {
     throw new Error('PersistentStorageS3 is not implemented yet')
   }

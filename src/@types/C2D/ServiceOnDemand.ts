@@ -4,6 +4,7 @@ import type {
   ComputeResourceRequestWithPrice,
   ContainerMetricsSnapshot
 } from './C2D.js'
+import type { BucketMount } from '../PersistentStorage.js'
 /**
  * One allowed way to spread the recommended VRAM over identical GPUs of ONE type on ONE host.
  * `gpuCount` is exactly what gets booked and used (TP width, TEP width, or one-model-per-card placement).
@@ -341,6 +342,10 @@ export interface ServiceJob {
   // compute equivalent is readable by anyone holding the jobId, whereas this is owner-only.
   metadata?: DBComputeJobMetadata
   outputBucketId?: string // persistent-storage bucket bind-mounted at /data/outputs
+  // User-declared whole-bucket mounts (RO or RW) at /data/persistentStorage/<bucketId>/.
+  // Set once at SERVICE_START and IMMUTABLE thereafter: SERVICE_RESTART has no buckets field and
+  // carries this set over to the new container unchanged (no add/remove/mode change).
+  buckets?: BucketMount[]
   // Archives of /data/outputs, only for services without an outputBucketId.
   outputArchives?: ServiceOutputArchive[]
   // Kept for services with an outputBucketId too: the bucket holds only /data/outputs. Only the

@@ -27,7 +27,8 @@ import type {
   C2DEnvironmentConfig,
   ComputeResourcesPricingInfo,
   EnvironmentResourceRef,
-  ContainerMetricsSnapshot
+  ContainerMetricsSnapshot,
+  BucketMount
 } from '../../@types/C2D/C2D.js'
 import { BASE_CHAIN_ID, USDC_TOKEN_ADDRESS_BASE } from '../../utils/config.js'
 import { C2DEngine, parseJobTimestamp } from './compute_engine_base.js'
@@ -69,6 +70,7 @@ import {
   isZeroPaymentTx
 } from '../../utils/constants.js'
 import { FindDdoHandler } from '../core/handler/ddoHandler.js'
+import { getQuotaRuntimeSupport } from '../persistentStorage/quotaSupport.js'
 import { OceanNode } from '../../OceanNode.js'
 import { KeyManager } from '../KeyManager/index.js'
 import {
@@ -252,6 +254,9 @@ export class C2DEngineDocker extends C2DEngine {
   private cronTimer: any
   private cronTime: number = 2000
   private jobImageSizes: Map<string, number> = new Map()
+  // Jobs for which whole-bucket disk subtraction is disabled because the buckets could not be
+  // measured at baseline: baseline and runtime must agree, so neither subtracts for these jobs.
+  private bucketAccountingDisabled: Set<string> = new Set()
   // Engine-wide resource aggregate, refreshed each time logMetricsSummary() runs (throttled
   // to C2D_METRICS_INTERVAL_SECONDS). Read by the OTel compute gauge callback
   // (`telemetry/computeGauges.ts`) — never populated from there, only observed.
@@ -1972,7 +1977,8 @@ export class C2DEngineDocker extends C2DEngine {
     additionalViewers?: string[],
     queueMaxWaitTime?: number,
     encryptedDockerRegistryAuth?: string,
-    outputBucketId?: string
+    outputBucketId?: string,
+    buckets?: BucketMount[]
   ): Promise<ComputeJob[]> {
     if (!this.docker) return []
     // TO DO - iterate over resources and get default runtime
@@ -2064,6 +2070,7 @@ export class C2DEngineDocker extends C2DEngine {
       encryptedDockerRegistryAuth, // we store the encrypted docker registry auth in the job
       output,
       outputBucketId,
+      ...(buckets && buckets.length > 0 ? { buckets } : {}),
       buildStartTimestamp: '0',
       buildStopTimestamp: '0'
     }
@@ -2913,6 +2920,60 @@ export class C2DEngineDocker extends C2DEngine {
       if (envVars.length > 0) {
         containerInfo.Env = envVars
       }
+      // persistent Storage: whole-bucket mounts FIRST (user-declared buckets[]), so a
+      // per-file mount of the same bucket (below) can be deduped — the per-file target
+      // /data/persistentStorage/<bucketId>/<file> nests INSIDE the whole-bucket mount at
+      // /data/persistentStorage/<bucketId>/, and two nested bind mounts clobber. Validation
+      // (identity + ACL + dup + limit) already ran pre-escrow in validateBucketMounts.
+      const mountedBuckets = new Set<string>()
+      const ps = OceanNode.getInstance().getPersistentStorage()
+      // Re-gate rw bucket mounts, same as serviceBucketMounts: this runs from the PERSISTED
+      // job.buckets on restart / node-restart resume, bypassing validateBucketMounts' request-time
+      // rw gate. If the node resumed without enforceable quotas (probe down — e.g. no CAP_SYS_ADMIN
+      // or a filesystem without project quotas — or the per-bucket quota set to 0) an rw mount
+      // would be writable with no hard cap AND excluded from the job disk quota. Refuse to recreate
+      // it. (ensureRwBucketQuota only verifies a specific bucket WHEN the node can hard-cap.)
+      if (ps && (job.buckets ?? []).some((b) => (b.mode ?? 'ro') === 'rw')) {
+        const quotaSupport = getQuotaRuntimeSupport()
+        if (!quotaSupport?.ok || ps.getPerBucketQuotaBytes() <= 0) {
+          CORE_LOGGER.error(
+            `Job ${job.jobId}: read-write bucket mounts require a kernel-enforced per-bucket ` +
+              `disk quota, which is not available on this node; refusing to recreate the writable mount`
+          )
+          await this.failJobDataProvisioning(job)
+          return
+        }
+      }
+      for (const b of job.buckets ?? []) {
+        if (!ps) {
+          CORE_LOGGER.info(
+            `Job ${job.jobId}: persistent storage is not configured on this node`
+          )
+          await this.failJobDataProvisioning(job)
+          return
+        }
+        try {
+          const bucketMount = await ps.getDockerBucketMountObject(
+            b.bucketId,
+            job.owner,
+            b.mode ?? 'ro'
+          )
+          CORE_LOGGER.debug(
+            `Mounting bucket ${b.bucketId} (${b.mode ?? 'ro'}) to folder ${bucketMount.Target}`
+          )
+          hostConfig.Mounts.push(bucketMount)
+          mountVols[bucketMount.Target] = {}
+          mountedBuckets.add(b.bucketId)
+        } catch (e) {
+          const errMsg = e instanceof Error ? e.message : String(e)
+          CORE_LOGGER.error(
+            `Job ${job.jobId}: failed to mount bucket ${b.bucketId}: ${errMsg}`
+          )
+          await this.failJobDataProvisioning(job)
+          return
+        }
+      }
+
       // persistent Storage: bind-mount bucket files into the job container (localfs backend)
       for (const i in job.assets) {
         const asset = job.assets[i]
@@ -2933,7 +2994,6 @@ export class C2DEngineDocker extends C2DEngine {
           await this.failJobDataProvisioning(job)
           return
         }
-        const ps = OceanNode.getInstance().getPersistentStorage()
         if (!ps) {
           CORE_LOGGER.info(
             `Job ${job.jobId} asset ${i}: persistent storage is not configured on this node`
@@ -2941,17 +3001,61 @@ export class C2DEngineDocker extends C2DEngine {
           await this.failJobDataProvisioning(job)
           return
         }
+        // A per-file asset whose bucket is already whole-mounted is accepted but its per-file
+        // mount is SKIPPED (the file is already present at the same conventional path inside
+        // the whole-bucket mount). Silent, not an error (see plan §3.4). Still validate the
+        // file exists + ACL so a missing/typo'd filename fails fast, exactly as the per-file
+        // mount did before (getFileObject runs ensureFileExists + the bucket ACL).
+        if (mountedBuckets.has(fo.bucketId)) {
+          try {
+            await ps.getFileObject(fo.bucketId, fo.fileName, job.owner)
+            CORE_LOGGER.debug(
+              `Job ${job.jobId} asset ${i}: bucket ${fo.bucketId} already whole-mounted — skipping per-file mount`
+            )
+          } catch (e) {
+            const errMsg = e instanceof Error ? e.message : String(e)
+            CORE_LOGGER.error(
+              `Job ${job.jobId} asset ${i}: file ${fo.fileName} in whole-mounted bucket ${fo.bucketId} is missing/denied: ${errMsg}`
+            )
+            await this.failJobDataProvisioning(job)
+            return
+          }
+          continue
+        }
         try {
-          const bindMount = await ps.getDockerMountObject(
+          // SECURITY (symlink TOCTOU): never bind-mount the bucket file path directly. A bucket
+          // the consumer can write (an rw mount; compute runs as uid 1000, services often as
+          // root) could replace the leaf with a symlink between our check and container creation,
+          // and dockerd resolves bind sources with EvalSymlinks — the container would then receive
+          // the symlink's host target (e.g. /var/run/docker.sock), even mounted read-only. Instead
+          // copy the file through the O_NOFOLLOW read stream (getReadableStream validates the
+          // bucket ACL and refuses a planted symlink race-free at open) into the node-local /data
+          // tree, from where uploadData tars it and streams it into the container volume via
+          // putArchive — the exact delivery path every other input uses. This needs neither a
+          // host-visible bind source (the c2d scratch dir is NOT shared with the Docker daemon, so
+          // a bind from it would have no source on the host in the containerized deployment) nor an
+          // absolute source path. The file lands at /data/persistentStorage/<bucketId>/<fileName>.
+          const srcStream = await ps.getReadableStream(
             fo.bucketId,
             fo.fileName,
             job.owner
           )
-          CORE_LOGGER.debug(
-            `Mounting bucket ${fo.bucketId} to folder ${bindMount.Target}`
+          const stageDir = path.join(
+            this.getStoragePath(),
+            job.jobId,
+            'data',
+            'persistentStorage',
+            fo.bucketId
           )
-          hostConfig.Mounts.push(bindMount)
-          mountVols[bindMount.Target] = {}
+          mkdirSync(stageDir, { recursive: true })
+          const stagePath = path.join(stageDir, path.basename(fo.fileName))
+          await pipeline(srcStream, createWriteStream(stagePath, { mode: 0o444 }))
+          // match the 0o777 the other job input dirs use so the non-root container user can
+          // traverse into the staged input (see uploadData).
+          chmodSync(stageDir, 0o777)
+          CORE_LOGGER.debug(
+            `Staged bucket ${fo.bucketId} file for /data/persistentStorage/${fo.bucketId}/${fo.fileName} (delivered via putArchive)`
+          )
         } catch (e) {
           const errMsg = e instanceof Error ? e.message : String(e)
           CORE_LOGGER.error(
@@ -3439,6 +3543,7 @@ export class C2DEngineDocker extends C2DEngine {
     //  - delete container
 
     this.jobImageSizes.delete(job.jobId)
+    this.bucketAccountingDisabled.delete(job.jobId)
     this.releaseCpus(job.jobId)
 
     try {
@@ -3500,6 +3605,19 @@ export class C2DEngineDocker extends C2DEngine {
         `Job ${job.jobId}: could not delete algorithms from ${this.getStoragePath()}: ${e.message}`
       )
     }
+    try {
+      // Node-local copies of per-file persistent-storage inputs (staged in ConfiguringVolumes,
+      // normally already removed by uploadData after putArchive; this covers a job that failed
+      // before uploadData ran).
+      rmSync(this.getStoragePath() + '/' + job.jobId + '/data/persistentStorage', {
+        recursive: true,
+        force: true
+      })
+    } catch (e) {
+      CORE_LOGGER.error(
+        `Job ${job.jobId}: could not delete staged bucket inputs from ${this.getStoragePath()}: ${e.message}`
+      )
+    }
   }
 
   private deleteOutputFolder(job: DBComputeJob) {
@@ -3531,7 +3649,24 @@ export class C2DEngineDocker extends C2DEngine {
       await new Promise((resolve) => setTimeout(resolve, 3000))
 
       // null (unmeasurable) → cache 0 so the quota check counts the whole container, as before.
-      const actualBaseSize = (await this.getContainerDiskUsage(container.id, '/')) ?? 0
+      // Subtract the whole-bucket mounts (buckets[]): they are bind-mounted under /data and a
+      // `du /` descends into them, but their content is billed against the BUCKET's own quota,
+      // not the job disk. Excluding them from BOTH the baseline and each runtime tick keeps the
+      // subtraction consistent, so only what the algorithm writes to its ephemeral disk counts.
+      const rawBaseSize = (await this.getContainerDiskUsage(container.id, '/')) ?? 0
+      const bucketBaseBytes = await this.getBucketMountsDiskUsage(job, container.id)
+      // If the buckets could not be measured at baseline, mark the job so runtime enforcement is
+      // SKIPPED (see monitorDiskUsage): we cannot separate bucket bytes from ephemeral disk, and
+      // counting a bucket-inclusive total would charge bucket growth — e.g. an rw bucket being
+      // filled — to the job. The bucket's own kernel quota still bounds the bucket. Otherwise
+      // exclude the bucket bytes from the baseline.
+      let actualBaseSize: number
+      if (bucketBaseBytes === null) {
+        this.bucketAccountingDisabled.add(job.jobId)
+        actualBaseSize = Math.max(0, rawBaseSize)
+      } else {
+        actualBaseSize = Math.max(0, rawBaseSize - bucketBaseBytes)
+      }
       this.jobImageSizes.set(job.jobId, actualBaseSize)
 
       CORE_LOGGER.debug(
@@ -3618,6 +3753,35 @@ export class C2DEngineDocker extends C2DEngine {
     }
   }
 
+  // Total bytes under the job's whole-bucket mounts (buckets[]), measured inside the container
+  // at /data/persistentStorage/<bucketId>. Subtracted from the `du /` total (baseline + each
+  // tick) so bucket content — which carries the bucket's OWN kernel quota — never counts toward
+  // the job's priced ephemeral disk. No buckets ⇒ 0 (no extra `du`).
+  //
+  // Returns null ("unknown") if ANY bucket cannot be measured: treating an unmeasurable bucket as
+  // 0 would leave its bytes in the `du /` total and could push a well-behaved job over quota and
+  // mark it DiskQuotaExceeded. A measured 0 is a real value and stays valid. Each scan is bounded
+  // by a timeout so one stalled bucket cannot hang the engine loop (the scans run serially after
+  // the root scan). The bucket's own hard quota remains the real bound, so skipping enforcement on
+  // an unknown sample is safe.
+  private async getBucketMountsDiskUsage(
+    job: DBComputeJob,
+    containerName: string,
+    timeoutMs: number = MANIFEST_DU_TIMEOUT_MS
+  ): Promise<number | null> {
+    let total = 0
+    for (const b of job.buckets ?? []) {
+      const bytes = await this.getContainerDiskUsage(
+        containerName,
+        `/data/persistentStorage/${b.bucketId}`,
+        timeoutMs
+      )
+      if (bytes === null) return null // unknown: do not treat as empty
+      if (bytes > 0) total += bytes
+    }
+    return total
+  }
+
   // Returns whether the job may keep running, plus the measured algorithm disk usage in
   // bytes (undefined when there is no disk quota to measure against). The byte figure is
   // reused by the metrics collector so it does not run a second `du`.
@@ -3628,8 +3792,8 @@ export class C2DEngineDocker extends C2DEngine {
     if (diskQuota <= 0) return { canContinue: true }
 
     const containerName = job.jobId + '-algoritm'
-    const totalUsage = await this.getContainerDiskUsage(containerName, '/')
-    if (totalUsage === null) {
+    const rawTotalUsage = await this.getContainerDiskUsage(containerName, '/')
+    if (rawTotalUsage === null) {
       // Unmeasurable this tick (container already exited, or `du` unreadable). Enforcing a
       // quota on a number we do not have would be wrong, and reporting it as 0 would wipe the
       // last known figure off the snapshot — so report "unknown" and let the job continue.
@@ -3637,6 +3801,37 @@ export class C2DEngineDocker extends C2DEngine {
         `[metrics] job ${job.jobId}: disk usage unmeasurable this tick — keeping the last known figure`
       )
       return { canContinue: true }
+    }
+    // Exclude the whole-bucket mounts, same as the baseline (see measureContainerBaseSize): a
+    // bucket's bytes are billed against the bucket's own quota, so an rw bucket the algorithm
+    // fills (or one another authorized writer grows) must not be charged to the job's disk.
+    let totalUsage: number
+    if (!job.buckets?.length) {
+      totalUsage = rawTotalUsage // no bucket mounts to separate out
+    } else if (this.bucketAccountingDisabled.has(job.jobId)) {
+      // Buckets exist but could not be measured at baseline, so their bytes cannot be separated
+      // from the algorithm's ephemeral disk. Counting the raw total would charge bucket GROWTH —
+      // an rw bucket the algorithm (or another authorized writer) fills — to the job and could
+      // stop a job that wrote nothing to its ephemeral disk. Skip enforcement for this job: the
+      // bucket's OWN kernel quota still bounds the bucket, and ephemeral disk is only unbounded
+      // when the baseline bucket scan failed (rare). (See measureContainerBaseSize.)
+      CORE_LOGGER.debug(
+        `[metrics] job ${job.jobId}: bucket mounts unmeasurable at baseline — skipping disk-quota ` +
+          `enforcement so bucket growth is not charged to the job`
+      )
+      return { canContinue: true }
+    } else {
+      const bucketBytes = await this.getBucketMountsDiskUsage(job, containerName)
+      if (bucketBytes === null) {
+        // Unknown this tick: the root total still includes the bucket bytes, so enforcing now
+        // could falsely stop a good job. Skip enforcement for this sample (the bucket's own hard
+        // quota still bounds it) and keep the last known figure, like the root-null case above.
+        CORE_LOGGER.debug(
+          `[metrics] job ${job.jobId}: bucket disk usage unmeasurable this tick — skipping disk enforcement`
+        )
+        return { canContinue: true }
+      }
+      totalUsage = Math.max(0, rawTotalUsage - bucketBytes)
     }
     const baseImageSize = this.jobImageSizes.get(job.jobId) || 0
     const algorithmUsage = Math.max(0, totalUsage - baseImageSize)
@@ -4651,14 +4846,42 @@ export class C2DEngineDocker extends C2DEngine {
     }
   }
 
-  // Bind-mount for the job's output bucket, when it has one. Throws instead of returning an
-  // empty list: an unmounted container silently re-downloads its models and writes results
-  // nowhere, so a mount failure must fail the start/restart.
-  private async serviceOutputMounts(job: ServiceJob): Promise<DockerMountObject[]> {
-    if (!job.outputBucketId) return []
+  // Bind-mounts for a service: its output bucket (at /data/outputs) plus any user-declared
+  // whole buckets[] (at /data/persistentStorage/<bucketId>/, RO or RW). Throws instead of
+  // returning a partial list: an unmounted container silently re-downloads its models and
+  // writes results nowhere, so a mount failure must fail the start/restart. Whole-bucket
+  // mounts are appended after the output mount; services have no per-file PS mounts today, so
+  // no dedup is needed (see plan §3.5). Carried over unchanged on restart (both call sites
+  // read the persisted job).
+  private async serviceBucketMounts(job: ServiceJob): Promise<DockerMountObject[]> {
+    const mounts: DockerMountObject[] = []
+    if (!job.outputBucketId && !(job.buckets && job.buckets.length > 0)) return mounts
     const ps = OceanNode.getInstance().getPersistentStorage()
     if (!ps) throw new Error('Persistent storage is not configured on this node')
-    return [await ps.getDockerOutputMountObject(job.outputBucketId, job.owner)]
+    if (job.outputBucketId) {
+      mounts.push(await ps.getDockerOutputMountObject(job.outputBucketId, job.owner))
+    }
+    // This path reads the PERSISTED job.buckets and runs on restart (and node-restart resume),
+    // bypassing the request-time rw gate in validateBucketMounts. If the node restarted on
+    // quota-incapable storage (kernel quotas unavailable, or the per-bucket quota turned off)
+    // an rw mount would be writable with no hard cap — exactly the host-disk-exhaustion DoS the
+    // start-time gate prevents. Re-check here and refuse to recreate an unbounded rw mount.
+    const wantsRw = (job.buckets ?? []).some((b) => (b.mode ?? 'ro') === 'rw')
+    if (wantsRw) {
+      const quotaSupport = getQuotaRuntimeSupport()
+      if (!quotaSupport?.ok || ps.getPerBucketQuotaBytes() <= 0) {
+        throw new Error(
+          'Read-write bucket mounts require a kernel-enforced per-bucket disk quota, which is ' +
+            'not available on this node; refusing to recreate the writable mount'
+        )
+      }
+    }
+    for (const b of job.buckets ?? []) {
+      mounts.push(
+        await ps.getDockerBucketMountObject(b.bucketId, job.owner, b.mode ?? 'ro')
+      )
+    }
+    return mounts
   }
 
   private getServiceOutputsFolder(serviceId: string): string {
@@ -4980,7 +5203,8 @@ export class C2DEngineDocker extends C2DEngine {
     metadata?: DBComputeJobMetadata,
     outputBucketId?: string,
     requestedHostPorts?: Record<string, number>,
-    secureTls?: number[]
+    secureTls?: number[],
+    buckets?: BucketMount[]
   ): Promise<ServiceJob | null> {
     validateJobMetadataSize(metadata)
     const containerImage = resolveServiceImage(
@@ -5017,6 +5241,7 @@ export class C2DEngineDocker extends C2DEngine {
       userData, // stored as received (ECIES-encrypted); decrypted transiently at container start
       metadata,
       outputBucketId,
+      ...(buckets && buckets.length > 0 ? { buckets } : {}),
       resources: resources.map((r) => ({ id: r.id, amount: r.amount })),
       payment
     }
@@ -5150,6 +5375,14 @@ export class C2DEngineDocker extends C2DEngine {
     let network: Dockerode.Network | null = null
     let container: Dockerode.Container | null = null
     try {
+      // Prepare the bucket mounts (existence + ACL + rw-quota + chmod) BEFORE any escrow
+      // operation. serviceBucketMounts can fail — a bucket dir missing after a storage move, or
+      // an rw bucket that cannot be hard-capped — and the catch below can only refund a lock that
+      // was never claimed; a failure AFTER claimLock would strand the consumer's payment. Running
+      // it pre-lock means such a failure costs the consumer nothing. The returned descriptors are
+      // re-authorized after the image step (see below) and then reused at container build.
+      let bucketMounts = await this.serviceBucketMounts(job)
+
       // 1. LOCKING — lock the consumer's funds in escrow (refundable until claimed).
       job.status = ServiceStatusNumber.Locking
       job.statusText = ServiceStatusText[ServiceStatusNumber.Locking]
@@ -5238,6 +5471,35 @@ export class C2DEngineDocker extends C2DEngine {
         }
       } catch (e: any) {
         imageError = e
+      }
+
+      // Refresh bucket authorization AFTER the (possibly minutes-long) image step and BEFORE the
+      // claim. The preflight above ran before the lock; a consumer can lose access to a shared
+      // (output) bucket during the image pull/build — sharing turned off, removed from an access
+      // list, or the bucket deleted. Re-assert it on FRESH descriptors so the container is never
+      // built on a now-unauthorized mount. The lock is still unclaimed here, so a refusal cancels
+      // it and refunds the consumer — never a charge-without-service. (start/extend/restart all
+      // re-check access to the mounted buckets.)
+      if (!imageError) {
+        try {
+          bucketMounts = await this.serviceBucketMounts(job)
+        } catch (e: any) {
+          job.payment.cancelTx = await this.safeCancelLock(
+            chainId,
+            serviceId,
+            token,
+            job.owner,
+            job.payment.lockTx
+          )
+          job.status = ServiceStatusNumber.Error
+          job.statusText = `Bucket access revoked before service start: ${e.message}`
+          await this.db.updateServiceJob(job)
+          for (const p of reservedPinned) releaseHostPort(p)
+          CORE_LOGGER.warn(
+            `startService ${serviceId} bucket re-authorization failed after image step (lock refunded): ${e.message}`
+          )
+          return
+        }
       }
 
       // 3. PAYMENT — claim the lock on success, or cancel it (refund the consumer) if the
@@ -5357,7 +5619,6 @@ export class C2DEngineDocker extends C2DEngine {
         job.environment
       )
 
-      const outputMounts = await this.serviceOutputMounts(job)
       const hfPlan = await this.serviceHfPlan(job.containerImage, env, serviceId)
       const build = (spec: ServiceHfContainerSpec): ContainerCreateOptions => ({
         Image: job.containerImage,
@@ -5380,7 +5641,7 @@ export class C2DEngineDocker extends C2DEngine {
           ...(IpcMode ? { IpcMode } : {}),
           ...(ShmSize ? { ShmSize } : {}),
           PidsLimit: PidsLimit ?? SERVICE_DEFAULT_PIDS_LIMIT,
-          Mounts: outputMounts
+          Mounts: bucketMounts
         }
       })
       container = await this.createServiceContainer(serviceId, hfPlan, build)
@@ -6870,7 +7131,7 @@ export class C2DEngineDocker extends C2DEngine {
       // background op tears it down before it creates the new one, so a bucket the owner
       // lost access to (bucket sharing disabled, removed from its access list, bucket
       // deleted) would otherwise leave the service without a container until expiresAt.
-      await this.serviceOutputMounts(job)
+      await this.serviceBucketMounts(job)
       // Persist Restarting BEFORE returning: status polls flip immediately, and a crash
       // from here on leaves a pending-status record the boot loop orphan-recovers
       // (Restarting is in SERVICE_START_PENDING_STATUSES) instead of a bare Starting
@@ -7241,7 +7502,7 @@ export class C2DEngineDocker extends C2DEngine {
       )
 
       // 8. Create and start new container
-      const outputMounts = await this.serviceOutputMounts(job)
+      const bucketMounts = await this.serviceBucketMounts(job)
       const hfPlan = await this.serviceHfPlan(effContainerImage, env, serviceId)
       const build = (spec: ServiceHfContainerSpec): ContainerCreateOptions => ({
         Image: effContainerImage,
@@ -7261,7 +7522,7 @@ export class C2DEngineDocker extends C2DEngine {
           ...(IpcMode ? { IpcMode } : {}),
           ...(ShmSize ? { ShmSize } : {}),
           PidsLimit: PidsLimit ?? SERVICE_DEFAULT_PIDS_LIMIT,
-          Mounts: outputMounts
+          Mounts: bucketMounts
         }
       })
       container = await this.createServiceContainer(serviceId, hfPlan, build)
@@ -7886,6 +8147,12 @@ export class C2DEngineDocker extends C2DEngine {
       force: true
     })
     rmSync(jobFolderPath + '/data/transformations', {
+      recursive: true,
+      force: true
+    })
+    // node-local copies of per-file persistent-storage inputs (staged in ConfiguringVolumes):
+    // already streamed into the container volume by the putArchive above, so free the scratch now.
+    rmSync(jobFolderPath + '/data/persistentStorage', {
       recursive: true,
       force: true
     })

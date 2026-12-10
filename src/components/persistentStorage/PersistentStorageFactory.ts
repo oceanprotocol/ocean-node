@@ -2,6 +2,7 @@ import { P2PCommandResponse } from '../../@types/index.js'
 import { isPersistentStorageType } from '../../@types/fileObject.js'
 import type { AccessList } from '../../@types/AccessList.js'
 import type {
+  BucketMountMode,
   DockerMountObject,
   PersistentStorageObject
 } from '../../@types/PersistentStorage.js'
@@ -15,6 +16,17 @@ export class PersistentStorageAccessDeniedError extends Error {
   constructor(message = 'You are not allowed to access this bucket') {
     super(message)
     this.name = 'PersistentStorageAccessDeniedError'
+  }
+}
+
+/**
+ * Thrown when a write is refused because the bucket's kernel disk quota (or the host disk)
+ * is full. The handler maps it to HTTP 507 (Insufficient Storage), never a 500.
+ */
+export class PersistentStorageQuotaExceededError extends Error {
+  constructor(message = 'Bucket quota exceeded') {
+    super(message)
+    this.name = 'PersistentStorageQuotaExceededError'
   }
 }
 
@@ -46,6 +58,7 @@ export type CreateBucketResult = {
   bucketId: string
   owner: string
   accessList: AccessList[]
+  writeAccessList?: AccessList[]
   label?: string | null
 }
 
@@ -55,6 +68,7 @@ export type PersistentStorageBucketRecord = {
   owner: string
   createdAt: number
   accessLists: AccessList[]
+  writeAccessLists?: AccessList[]
   label?: string | null
 }
 
@@ -83,7 +97,8 @@ export abstract class PersistentStorageFactory {
   public abstract createNewBucket(
     accessList: AccessList[],
     owner: string,
-    label?: string
+    label?: string,
+    writeAccessList?: AccessList[]
   ): Promise<CreateBucketResult>
 
   public abstract listFiles(
@@ -128,6 +143,28 @@ export abstract class PersistentStorageFactory {
     bucketId: string,
     consumerAddress: string
   ): Promise<DockerMountObject>
+
+  /**
+   * Returns a Docker mount descriptor for a WHOLE user-declared bucket. The target is derived
+   * server-side to `/data/persistentStorage/<bucketId>/` (never caller-supplied); `mode`
+   * selects read-only vs read-write. Used by the Docker engine for compute `buckets[]` and
+   * service `buckets[]` mounts.
+   */
+  public abstract getDockerBucketMountObject(
+    bucketId: string,
+    consumerAddress: string,
+    mode: BucketMountMode
+  ): Promise<DockerMountObject>
+
+  /**
+   * Re-apply every bucket's node-defined kernel quota limit at startup / after a baseFolder
+   * move (the DB row records the applied value + project id). No-op for backends without quota
+   * support. The quota is node-defined (PERSISTENT_STORAGE_MAX_BUCKET_SIZE) in this phase —
+   * bucket owners cannot set or change it.
+   */
+  public reconcileQuotas(): Promise<void> {
+    return Promise.resolve()
+  }
 
   /**
    * Returns a sha256 checksum of a bucket file's contents.
@@ -200,14 +237,16 @@ export abstract class PersistentStorageFactory {
       owner: row.owner,
       createdAt: row.createdAt,
       accessLists: parseBucketAccessListsJson(row.accessListJson),
+      writeAccessLists: parseBucketAccessListsJson(row.writeAccessListJson ?? '[]'),
       label: row.label ?? null
     }))
   }
 
   /**
    * Lists the owner's buckets that `consumer` may use: all of them for the owner, otherwise
-   * only those whose access list includes the consumer (none when sharing is disabled).
-   * Both addresses must already be normalized (checksummed `getAddress`).
+   * only those whose read OR write access list includes the consumer (none when sharing is
+   * disabled). Write implies read, so a write-only member still sees the bucket. Both
+   * addresses must already be normalized (checksummed `getAddress`).
    */
   async listBucketsForConsumer(
     owner: string,
@@ -220,13 +259,14 @@ export abstract class PersistentStorageFactory {
     if (!this.isBucketSharingAllowed()) {
       return []
     }
-    // Buckets often share an access list; check each distinct list only once.
+    // Buckets often share an access list; check each distinct (read+write) list only once.
     const checks = new Map<string, Promise<boolean>>()
     const allowed = await Promise.all(
       buckets.map((bucket) => {
-        const key = JSON.stringify(bucket.accessLists)
+        const lists = [...bucket.accessLists, ...(bucket.writeAccessLists ?? [])]
+        const key = JSON.stringify(lists)
         if (!checks.has(key)) {
-          checks.set(key, this.isAllowed(consumer, bucket.accessLists))
+          checks.set(key, this.isAllowed(consumer, lists))
         }
         return checks.get(key)
       })
@@ -238,10 +278,22 @@ export abstract class PersistentStorageFactory {
     bucketId: string,
     owner: string,
     accessListJson: string,
+    writeAccessListJson: string | null,
     createdAt: number,
-    label: string | null
+    label: string | null,
+    maxSizeBytes: number | null = null,
+    projectId: number | null = null
   ): Promise<void> {
-    return this.buckets.upsertBucket(bucketId, owner, accessListJson, createdAt, label)
+    return this.buckets.upsertBucket(
+      bucketId,
+      owner,
+      accessListJson,
+      writeAccessListJson,
+      createdAt,
+      label,
+      maxSizeBytes,
+      projectId
+    )
   }
 
   dbGetBucket(bucketId: string): Promise<BucketRow | null> {
@@ -250,6 +302,38 @@ export abstract class PersistentStorageFactory {
 
   dbListBucketsByOwner(owner: string): Promise<BucketRow[]> {
     return this.buckets.listBucketsByOwner(owner)
+  }
+
+  dbListAllBuckets(): Promise<BucketRow[]> {
+    return this.buckets.listAllBuckets()
+  }
+
+  dbUpdateBucketQuota(
+    bucketId: string,
+    owner: string | null,
+    maxSizeBytes: number | null,
+    projectId: number | null
+  ): Promise<boolean> {
+    return this.buckets.updateBucketQuota(bucketId, owner, maxSizeBytes, projectId)
+  }
+
+  /**
+   * The node-defined per-bucket disk quota in bytes (PERSISTENT_STORAGE_MAX_BUCKET_SIZE).
+   * Applied to every bucket at create time; bucket owners cannot set or change it in this
+   * phase. 0 (or unset) = no quota applied.
+   */
+  public getPerBucketQuotaBytes(): number {
+    const cfg = this.node.getConfig().persistentStorage as
+      { maxBucketSizeBytes?: number } | undefined
+    const max = cfg?.maxBucketSizeBytes
+    return typeof max === 'number' && max > 0 ? Math.floor(max) : 0
+  }
+
+  /** Whether the node refuses to operate without hard quotas (PERSISTENT_STORAGE_QUOTA_ENFORCED). */
+  public isQuotaEnforced(): boolean {
+    const cfg = this.node.getConfig().persistentStorage as
+      { quotaEnforced?: boolean } | undefined
+    return cfg?.quotaEnforced === true
   }
 
   dbUpdateBucketLabel(
@@ -270,27 +354,50 @@ export abstract class PersistentStorageFactory {
   }
 
   /**
-   * Throws {@link PersistentStorageAccessDeniedError} if the consumer is neither the owner
-   * nor on the bucket access list (the access list is ignored when sharing is disabled).
+   * Throws {@link PersistentStorageAccessDeniedError} unless the consumer may access the bucket
+   * in the requested `mode`:
+   *  - the **owner** may always read and write;
+   *  - with sharing enabled, a consumer on the **write** access list may read AND write (rw);
+   *  - a consumer on the **read** access list may read only (`mode: 'ro'`, the default), and is
+   *    denied a write/`rw` request;
+   *  - with sharing disabled, only the owner may access the bucket.
+   * Read paths (list/download/checksum/info, ro mounts, input file mounts) pass `'ro'`; write
+   * paths (upload/delete, output bucket, rw mounts) pass `'rw'`.
    */
   public async assertConsumerAllowedForBucket(
     consumerAddress: string,
-    bucketId: string
+    bucketId: string,
+    mode: BucketMountMode = 'ro'
   ): Promise<void> {
     const bucket = await this.getBucket(bucketId)
     if (!bucket) {
       throw new PersistentStorageAccessDeniedError()
     }
-    const accessLists = parseBucketAccessListsJson(bucket.accessListJson)
     if (normalizeWeb3Address(consumerAddress) === normalizeWeb3Address(bucket.owner)) {
-      return
+      return // owner: full read + write
     }
     if (!this.isBucketSharingAllowed()) {
       throw new PersistentStorageAccessDeniedError()
     }
-    if (!(await this.isAllowed(consumerAddress, accessLists))) {
-      throw new PersistentStorageAccessDeniedError()
+    const readLists = parseBucketAccessListsJson(bucket.accessListJson)
+    const writeLists = parseBucketAccessListsJson(bucket.writeAccessListJson ?? '[]')
+    if (mode === 'rw') {
+      // write access only — a read-only member cannot write/mount rw
+      if (!(await this.isAllowed(consumerAddress, writeLists))) {
+        throw new PersistentStorageAccessDeniedError(
+          'You are not allowed to write to this bucket'
+        )
+      }
+      return
     }
+    // read access: a member of EITHER list may read (write implies read)
+    if (
+      (await this.isAllowed(consumerAddress, readLists)) ||
+      (await this.isAllowed(consumerAddress, writeLists))
+    ) {
+      return
+    }
+    throw new PersistentStorageAccessDeniedError()
   }
 
   public async updateBucketLabel(

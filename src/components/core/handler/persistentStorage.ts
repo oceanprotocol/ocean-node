@@ -11,6 +11,7 @@ import type {
 } from '../../../@types/commands.js'
 import {
   PersistentStorageAccessDeniedError,
+  PersistentStorageQuotaExceededError,
   type PersistentStorageFactory
 } from '../../persistentStorage/PersistentStorageFactory.js'
 import type { P2PCommandResponse } from '../../../@types/OceanNode.js'
@@ -65,6 +66,14 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
         'Invalid parameter: "accessLists" must be an array of objects'
       )
     }
+    if (
+      command.writeAccessLists !== undefined &&
+      !Array.isArray(command.writeAccessLists)
+    ) {
+      return buildInvalidRequestMessage(
+        'Invalid parameter: "writeAccessLists" must be an array of objects'
+      )
+    }
     const labelError = validateOptionalLabel(command.label)
     if (labelError) return labelError
     return { valid: true }
@@ -85,13 +94,17 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
 
     try {
       const storage = requirePersistentStorage(this)
-      if (task.accessLists.length > 0 && !storage.isBucketSharingAllowed()) {
+      const writeAccessLists = task.writeAccessLists ?? []
+      if (
+        (task.accessLists.length > 0 || writeAccessLists.length > 0) &&
+        !storage.isBucketSharingAllowed()
+      ) {
         return {
           stream: null,
           status: {
             httpStatus: 400,
             error:
-              'Bucket sharing is disabled on this node: "accessLists" must be an empty array'
+              'Bucket sharing is disabled on this node: "accessLists" and "writeAccessLists" must be empty arrays'
           }
         }
       }
@@ -131,7 +144,8 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
       const result = await storage.createNewBucket(
         task.accessLists,
         ownerNormalized,
-        task.label
+        task.label,
+        writeAccessLists
       )
       return {
         stream: Readable.from(JSON.stringify(result)),
@@ -396,6 +410,10 @@ export class PersistentStorageUploadFileHandler extends CommandHandler {
           stream: null,
           status: { httpStatus: 403, error: e.message }
         }
+      }
+      if (e instanceof PersistentStorageQuotaExceededError) {
+        // 507 Insufficient Storage: the bucket quota (or host disk) is full.
+        return { stream: null, status: { httpStatus: 507, error: e.message } }
       }
       const message = e instanceof Error ? e.message : String(e)
       logHandlerError('PersistentStorageUploadFileHandler', message)

@@ -4,6 +4,9 @@ import {
   ComputeAlgorithm,
   ComputeOutput
 } from '../../../@types/C2D/C2D.js'
+import type { BucketMount } from '../../../@types/PersistentStorage.js'
+import { MAX_BUCKET_MOUNTS } from '../../../utils/constants.js'
+import { getQuotaRuntimeSupport } from '../../persistentStorage/quotaSupport.js'
 import { OceanNodeConfig } from '../../../@types/OceanNode.js'
 import {
   StorageObject,
@@ -424,13 +427,154 @@ export async function validateOutputBucket(
     return failure(400, message)
   }
   try {
+    // The output bucket is mounted read-write at /data/outputs, so it needs write access.
     await persistentStorage.assertConsumerAllowedForBucket(
       consumerAddress,
-      outputBucketId
+      outputBucketId,
+      'rw'
     )
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
     return failure(403, message)
   }
+  return success
+}
+
+// A plain path segment: no separators, no traversal, no NUL. The bucketId becomes a segment
+// of both the host path and the container mount target, so this is the only injection vector
+// left once the mount target is server-derived.
+function isPathSafeBucketId(bucketId: unknown): bucketId is string {
+  if (typeof bucketId !== 'string' || bucketId.length === 0) return false
+  if (bucketId === '.' || bucketId === '..') return false
+  if (bucketId.includes('/') || bucketId.includes('\\')) return false
+  if (bucketId.includes('..') || bucketId.includes('\0')) return false
+  return true
+}
+
+/**
+ * Validate a user-declared `buckets[]` list for compute-start / service-start. Runs BEFORE
+ * escrow is claimed (same call sites as validateOutputBucket), so a bad bucket never burns
+ * the caller's payment. The mount target is server-derived (/data/persistentStorage/<bucketId>/),
+ * so there is no path/mountPath surface to validate — only identity, ACL, dup and a count cap.
+ *
+ * Also runs the existing output/outputBucketId mutual-exclusion check so callers get one gate.
+ */
+export async function validateBucketMounts(
+  node: OceanNode,
+  buckets: BucketMount[] | undefined,
+  outputBucketId: string | undefined,
+  output: string | undefined,
+  consumerAddress: string
+): Promise<P2PCommandResponse> {
+  const success: P2PCommandResponse = {
+    status: { httpStatus: 200, error: null, headers: null },
+    stream: null
+  }
+  const failure = (httpStatus: number, error: string): P2PCommandResponse => ({
+    status: { httpStatus, error, headers: null },
+    stream: null
+  })
+
+  // Keep the output vs outputBucketId mutual-exclusion gate (previously in validateOutputBucket).
+  const outputCheck = await validateOutputBucket(
+    node,
+    outputBucketId,
+    output,
+    consumerAddress
+  )
+  if (outputCheck.status.httpStatus !== 200) return outputCheck
+
+  if (buckets === undefined || buckets === null) return success
+  if (!Array.isArray(buckets)) {
+    return failure(400, 'buckets must be an array of { bucketId, mode }')
+  }
+  if (buckets.length === 0) return success
+
+  const persistentStorage = node.getPersistentStorage()
+  if (!persistentStorage) {
+    return failure(400, 'Persistent storage is not enabled on this node')
+  }
+  // Whole-bucket mounting is localfs-only (S3 is a stub). Reject here, BEFORE escrow, so an
+  // S3-backed node does not claim payment and then fail at container-mount time.
+  if (node.getConfig().persistentStorage?.type !== 'localfs') {
+    return failure(
+      400,
+      'Mounting persistent-storage buckets is only supported on the localfs backend'
+    )
+  }
+
+  if (buckets.length > MAX_BUCKET_MOUNTS) {
+    return failure(
+      400,
+      `Too many bucket mounts: ${buckets.length} (max ${MAX_BUCKET_MOUNTS})`
+    )
+  }
+
+  // A read-write mount lets the workload write unbounded bytes straight into the bucket's host
+  // directory, bypassing the upload API — the ONLY thing that can bound it is a kernel disk
+  // quota. Refuse rw mounts unless the node can actually hard-cap bucket size (quota support
+  // available AND a non-zero per-bucket quota configured). This prevents a host-disk-exhaustion
+  // DoS in the default, quota-off configuration; ro mounts are always allowed.
+  const wantsRw = buckets.some(
+    (b) => b && typeof b === 'object' && (b.mode ?? 'ro') === 'rw'
+  )
+  if (wantsRw) {
+    const quotaSupport = getQuotaRuntimeSupport()
+    const perBucketQuota = persistentStorage.getPerBucketQuotaBytes()
+    if (!quotaSupport?.ok || perBucketQuota <= 0) {
+      return failure(
+        400,
+        'Read-write bucket mounts require a kernel-enforced per-bucket disk quota: ' +
+          'set PERSISTENT_STORAGE_MAX_BUCKET_SIZE on a quota-capable node, or request mode "ro"'
+      )
+    }
+  }
+
+  const seen = new Set<string>()
+  for (const entry of buckets) {
+    if (!entry || typeof entry !== 'object') {
+      return failure(400, 'Each buckets[] entry must be an object { bucketId, mode }')
+    }
+    const { bucketId } = entry
+    if (!isPathSafeBucketId(bucketId)) {
+      return failure(400, 'Invalid bucketId in buckets[]')
+    }
+    const mode = entry.mode ?? 'ro'
+    if (mode !== 'ro' && mode !== 'rw') {
+      return failure(400, `Invalid bucket mode "${mode}": must be "ro" or "rw"`)
+    }
+    if (seen.has(bucketId)) {
+      return failure(400, `Duplicate bucketId in buckets[]: ${bucketId}`)
+    }
+    // The output bucket is already bind-mounted (at /data/outputs); mounting the SAME bucket
+    // again through buckets[] (at /data/persistentStorage/<bucketId>) would bind the one host
+    // directory into the container twice. Reject it — a bucket may be mounted at most once.
+    if (outputBucketId && bucketId === outputBucketId) {
+      return failure(
+        400,
+        `Bucket ${bucketId} is already mounted as the output bucket; it cannot also appear in buckets[]`
+      )
+    }
+    seen.add(bucketId)
+
+    try {
+      persistentStorage.validateBucket(bucketId)
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      return failure(400, message)
+    }
+    try {
+      // Enforce the ACL at the requested mode: a read-only member asking for rw is denied (403).
+      await persistentStorage.assertConsumerAllowedForBucket(
+        consumerAddress,
+        bucketId,
+        mode
+      )
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      return failure(403, message)
+    }
+  }
+
   return success
 }

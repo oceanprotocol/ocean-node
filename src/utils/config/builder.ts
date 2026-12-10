@@ -317,6 +317,33 @@ export function buildMergedConfig(): OceanNodeConfig {
     delete config.PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING
   }
 
+  // PERSISTENT_STORAGE_QUOTA_ENFORCED overrides persistentStorage.quotaEnforced (bool).
+  if (config.PERSISTENT_STORAGE_QUOTA_ENFORCED !== undefined) {
+    if (config.persistentStorage) {
+      config.persistentStorage.quotaEnforced = booleanFromString.parse(
+        config.PERSISTENT_STORAGE_QUOTA_ENFORCED
+      )
+    }
+    delete config.PERSISTENT_STORAGE_QUOTA_ENFORCED
+  }
+
+  // PERSISTENT_STORAGE_MAX_BUCKET_SIZE overrides persistentStorage.maxBucketSizeBytes (bytes).
+  if (config.PERSISTENT_STORAGE_MAX_BUCKET_SIZE !== undefined) {
+    if (config.persistentStorage) {
+      const raw = config.PERSISTENT_STORAGE_MAX_BUCKET_SIZE
+      // An empty / whitespace-only override counts as "unset" and must NOT clobber a configured
+      // value: Number('') is 0, which would silently drop a positive maxBucketSizeBytes to 0 (no
+      // quota). An explicit '0' stays valid so an operator can deliberately disable the quota.
+      if (typeof raw !== 'string' || raw.trim() !== '') {
+        const parsed = Number(raw)
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          config.persistentStorage.maxBucketSizeBytes = Math.floor(parsed)
+        }
+      }
+    }
+    delete config.PERSISTENT_STORAGE_MAX_BUCKET_SIZE
+  }
+
   // Post-processing transformations
   if (!config.indexingNetworks) {
     config.indexingNetworks = config.supportedNetworks

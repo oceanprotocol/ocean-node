@@ -1,5 +1,6 @@
 import fs from 'fs'
 import fsp from 'fs/promises'
+import type { FileHandle } from 'fs/promises'
 import path from 'path'
 import { pipeline } from 'stream/promises'
 import { createHash, randomUUID } from 'crypto'
@@ -7,6 +8,7 @@ import { uniqueNamesGenerator, adjectives, animals } from 'unique-names-generato
 
 import type { AccessList } from '../../@types/AccessList.js'
 import type {
+  BucketMountMode,
   DockerMountObject,
   PersistentStorageLocalFSOptions,
   PersistentStorageObject
@@ -16,11 +18,17 @@ import {
   CreateBucketResult,
   PersistentStorageBucketRecord,
   PersistentStorageFactory,
-  PersistentStorageFileInfo
+  PersistentStorageFileInfo,
+  PersistentStorageQuotaExceededError
 } from './PersistentStorageFactory.js'
 import { OceanNode } from '../../OceanNode.js'
 import type { BucketRegistry } from '../database/BucketRegistry.js'
 import { CORE_LOGGER } from '../../utils/logging/common.js'
+import {
+  applyProjectQuota,
+  getQuotaRuntimeSupport,
+  PROJECT_ID_BASE
+} from './quotaSupport.js'
 
 export class PersistentStorageLocalFS extends PersistentStorageFactory {
   /* eslint-disable security/detect-non-literal-fs-filename -- localfs backend operates on filesystem paths */
@@ -56,6 +64,10 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     }
   }
 
+  public getBaseFolder(): string {
+    return this.baseFolder
+  }
+
   private bucketPath(bucketId: string): string {
     return path.join(this.baseFolder, 'buckets', bucketId)
   }
@@ -76,14 +88,22 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     }
   }
 
+  // Security (symlink hardening): `fileName` can never contain '/' or '\' (checked here and at
+  // every entry point), and the prefix baseFolder/buckets/<bucketId> is node-created with
+  // bucketId realpath-contained, so the ONLY attacker-controlled component is the leaf. An `rw`
+  // bucket mount lets a workload plant a host symlink named like a plain file (e.g. a link to
+  // /etc/shadow); following it from the node's host-side code would read/write arbitrary host
+  // files. lstat here (plus O_NOFOLLOW on every open below) refuses to treat a symlink as a
+  // regular file, closing that hole race-free (the final component is the only variable).
   private async ensureFileExists(bucketId: string, fileName: string): Promise<void> {
     if (!fileName || fileName.includes('/') || fileName.includes('\\')) {
       throw new Error('Invalid fileName')
     }
     const targetPath = path.join(this.bucketPath(bucketId), fileName)
     try {
-      const st = await fsp.stat(targetPath)
+      const st = await fsp.lstat(targetPath)
       if (!st.isFile()) {
+        // a symlink (or dir/device) is not a regular file ⇒ not found (and never followed)
         throw new Error(`File not found: ${fileName}`)
       }
     } catch {
@@ -99,7 +119,8 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   async createNewBucket(
     accessList: AccessList[],
     owner: string,
-    label?: string
+    label?: string,
+    writeAccessList?: AccessList[]
   ): Promise<CreateBucketResult> {
     const bucketId = randomUUID()
     const createdAt = Math.floor(Date.now() / 1000)
@@ -107,18 +128,69 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       label && label.trim()
         ? label.trim()
         : uniqueNamesGenerator({ dictionaries: [adjectives, animals], separator: '-' })
-    const path = this.bucketPath(bucketId)
-    CORE_LOGGER.debug(`Creating ${path} folder for new bucket`)
-    await fsp.mkdir(path)
-    await super.dbUpsertBucket(
+    const dir = this.bucketPath(bucketId)
+    CORE_LOGGER.debug(`Creating ${dir} folder for new bucket`)
+    await fsp.mkdir(dir)
+
+    const accessJson = JSON.stringify(accessList ?? [])
+    const writeJson = JSON.stringify(writeAccessList ?? [])
+    const persist = (maxSizeBytes: number | null, projectId: number | null) =>
+      super.dbUpsertBucket(
+        bucketId,
+        owner,
+        accessJson,
+        writeJson,
+        createdAt,
+        finalLabel,
+        maxSizeBytes,
+        projectId
+      )
+
+    // The per-bucket disk quota is NODE-DEFINED in this phase (not caller-settable): every
+    // bucket gets the node's configured quota. 0 ⇒ no quota applied.
+    const quotaBytes = this.getPerBucketQuotaBytes()
+    if (quotaBytes > 0) {
+      // Serialize id allocation + quota apply + the row write. allocateProjectId derives the
+      // next project id from the committed rows (max(projectId)+1), so two concurrent creations
+      // must not interleave between that read and the write, or they would allocate the SAME id
+      // and share one quota pool (one bucket's writes could then exhaust another's allowance).
+      // Supported deployments never share one storage filesystem across nodes, so an in-process
+      // lock is sufficient.
+      try {
+        await this.runExclusiveQuotaAlloc(async () => {
+          const projectId = await this.allocateProjectId()
+          const ok = await this.applyBucketQuota(dir, projectId, quotaBytes)
+          if (ok) {
+            // Persist the applied value + project id only on success, so reconcile retries a
+            // bucket whose limit was not actually applied (and so the row never claims a cap
+            // the kernel is not enforcing).
+            await persist(quotaBytes, projectId)
+          } else if (this.isQuotaEnforced()) {
+            // Under enforcement a per-bucket apply failure must not leave an uncapped bucket.
+            throw new Error(
+              'Failed to apply the required per-bucket disk quota; bucket not created'
+            )
+          } else {
+            await persist(null, null) // not applied; leave it unquota'd for reconcile to retry
+          }
+        })
+      } catch (e) {
+        // Any failure (registry read for id allocation, enforced apply, or the row write) must
+        // not leave an orphan bucket dir behind.
+        await fsp.rm(dir, { recursive: true, force: true }).catch(() => {})
+        throw e
+      }
+    } else {
+      await persist(null, null)
+    }
+
+    return {
       bucketId,
       owner,
-      JSON.stringify(accessList ?? []),
-      createdAt,
-      finalLabel
-    )
-
-    return { bucketId, owner, accessList, label: finalLabel }
+      accessList,
+      writeAccessList: writeAccessList ?? [],
+      label: finalLabel
+    }
   }
 
   async listFiles(
@@ -133,9 +205,12 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     const out: PersistentStorageFileInfo[] = []
 
     for (const ent of entries) {
+      // readdir withFileTypes uses lstat semantics: a planted symlink is isSymbolicLink()
+      // (not isFile()) and is skipped here, so it is never listed and never lstat'd further.
       if (!ent.isFile()) continue
       const filePath = path.join(dir, ent.name)
-      const st = await fsp.stat(filePath)
+      const st = await fsp.lstat(filePath)
+      if (!st.isFile()) continue
       out.push({
         bucketId,
         name: ent.name,
@@ -154,19 +229,75 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     consumerAddress: string
   ): Promise<PersistentStorageFileInfo> {
     await this.ensureBucketExists(bucketId)
-    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
+    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, 'rw')
 
     if (!fileName || fileName.includes('/') || fileName.includes('\\')) {
       throw new Error('Invalid fileName')
     }
 
     const targetDir = this.bucketPath(bucketId)
+    const dirExisted = fs.existsSync(targetDir)
     await fsp.mkdir(targetDir, { recursive: true })
+    if (!dirExisted && this.isQuotaEnforced()) {
+      // The registry row exists (ensureBucketExists passed) but the directory was gone — e.g. a
+      // storage move that startup reconcile skipped with ENOENT. A freshly recreated dir carries
+      // no project tag, so writes into it would be uncapped. Under enforcement an uncapped bucket
+      // is not allowed, so (re)apply the quota and refuse the upload if it cannot be enforced.
+      // (Best-effort leaves it soft-accounted, as for any bucket created while support was down.)
+      if (!(await this.ensureBucketQuotaApplied(bucketId))) {
+        throw new PersistentStorageQuotaExceededError(
+          `Bucket ${bucketId} directory was recreated but could not be brought under its disk ` +
+            `quota; refusing the upload`
+        )
+      }
+    }
     const targetPath = path.join(targetDir, fileName)
 
-    await pipeline(content, fs.createWriteStream(targetPath))
+    // Stage to a UNIQUE temp file in the same bucket dir, then publish by atomic rename. This way
+    // the upload never touches the existing target until it has fully succeeded: a concurrent
+    // workload (via an rw mount) that replaces the target mid-upload keeps its file if our upload
+    // fails, and on failure we remove ONLY our own temp file — never the live target. The temp
+    // name is node-generated (no separators), so it is path-safe. O_EXCL|O_NOFOLLOW means we only
+    // ever write a brand-new regular file we created, never through a planted symlink. The temp
+    // lives in the bucket dir, so it inherits the bucket's project quota (EDQUOT still fires).
+    const tmpPath = path.join(targetDir, `.upload-${randomUUID()}`)
+    let handle: FileHandle | undefined
+    try {
+      handle = await fsp.open(
+        tmpPath,
+        fs.constants.O_WRONLY |
+          fs.constants.O_CREAT |
+          fs.constants.O_EXCL |
+          fs.constants.O_NOFOLLOW,
+        0o644
+      )
+      await pipeline(content, handle.createWriteStream())
+      await handle.close()
+      handle = undefined
+      // Atomic publish. rename replaces the target (even a pre-planted symlink at targetPath, as a
+      // whole — it is not followed), so the final file is exactly the regular file we wrote.
+      await fsp.rename(tmpPath, targetPath)
+    } catch (e: any) {
+      // Remove ONLY our own temp file; the live target (if any) is never touched on failure.
+      await handle?.close().catch(() => {})
+      handle = undefined
+      await fsp.rm(tmpPath, { force: true }).catch(() => {})
+      if (e?.code === 'EDQUOT') {
+        throw new PersistentStorageQuotaExceededError(
+          'Bucket quota exceeded: not enough space to store the file'
+        )
+      }
+      if (e?.code === 'ENOSPC') {
+        throw new PersistentStorageQuotaExceededError(
+          'Insufficient storage on the node (host disk is full)'
+        )
+      }
+      throw e
+    } finally {
+      await handle?.close().catch(() => {})
+    }
 
-    const st = await fsp.stat(targetPath)
+    const st = await fsp.lstat(targetPath)
     return {
       bucketId,
       name: fileName,
@@ -181,7 +312,7 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     consumerAddress: string
   ): Promise<void> {
     await this.ensureBucketExists(bucketId)
-    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
+    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, 'rw')
     await this.ensureFileExists(bucketId, fileName)
 
     const targetPath = path.join(this.bucketPath(bucketId), fileName)
@@ -206,6 +337,12 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     return obj
   }
 
+  // SECURITY: the descriptor returned here binds the bucket-owned file path directly. dockerd
+  // resolves a bind source with EvalSymlinks at container-create time, so if a writer swaps the
+  // leaf for a symlink after this check the container receives the symlink's host target — a
+  // TOCTOU the node's O_NOFOLLOW read path cannot prevent. The compute engine therefore does NOT
+  // use this for job mounts; it copies the file (via the O_NOFOLLOW getReadableStream) into a
+  // node-owned path and binds that copy instead. Do not bind a job container to this source.
   async getDockerMountObject(
     bucketId: string,
     fileName: string,
@@ -236,7 +373,9 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     consumerAddress: string
   ): Promise<DockerMountObject> {
     await this.ensureBucketExists(bucketId)
-    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
+    // Output bucket is mounted read-write: requires write access.
+    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, 'rw')
+    await this.ensureRwBucketQuota(bucketId)
 
     const source = path.resolve(this.bucketPath(bucketId))
     await fsp.chmod(source, 0o777)
@@ -246,6 +385,56 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       Source: source,
       Target: '/data/outputs',
       ReadOnly: false
+    }
+  }
+
+  // Whole-bucket mount for a user-declared `buckets[]` entry. Target is ALWAYS derived
+  // server-side — never caller-supplied — so there is no path-traversal / reserved-path
+  // surface: distinct bucketIds map to distinct, non-nested targets under
+  // /data/persistentStorage/. bucketId has already been format-validated (UUIDv4), so it
+  // cannot contain '/' or '..'.
+  async getDockerBucketMountObject(
+    bucketId: string,
+    consumerAddress: string,
+    mode: BucketMountMode
+  ): Promise<DockerMountObject> {
+    await this.ensureBucketExists(bucketId)
+    if (!consumerAddress) {
+      throw new Error(
+        'Access denied: consumerAddress is required to access persistent storage'
+      )
+    }
+    // rw mount requires write access; ro requires read access (assert enforces the split).
+    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, mode)
+
+    const source = path.resolve(this.bucketPath(bucketId))
+    const target = path.posix.join('/data', 'persistentStorage', bucketId)
+    const readOnly = mode !== 'rw'
+    // The registry row can outlive its directory (e.g. a storage-folder move that startup
+    // reconcile skipped). Docker rejects a bind with a missing source — for a service that happens
+    // AFTER the escrow claim, stranding the payment. Verify the source is a real directory here,
+    // during pre-lock mount preparation, so a missing dir fails before any charge. Covers the ro
+    // branch (which otherwise never touches the dir) and keeps ro mounts independent of quota
+    // support; the rw branch below also fails on a missing dir via quota apply / chmod.
+    const st = await fsp.lstat(source).catch((): null => null)
+    if (!st || !st.isDirectory()) {
+      throw new Error(
+        `Bucket ${bucketId} directory is missing on this node (source ${source}); refusing the mount`
+      )
+    }
+    if (!readOnly) {
+      await this.ensureRwBucketQuota(bucketId)
+      // Same behaviour as the existing output mount: an rw mount must be writable by the
+      // container uid. World-writable on the host — pre-existing blast radius for output
+      // buckets; see the security checklist in docs/persistentStorage.md.
+      await fsp.chmod(source, 0o777)
+    }
+
+    return {
+      Type: 'bind',
+      Source: source,
+      Target: target,
+      ReadOnly: readOnly
     }
   }
 
@@ -263,7 +452,12 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
 
     const targetPath = path.join(this.bucketPath(bucketId), fileName)
     const hash = createHash('sha256')
-    await pipeline(fs.createReadStream(targetPath), hash)
+    const handle = await this.openNoFollowRead(targetPath)
+    try {
+      await pipeline(handle.createReadStream(), hash)
+    } finally {
+      await handle.close().catch(() => {})
+    }
     return hash.digest('hex')
   }
 
@@ -280,7 +474,7 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     await this.ensureFileExists(bucketId, fileName)
 
     const targetPath = path.join(this.bucketPath(bucketId), fileName)
-    const st = await fsp.stat(targetPath)
+    const st = await fsp.lstat(targetPath)
     return { size: st.size, lastModified: Math.floor(st.mtimeMs) }
   }
 
@@ -300,8 +494,289 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     await this.ensureFileExists(bucketId, fileName)
 
     const targetPath = path.join(this.bucketPath(bucketId), fileName)
-    // Only pass `start` for a real partial read; a 0 start is the default full stream.
-    return fs.createReadStream(targetPath, offset > 0 ? { start: offset } : undefined)
+    const handle = await this.openNoFollowRead(targetPath)
+    // The stream owns the fd (autoClose by default); a 0 start means the full stream.
+    return handle.createReadStream(offset > 0 ? { start: offset } : {})
+  }
+
+  // Opens a bucket file for reading with O_NOFOLLOW so a pre-planted symlink is refused
+  // (ELOOP ⇒ "File not found") instead of streaming an arbitrary host file.
+  private async openNoFollowRead(targetPath: string): Promise<FileHandle> {
+    try {
+      return await fsp.open(targetPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+    } catch (e: any) {
+      if (e?.code === 'ELOOP') {
+        throw new Error('File not found')
+      }
+      throw e
+    }
+  }
+
+  // ---- quotas -------------------------------------------------------------------------
+
+  // Serializes the project-id allocation critical section (see createNewBucket). A simple
+  // promise chain is enough: it runs the callbacks one at a time and never lets a rejection
+  // break the chain for the next caller.
+  private quotaAllocChain: Promise<unknown> = Promise.resolve()
+
+  private runExclusiveQuotaAlloc<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.quotaAllocChain.then(fn, fn)
+    this.quotaAllocChain = run.then(
+      (): void => {},
+      (): void => {}
+    )
+    return run
+  }
+
+  // Collision-free project id: max(existing projectId, base-1) + 1. Sequential allocation
+  // guarantees no two buckets ever share a quota pool (a hash into a fixed space would not) —
+  // provided the read+write is serialized (runExclusiveQuotaAlloc) and the registry read below
+  // actually succeeded.
+  private async allocateProjectId(): Promise<number> {
+    let rows
+    try {
+      rows = await this.dbListAllBuckets()
+    } catch (e: any) {
+      // A read failure must NOT fall back to an unverified id: an existing bucket could already
+      // hold PROJECT_ID_BASE, and sharing it would merge two buckets into one quota pool. Fail
+      // the allocation so a later retry can allocate after a successful registry read.
+      throw new Error(
+        `Quota: cannot list buckets to allocate a project id: ${e?.message ?? e}`
+      )
+    }
+    let max = PROJECT_ID_BASE - 1
+    for (const row of rows) {
+      if (typeof row.projectId === 'number' && row.projectId > max) max = row.projectId
+    }
+    return max + 1
+  }
+
+  // Apply a project-quota hard limit on a bucket dir. Returns true on success, false when
+  // kernel quotas are unavailable or the apply fails (the caller decides whether that is fatal
+  // — see createNewBucket under PERSISTENT_STORAGE_QUOTA_ENFORCED).
+  private async applyBucketQuota(
+    dir: string,
+    projectId: number,
+    limitBytes: number
+  ): Promise<boolean> {
+    const support = getQuotaRuntimeSupport()
+    if (!support?.ok || !support.mountPoint) {
+      CORE_LOGGER.warn(
+        `Persistent-storage quota requested (${limitBytes} bytes) but kernel quotas are ` +
+          `unavailable (${support?.reason ?? 'not-probed'})`
+      )
+      return false
+    }
+    try {
+      await applyProjectQuota(
+        dir,
+        projectId,
+        limitBytes,
+        support.fsType,
+        support.mountPoint
+      )
+      CORE_LOGGER.debug(
+        `Applied project quota ${projectId} = ${limitBytes} bytes on ${dir}`
+      )
+      return true
+    } catch (e: any) {
+      CORE_LOGGER.error(`Failed to apply project quota on ${dir}: ${e?.message ?? e}`)
+      return false
+    }
+  }
+
+  // Ensure THIS bucket's directory is under the node's kernel quota when the node hard-caps
+  // buckets. Returns true when the dir is (or need not be) capped, false when a hard cap is
+  // configured but could not be applied. No-op (returns true) when the node does not hard-cap
+  // (quota unset or host support unavailable). A recorded (projectId, maxSizeBytes) is NOT proof
+  // the CURRENT directory is capped — after a storage move or filesystem reset the row can survive
+  // while the kernel enforces nothing — so verify by (re)applying the quota (idempotent); only a
+  // successful apply proves enforcement. A freshly-allocated id is reserved (acknowledged, not
+  // swallowed) BEFORE applying, so a crash/write-failure after apply cannot orphan a kernel id that
+  // a later allocation would reuse (shared quota pool); an id already committed on the row needs no
+  // re-reservation.
+  private ensureBucketQuotaApplied(bucketId: string): Promise<boolean> {
+    const quotaBytes = this.getPerBucketQuotaBytes()
+    const support = getQuotaRuntimeSupport()
+    if (quotaBytes <= 0 || !support?.ok) return Promise.resolve(true)
+    const dir = path.resolve(this.bucketPath(bucketId))
+    return this.runExclusiveQuotaAlloc(async () => {
+      const row = await this.dbGetBucket(bucketId)
+      const existingId = row && typeof row.projectId === 'number' ? row.projectId : null
+      const projectId = existingId ?? (await this.allocateProjectId())
+      if (existingId === null) {
+        // A freshly-allocated id must be reserved (acknowledged) BEFORE applying, or do not tag
+        // the kernel dir — otherwise a crash could orphan an id a later allocation would reuse.
+        const reserved = await this.dbUpdateBucketQuota(bucketId, null, null, projectId)
+        if (!reserved) return false
+      }
+      const applied = await this.applyBucketQuota(dir, projectId, quotaBytes)
+      if (applied) await this.dbUpdateBucketQuota(bucketId, null, quotaBytes, projectId)
+      return applied
+    })
+  }
+
+  // Before returning a WRITABLE (rw) bind, the specific bucket MUST be kernel-capped (an uncapped
+  // rw mount is unbounded host writes AND is excluded from the job/service disk accounting), so a
+  // failure to enforce is always fatal here — unlike an upload (see uploadFile), which a
+  // best-effort node still soft-accounts.
+  private async ensureRwBucketQuota(bucketId: string): Promise<void> {
+    if (!(await this.ensureBucketQuotaApplied(bucketId))) {
+      throw new Error(
+        `Refusing a read-write mount of bucket ${bucketId}: it is not covered by a ` +
+          `kernel-enforced disk quota and the quota could not be applied`
+      )
+    }
+  }
+
+  // Re-apply the NODE-DEFINED per-bucket quota to every bucket at startup — covers a moved
+  // baseFolder, a reset filesystem, or an operator changing PERSISTENT_STORAGE_MAX_BUCKET_SIZE
+  // (node settings are authoritative in this phase). Best-effort per bucket; the DB row records
+  // the applied value + project id only when the apply succeeds. When the node quota is 0
+  // (unset) nothing is applied — NOTE: an existing kernel limit is not actively cleared here.
+  async reconcileQuotas(): Promise<void> {
+    const support = getQuotaRuntimeSupport()
+    if (!support?.ok) return
+    const quotaBytes = this.getPerBucketQuotaBytes()
+    if (quotaBytes <= 0) {
+      // Quota disabled (PERSISTENT_STORAGE_MAX_BUCKET_SIZE=0). Actively clear any limit this node
+      // previously applied so "0 = no quota" holds after a restart, instead of leaving buckets
+      // stuck at the old cap (uploads failing at a limit the operator meant to remove). Always
+      // best-effort: enforced + 0 is already fatal at startup (index.ts), so this path only runs
+      // unenforced.
+      await this.clearAppliedQuotas()
+      return
+    }
+    const enforced = this.isQuotaEnforced()
+    let rows
+    try {
+      rows = await this.dbListAllBuckets()
+    } catch (e: any) {
+      const msg = `Quota reconcile: cannot list buckets: ${e?.message ?? e}`
+      // Under enforcement a reconcile that checked NO bucket must abort startup, not silently
+      // continue as if everything were capped. Best-effort otherwise.
+      if (enforced) throw new Error(msg)
+      CORE_LOGGER.error(msg)
+      return
+    }
+    // Seed the allocator with ids already in use so a row missing a projectId gets a fresh,
+    // non-colliding one.
+    let maxProjectId = PROJECT_ID_BASE - 1
+    for (const row of rows) {
+      if (typeof row.projectId === 'number' && row.projectId > maxProjectId) {
+        maxProjectId = row.projectId
+      }
+    }
+    let applied = 0
+    let failed = 0
+    for (const row of rows) {
+      const dir = this.bucketPath(row.bucketId)
+      try {
+        await fsp.access(dir)
+      } catch (e: any) {
+        // ONLY a confirmed absence (ENOENT) means "this bucket is not on this disk" and can be
+        // skipped. Any other lookup error (e.g. EACCES on an existing dir) leaves a real bucket
+        // unverified — count it as a failure so enforced startup does not report success while
+        // a bucket is left uncapped.
+        if (e?.code === 'ENOENT') continue
+        CORE_LOGGER.error(
+          `Quota reconcile: cannot access bucket dir ${dir}: ${e?.message ?? e}`
+        )
+        failed++
+        continue
+      }
+      const projectId = row.projectId ?? ++maxProjectId
+      // Reserve a freshly-allocated id (persist it) BEFORE applying, so a crash/write-failure
+      // after a successful apply cannot leave the kernel associating this bucket with an id that
+      // is absent from committed rows and would be handed to a new bucket (shared quota pool).
+      if (row.projectId !== projectId) {
+        try {
+          await this.dbUpdateBucketQuota(
+            row.bucketId,
+            null,
+            row.maxSizeBytes ?? null,
+            projectId
+          )
+        } catch (e: any) {
+          CORE_LOGGER.error(
+            `Quota reconcile: cannot reserve project id for ${row.bucketId}: ${e?.message ?? e}`
+          )
+          failed++
+          continue
+        }
+      }
+      const ok = await this.applyBucketQuota(dir, projectId, quotaBytes)
+      if (!ok) {
+        failed++
+        continue
+      }
+      applied++
+      if (row.maxSizeBytes !== quotaBytes) {
+        await this.dbUpdateBucketQuota(row.bucketId, null, quotaBytes, projectId).catch(
+          (e) =>
+            CORE_LOGGER.error(
+              `Quota reconcile: cannot persist quota for ${row.bucketId}: ${e?.message ?? e}`
+            )
+        )
+      }
+    }
+    CORE_LOGGER.info(
+      `Persistent-storage quota reconcile: applied ${applied}/${rows.length} buckets (${quotaBytes} bytes each)` +
+        (failed > 0 ? `, ${failed} failed` : '')
+    )
+    // Under enforcement a bucket left without its hard cap is not acceptable: surface the
+    // failure so startup can abort (index.ts), instead of silently running with uncapped
+    // buckets. Best-effort (log-and-continue) only when enforcement is off.
+    if (failed > 0 && enforced) {
+      throw new Error(
+        `Quota reconcile could not apply the required per-bucket disk quota to ${failed} ` +
+          `bucket(s) under PERSISTENT_STORAGE_QUOTA_ENFORCED`
+      )
+    }
+  }
+
+  // Remove the node-applied hard limit from every bucket this node previously capped (called by
+  // reconcileQuotas when PERSISTENT_STORAGE_MAX_BUCKET_SIZE is 0). Applying a hard limit of 0 means
+  // "unlimited" on both xfs and ext4, so this lifts the cap while leaving the dir's project tag in
+  // place; the recorded maxSizeBytes is cleared but the projectId is kept so a later re-enable
+  // reuses the same id. Best-effort: a failure on one bucket is logged and the rest continue.
+  private async clearAppliedQuotas(): Promise<void> {
+    let rows
+    try {
+      rows = await this.dbListAllBuckets()
+    } catch (e: any) {
+      CORE_LOGGER.error(`Quota clear: cannot list buckets: ${e?.message ?? e}`)
+      return
+    }
+    let cleared = 0
+    for (const row of rows) {
+      // Nothing to clear for a bucket this node never capped (no project id recorded).
+      if (typeof row.projectId !== 'number') continue
+      const dir = path.resolve(this.bucketPath(row.bucketId))
+      try {
+        await fsp.access(dir)
+      } catch {
+        continue // dir not on this disk — nothing to clear here
+      }
+      const ok = await this.applyBucketQuota(dir, row.projectId, 0)
+      if (!ok) {
+        CORE_LOGGER.error(
+          `Quota clear: could not lift the disk limit on bucket ${row.bucketId}`
+        )
+        continue
+      }
+      await this.dbUpdateBucketQuota(row.bucketId, null, null, row.projectId).catch((e) =>
+        CORE_LOGGER.error(
+          `Quota clear: cannot clear recorded quota for ${row.bucketId}: ${e?.message ?? e}`
+        )
+      )
+      cleared++
+    }
+    if (cleared > 0) {
+      CORE_LOGGER.info(
+        `Persistent-storage quota reconcile: lifted node-applied disk limits on ${cleared} bucket(s)`
+      )
+    }
   }
 }
 /* eslint-enable security/detect-non-literal-fs-filename */

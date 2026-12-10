@@ -230,13 +230,17 @@ async function stateTables(
       rows: await select('persistent_storage_buckets'),
       // the upsert keeps the label of a row that exists: the label is set after it
       write: async (b) => {
-        const { bucketId, owner, accessListJson, createdAt, label } = b
+        const { bucketId, owner, accessListJson, writeAccessListJson, createdAt, label } =
+          b
         await target.buckets.upsertBucket(
           bucketId,
           owner,
           accessListJson,
+          writeAccessListJson ?? null,
           Number(createdAt),
-          label
+          label,
+          b.maxSizeBytes ?? null,
+          b.projectId ?? null
         )
         await target.buckets.updateBucketLabel(bucketId, owner, label)
       },

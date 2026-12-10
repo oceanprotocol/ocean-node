@@ -14,7 +14,8 @@ import type {
   DBComputeJob,
   dockerDeviceRequest,
   DBComputeJobMetadata,
-  ComputeEnvFees
+  ComputeEnvFees,
+  BucketMount
 } from '../../@types/C2D/C2D.js'
 import {
   DEFAULT_SERVICE_MAX_DURATION_SECONDS,
@@ -155,7 +156,8 @@ export abstract class C2DEngine {
     metadata?: DBComputeJobMetadata,
     outputBucketId?: string,
     requestedHostPorts?: Record<string, number>, // pinned host ports keyed by containerPort
-    secureTls?: number[]
+    secureTls?: number[],
+    buckets?: BucketMount[]
   ): Promise<ServiceJob | null> {
     return null
   }
@@ -272,7 +274,8 @@ export abstract class C2DEngine {
     additionalViewers?: string[],
     queueMaxWaitTime?: number,
     encryptedDockerRegistryAuth?: string,
-    outputBucketId?: string
+    outputBucketId?: string,
+    buckets?: BucketMount[]
   ): Promise<ComputeJob[]>
 
   public abstract stopComputeJob(

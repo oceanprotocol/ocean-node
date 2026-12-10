@@ -1,0 +1,236 @@
+import fsp from 'fs/promises'
+import path from 'path'
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'crypto'
+import { CORE_LOGGER } from '../../utils/logging/common.js'
+
+/*
+ * Kernel-enforced per-bucket disk quotas via XFS/ext4 project quotas.
+ *
+ * A project quota attaches a hard block limit to an inode subtree (the bucket dir), not to a
+ * mount, so it survives a Docker bind mount and charges any writer (the node's own upload API
+ * AND a container writing through an `rw` bucket mount) with EDQUOT at the syscall. Applying a
+ * project quota needs CAP_SYS_ADMIN against a filesystem already mounted with project-quota
+ * support (XFS `pquota`/`prjquota`, ext4 `project` feature + `prjquota` mount). This module
+ * probes for that capability at startup and applies/updates limits per bucket.
+ *
+ * Privilege model: the node process carries CAP_SYS_ADMIN (deployment grants `cap_add:
+ * [SYS_ADMIN]` and runs the quota step as root, or setcap's the quota binaries). See
+ * docs/persistentStorage.md "Configuring XFS/ext4 project quotas".
+ *
+ * All external tooling is invoked with execFile (argv, no shell) — never string-interpolated
+ * into a shell — so bucket ids / paths cannot inject commands.
+ */
+
+export type QuotaProbeReason =
+  | 'ok'
+  | 'fs-unsupported' // not XFS/ext4, or not mounted with project quota
+  | 'not-mounted'
+  | 'no-permission' // no CAP_SYS_ADMIN (or userns-remapped root)
+  | 'tooling-missing' // xfs_quota / setquota / chattr absent
+  | 'unknown'
+
+export type QuotaFsType = 'xfs' | 'ext4' | 'unknown'
+
+export interface QuotaSupport {
+  ok: boolean
+  reason: QuotaProbeReason
+  fsType: QuotaFsType
+  mountPoint?: string
+  detail?: string
+}
+
+const EXEC_TIMEOUT_MS = 10_000
+
+// Project ids are allocated SEQUENTIALLY from the bucket registry (max(projectId)+1), starting
+// at this base, and stored on the bucket row. Sequential allocation is collision-free (unlike a
+// hash into a fixed space), which matters because a shared project id would merge two buckets
+// into one quota pool and let one tenant's writes starve the other. The probe id below is kept
+// above any value this will realistically reach.
+export const PROJECT_ID_BASE = 100_000
+// Reserved id used only by the startup capability probe; never allocated to a bucket.
+export const PROBE_PROJECT_ID = 0xffff_fff0
+
+function run(cmd: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout: EXEC_TIMEOUT_MS }, (error, stdout, stderr) => {
+      if (error) {
+        ;(error as any).stdout = stdout
+        ;(error as any).stderr = stderr
+        return reject(error)
+      }
+      resolve({ stdout, stderr })
+    })
+  })
+}
+
+// Filesystem type as reported by statfs. coreutils stat reports 'xfs' for XFS and
+// 'ext2/ext3' for ext2/3/4 (they share a magic). Returns 'unknown' on any failure.
+async function detectFsType(folder: string): Promise<QuotaFsType> {
+  try {
+    const { stdout } = await run('stat', ['-f', '-c', '%T', folder])
+    const t = stdout.trim().toLowerCase()
+    if (t === 'xfs') return 'xfs'
+    if (t.startsWith('ext')) return 'ext4'
+    return 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
+// Mount point of the filesystem holding `folder` (coreutils stat %m). Needed as the
+// filesystem argument to xfs_quota / setquota.
+async function detectMountPoint(folder: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await run('stat', ['-c', '%m', folder])
+    const mp = stdout.trim()
+    return mp.length > 0 ? mp : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function classifyError(e: any): QuotaProbeReason {
+  const code = e?.code
+  const msg = `${e?.stderr ?? ''} ${e?.message ?? ''}`.toLowerCase()
+  if (code === 'ENOENT') return 'tooling-missing'
+  if (
+    msg.includes('permission denied') ||
+    msg.includes('operation not permitted') ||
+    msg.includes('eperm') ||
+    msg.includes('not privileged')
+  ) {
+    return 'no-permission'
+  }
+  if (
+    msg.includes('no such device') ||
+    msg.includes('not supported') ||
+    msg.includes('enotsup') ||
+    msg.includes('einval') ||
+    msg.includes('invalid argument') ||
+    msg.includes('quota') ||
+    msg.includes('not a mountpoint') ||
+    msg.includes('not mounted')
+  ) {
+    return 'not-mounted'
+  }
+  return 'unknown'
+}
+
+// Apply (create + set) a project-quota hard limit on `folder`. limitBytes <= 0 clears the
+// limit (unlimited). Throws on failure; the caller classifies/degrades.
+export async function applyProjectQuota(
+  folder: string,
+  projectId: number,
+  limitBytes: number,
+  fsType: QuotaFsType,
+  mountPoint: string
+): Promise<void> {
+  const absolute = path.resolve(folder)
+  if (fsType === 'xfs') {
+    // tag the subtree with the project id, then set the hard block limit
+    await run('xfs_quota', [
+      '-x',
+      '-c',
+      `project -s -p ${absolute} ${projectId}`,
+      mountPoint
+    ])
+    await run('xfs_quota', [
+      '-x',
+      '-c',
+      `limit -p bhard=${Math.max(0, limitBytes)} ${projectId}`,
+      mountPoint
+    ])
+    return
+  }
+  if (fsType === 'ext4') {
+    // Tag the inode subtree with the project id + inherit flag, then set the hard limit.
+    // `-R` is required so that EXISTING descendants (files and subdirs already in the bucket
+    // when quotas are (re)applied — e.g. startup reconcile over a populated bucket) are tagged
+    // too: without it only the root dir is tagged and the inherit flag affects just NEW files,
+    // leaving pre-existing files outside the project and writes to them uncounted. On a freshly
+    // created (empty) bucket `-R` is a cheap no-op.
+    await run('chattr', ['-R', '-p', String(projectId), '+P', absolute])
+    // setquota -P <projid> <blockSoft> <blockHard> <inodeSoft> <inodeHard> <filesystem>
+    // block units are 1K blocks
+    const hardKB = Math.ceil(Math.max(0, limitBytes) / 1024)
+    await run('setquota', [
+      '-P',
+      String(projectId),
+      '0',
+      String(hardKB),
+      '0',
+      '0',
+      mountPoint
+    ])
+    return
+  }
+  throw new Error(`Project quota not supported for filesystem type: ${fsType}`)
+}
+
+/**
+ * Probe whether per-bucket project quotas can be applied under `baseFolder`. Creates a temp
+ * subdir, tries to assign a project id + a tiny hard limit, classifies the error and always
+ * cleans up. Returns a structured reason (never throws) so the startup log is actionable.
+ */
+export async function checkPersistentStorageQuotaSupport(
+  baseFolder: string
+): Promise<QuotaSupport> {
+  const fsType = await detectFsType(baseFolder)
+  const mountPoint = await detectMountPoint(baseFolder)
+  if (fsType === 'unknown') {
+    return {
+      ok: false,
+      reason: 'fs-unsupported',
+      fsType,
+      mountPoint,
+      detail: `filesystem of ${baseFolder} is neither XFS nor ext4`
+    }
+  }
+  if (!mountPoint) {
+    return {
+      ok: false,
+      reason: 'not-mounted',
+      fsType,
+      detail: `could not resolve the mount point of ${baseFolder}`
+    }
+  }
+
+  const probeDir = path.join(baseFolder, `.quota-probe-${randomUUID()}`)
+  // A reserved high project id, never allocated to a real bucket.
+  const probeProjId = PROBE_PROJECT_ID
+  try {
+    await fsp.mkdir(probeDir, { recursive: true })
+    await applyProjectQuota(probeDir, probeProjId, 1024 * 1024, fsType, mountPoint)
+    // clear the probe limit again so the id is left unused
+    await applyProjectQuota(probeDir, probeProjId, 0, fsType, mountPoint).catch(() => {})
+    return { ok: true, reason: 'ok', fsType, mountPoint }
+  } catch (e: any) {
+    return {
+      ok: false,
+      reason: classifyError(e),
+      fsType,
+      mountPoint,
+      detail: (e?.stderr || e?.message || String(e)).toString().trim().slice(0, 300)
+    }
+  } finally {
+    await fsp.rm(probeDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+// Shared, process-wide result of the startup probe, set by src/index.ts. The LocalFS backend
+// reads it to decide whether to apply hard quotas or fall back to soft (du) accounting.
+let quotaRuntime: QuotaSupport | null = null
+
+export function setQuotaRuntimeSupport(support: QuotaSupport | null): void {
+  quotaRuntime = support
+  if (support) {
+    CORE_LOGGER.debug(
+      `Persistent-storage quota runtime set: ok=${support.ok} reason=${support.reason} fs=${support.fsType}`
+    )
+  }
+}
+
+export function getQuotaRuntimeSupport(): QuotaSupport | null {
+  return quotaRuntime
+}

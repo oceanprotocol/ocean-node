@@ -18,7 +18,7 @@ import type {
   DBComputeJobPayment as Payment
 } from '../../../@types/C2D/C2D.js'
 import { DEFAULT_SERVICE_HOST_PORT_RANGE } from '../../../@types/C2D/ServiceOnDemand.js'
-import { generateUniqueID, validateOutputBucket } from '../compute/utils.js'
+import { generateUniqueID, validateBucketMounts } from '../compute/utils.js'
 import { validateAccess } from '../compute/startCompute.js'
 import { isJobMetadataSizeValid, INVALID_JOB_METADATA_MESSAGE } from '../../c2d/index.js'
 import {
@@ -168,9 +168,11 @@ export class ServiceStartHandler extends CommandHandler {
       }
 
       // Must run before createServiceJob claims escrow, or a bad bucket burns the user's
-      // payment. No-op when the task carries no bucket. '' = no `output` dir to conflict with.
-      const outputBucketCheck = await validateOutputBucket(
+      // payment. Validates the output bucket AND the user-declared buckets[] (identity + ACL
+      // + dup + limit). No-op when the task carries no bucket. '' = no `output` to conflict with.
+      const outputBucketCheck = await validateBucketMounts(
         node,
+        task.buckets,
         task.outputBucketId,
         '',
         task.consumerAddress
@@ -396,7 +398,8 @@ export class ServiceStartHandler extends CommandHandler {
         task.metadata,
         task.outputBucketId,
         requestedHostPorts,
-        task.secureTls
+        task.secureTls,
+        task.buckets
       )
 
       CORE_LOGGER.info(

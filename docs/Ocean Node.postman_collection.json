@@ -602,7 +602,7 @@
 								"compute"
 							]
 						},
-						"description": "Start a paid compute job. Optional fields: policyServer, metadata, additionalViewers, queueMaxWaitTime, encryptedDockerRegistryAuth, output, outputBucketId, subsidyProviders (array of Subsidy Provider contract addresses for the payment chain — the node hands the same list to the escrow lock and claim; omit to use the node's SUBSIDY_PROVIDERS, [] for none, max 10 unique)."
+						"description": "Start a paid compute job. Optional fields: policyServer, metadata, additionalViewers, queueMaxWaitTime, encryptedDockerRegistryAuth, output, outputBucketId, buckets (array of { bucketId, mode } whole persistent-storage bucket mounts at /data/persistentStorage/<bucketId>/, mode ro|rw, max 8), subsidyProviders (array of Subsidy Provider contract addresses for the payment chain — the node hands the same list to the escrow lock and claim; omit to use the node's SUBSIDY_PROVIDERS, [] for none, max 10 unique)."
 					}
 				},
 				{
@@ -906,7 +906,7 @@
 								"serviceStart"
 							]
 						},
-						"description": "Launch a long-running service container, paid via escrow. Optional: checksum, dockerfile, additionalDockerFiles, dockerCmd, dockerEntrypoint, metadata (optional user-defined labels — a flat key/value map of string/number/boolean values, node-opaque, ≤1 KB), subsidyProviders (array of Subsidy Provider contract addresses for the payment chain — same list used at escrow lock and claim; omit for the node's SUBSIDY_PROVIDERS, [] for none, max 10 unique; a fully-sponsored lock needs no payer deposit). Services must listen on a high port (>1024)."
+						"description": "Launch a long-running service container, paid via escrow. Optional: checksum, dockerfile, additionalDockerFiles, dockerCmd, dockerEntrypoint, metadata (optional user-defined labels — a flat key/value map of string/number/boolean values, node-opaque, ≤1 KB), outputBucketId (persistent-storage bucket mounted rw at /data/outputs), buckets (array of { bucketId, mode } whole persistent-storage bucket mounts at /data/persistentStorage/<bucketId>/, mode ro|rw, max 8; carried over on restart), subsidyProviders (array of Subsidy Provider contract addresses for the payment chain — same list used at escrow lock and claim; omit for the node's SUBSIDY_PROVIDERS, [] for none, max 10 unique; a fully-sponsored lock needs no payer deposit). Services must listen on a high port (>1024)."
 					}
 				},
 				{
@@ -1199,7 +1199,7 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"consumerAddress\": \"{{consumerAddress}}\",\n  \"signature\": \"{{signature}}\",\n  \"nonce\": \"{{nonce}}\",\n  \"label\": \"my-bucket\",\n  \"accessLists\": []\n}"
+							"raw": "{\n  \"consumerAddress\": \"{{consumerAddress}}\",\n  \"signature\": \"{{signature}}\",\n  \"nonce\": \"{{nonce}}\",\n  \"label\": \"my-bucket\",\n  \"accessLists\": [],\n  \"writeAccessLists\": []\n}"
 						},
 						"url": {
 							"raw": "{{baseUrl}}/api/services/persistentStorage/buckets",

@@ -188,6 +188,10 @@ export const TOKEN_INELIGIBLE_COMMANDS: string[] = [
 export const MAX_TOKEN_AUDIENCE_ENTRIES = 16
 export const MAX_TOKEN_SCOPE_ENTRIES = 32
 
+// Max whole-bucket mounts a single compute job / service may declare in `buckets[]`
+// (flooding / mount-count DoS guard). See validateBucketMounts.
+export const MAX_BUCKET_MOUNTS = 8
+
 // Maintenance (drain) mode. When enabled, the node refuses NEW commitment (compute/service
 // starts, initialize, extend) but keeps serving already-committed work. The flag persists in
 // the config DB under this key and is cached in memory on the OceanNode singleton.
@@ -880,6 +884,16 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
   PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING: {
     name: 'PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING',
     value: process.env.PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING,
+    required: false
+  },
+  PERSISTENT_STORAGE_QUOTA_ENFORCED: {
+    name: 'PERSISTENT_STORAGE_QUOTA_ENFORCED',
+    value: process.env.PERSISTENT_STORAGE_QUOTA_ENFORCED,
+    required: false
+  },
+  PERSISTENT_STORAGE_MAX_BUCKET_SIZE: {
+    name: 'PERSISTENT_STORAGE_MAX_BUCKET_SIZE',
+    value: process.env.PERSISTENT_STORAGE_MAX_BUCKET_SIZE,
     required: false
   },
   C2D_DOWNLOAD_TIMEOUT: {

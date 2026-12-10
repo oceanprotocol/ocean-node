@@ -10,6 +10,7 @@ import type {
 } from './C2D/C2D.js'
 import { FileObjectType, StorageObject, EncryptMethod } from './fileObject'
 import type { AccessList } from './AccessList.js'
+import type { BucketMount } from './PersistentStorage.js'
 export interface Command {
   command: string // command name
   node?: string // if not present it means current node
@@ -293,6 +294,9 @@ export interface FreeComputeStartCommand extends Command {
   datasets?: ComputeAsset[]
   output?: string // this is always an ECIES encrypted string, that decodes to ComputeOutput interface
   outputBucketId?: string
+  // Whole persistent-storage buckets to bind-mount into the job container, each at the
+  // server-derived path /data/persistentStorage/<bucketId>/ in the chosen mode (default 'ro').
+  buckets?: BucketMount[]
   resources?: ComputeResourceRequest[]
   maxJobDuration?: number
   policyServer?: any // object to pass to policy server
@@ -397,7 +401,13 @@ export interface PersistentStorageCreateBucketCommand extends Command {
   signature: string
   nonce: string
   accessLists: AccessList[]
+  // Optional WRITE access list. Members here may mount the bucket rw and upload/delete; members
+  // of `accessLists` only get read/ro. The owner always has full access. Requires bucket sharing
+  // to be enabled. Set at create time (like `accessLists`).
+  writeAccessLists?: AccessList[]
   label?: string
+  // NOTE: the per-bucket disk quota is NOT caller-settable in this phase — the node applies a
+  // fixed quota (PERSISTENT_STORAGE_MAX_BUCKET_SIZE) to every bucket.
 }
 
 export interface PersistentStorageUpdateBucketCommand extends Command {
@@ -494,6 +504,10 @@ export interface ServiceStartCommand extends Command {
   userData?: string // ECIES-encrypted (to the node's public key) JSON object → the container's env-var map
   metadata?: DBComputeJobMetadata // optional user-defined labels for the service; node-opaque, ≤1 KB
   outputBucketId?: string // persistent-storage bucket bind-mounted at /data/outputs
+  // Whole persistent-storage buckets to bind-mount into the service container, each at the
+  // server-derived path /data/persistentStorage/<bucketId>/ in the chosen mode (default 'ro').
+  // Carried over unchanged across SERVICE_RESTART.
+  buckets?: BucketMount[]
   payment: { chainId: number; token: string }
   // Optional user-supplied Subsidy Provider contract addresses for payment.chainId. undefined =
   // use the node config; [] = no providers; non-empty = use ONLY these. See
@@ -581,6 +595,9 @@ export interface ServiceRestartCommand extends Command {
   nonce: string
   signature: string
   serviceId: string
+  // NOTE: there is intentionally no `buckets` / `outputBucketId` here. Persistent-storage
+  // mounts are fixed at SERVICE_START and cannot be changed on restart; the stored
+  // ServiceJob.buckets/outputBucketId are carried over to the new container unchanged.
   // Image spec (RESPEC mode). `image` is required as soon as any container param is sent;
   // provide at most one of tag/checksum/dockerfile.
   image?: string // base image name (or build label when dockerfile is set)

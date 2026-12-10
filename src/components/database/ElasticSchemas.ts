@@ -289,8 +289,11 @@ export const stateSchemas: {
         properties: {
           owner: { type: 'keyword' },
           accessListJson: { type: 'text', index: false },
+          writeAccessListJson: { type: 'text', index: false },
           createdAt: { type: 'long' },
-          label: { type: 'keyword' }
+          label: { type: 'keyword' },
+          maxSizeBytes: { type: 'long' },
+          projectId: { type: 'long' }
         }
       }
     }
