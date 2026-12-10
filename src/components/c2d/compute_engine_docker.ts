@@ -3761,21 +3761,28 @@ export class C2DEngineDocker extends C2DEngine {
   // Returns null ("unknown") if ANY bucket cannot be measured: treating an unmeasurable bucket as
   // 0 would leave its bytes in the `du /` total and could push a well-behaved job over quota and
   // mark it DiskQuotaExceeded. A measured 0 is a real value and stays valid. Each scan is bounded
-  // by a timeout so one stalled bucket cannot hang the engine loop (the scans run serially after
-  // the root scan). The bucket's own hard quota remains the real bound, so skipping enforcement on
-  // an unknown sample is safe.
+  // by a timeout so one stalled bucket cannot hang the engine loop; the scans run in parallel
+  // (after the root scan), so N buckets cost ~one timeout, not N * timeout — a serial loop would
+  // stall this tick for up to MAX_BUCKET_MOUNTS * MANIFEST_DU_TIMEOUT_MS. The bucket's own hard
+  // quota remains the real bound, so skipping enforcement on an unknown sample is safe.
   private async getBucketMountsDiskUsage(
     job: DBComputeJob,
     containerName: string,
     timeoutMs: number = MANIFEST_DU_TIMEOUT_MS
   ): Promise<number | null> {
-    let total = 0
-    for (const b of job.buckets ?? []) {
-      const bytes = await this.getContainerDiskUsage(
-        containerName,
-        `/data/persistentStorage/${b.bucketId}`,
-        timeoutMs
+    // getContainerDiskUsage catches its own errors and resolves to null (never rejects), so
+    // Promise.all cannot produce an unhandled rejection here.
+    const usage = await Promise.all(
+      (job.buckets ?? []).map((b) =>
+        this.getContainerDiskUsage(
+          containerName,
+          `/data/persistentStorage/${b.bucketId}`,
+          timeoutMs
+        )
       )
+    )
+    let total = 0
+    for (const bytes of usage) {
       if (bytes === null) return null // unknown: do not treat as empty
       if (bytes > 0) total += bytes
     }
