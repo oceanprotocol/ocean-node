@@ -8,7 +8,13 @@ import {
 } from '../../httpRoutes/validateCommands.js'
 import { CORE_LOGGER } from '../../../utils/logging/common.js'
 import { ReadableString } from '../../P2P/handleProtocolCommands.js'
-import { getConfiguration, getConfigFilePath } from '../../../utils/config/index.js'
+import {
+  getConfiguration,
+  getConfigFilePath,
+  hasUnresolvedPersistentStorageSecret,
+  redactPersistentStorageSecrets,
+  restorePersistentStorageSecrets
+} from '../../../utils/config/index.js'
 import { OceanNodeConfigSchema } from '../../../utils/config/schemas.js'
 import { assertNoOverlappingServiceHostPortRanges } from '../../../utils/config/builder.js'
 import fs from 'fs'
@@ -76,6 +82,27 @@ export class PushConfigHandler extends AdminCommandHandler {
 
       const mergedConfig = { ...currentConfig, ...task.config }
       mergedConfig.isEnterprise = this.getOceanNode().getConfig().isEnterprise
+      // a client that echoed an older pushConfig/fetchConfig response back may push the masked S3
+      // credential placeholders; restore the real values from the on-disk config so the write does
+      // not clobber them (explicitly changed credentials are not the placeholder and pass through).
+      restorePersistentStorageSecrets(mergedConfig, currentConfig)
+      // If a placeholder could not be restored (no stored credential to restore from, e.g. S3 set
+      // only via the PERSISTENT_STORAGE env var), refuse the push rather than persist the mask as a
+      // credential — which would break S3 auth on the next restart.
+      if (hasUnresolvedPersistentStorageSecret(mergedConfig)) {
+        return new Promise<P2PCommandResponse>((resolve) => {
+          resolve({
+            status: {
+              httpStatus: 400,
+              error:
+                'persistentStorage S3 credentials are redacted placeholders and could not be ' +
+                'restored from the current config; resend the real accessKeyId/secretAccessKey, ' +
+                'or omit persistentStorage from the pushed config'
+            },
+            stream: null
+          })
+        })
+      }
       // a client that echoed an older pushConfig response back may have saved `over` - a
       // copy of the raw private key - into the file; this write drops it
       delete mergedConfig.over
@@ -87,6 +114,8 @@ export class PushConfigHandler extends AdminCommandHandler {
 
       const responseConfig = structuredClone(newConfig)
       responseConfig.keys.privateKey = '[*** HIDDEN CONTENT ***]'
+      // Never echo persistent-storage S3 credentials back (parity with privateKey).
+      redactPersistentStorageSecrets(responseConfig)
       CORE_LOGGER.info(`Admin pushed config: saved to ${configPath} and reloaded`)
       CORE_LOGGER.debug(`Pushed config keys: ${Object.keys(task.config).join(', ')}`)
 

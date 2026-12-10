@@ -1,0 +1,861 @@
+/* eslint-disable require-await -- in-memory test doubles implement async interfaces synchronously */
+import { expect } from 'chai'
+import { Readable } from 'stream'
+import { Wallet, getAddress } from 'ethers'
+
+import type { OceanNode } from '../../OceanNode.js'
+import type { AccessList } from '../../@types/AccessList.js'
+import type {
+  BucketRegistry,
+  BucketRow
+} from '../../components/database/BucketRegistry.js'
+import { PersistentStorageS3 } from '../../components/persistentStorage/PersistentStorageS3.js'
+import { PersistentStorageAccessDeniedError } from '../../components/persistentStorage/PersistentStorageFactory.js'
+import { PersistentStorageConfigSchema } from '../../utils/config/schemas.js'
+import {
+  hasUnresolvedPersistentStorageSecret,
+  redactPersistentStorageSecrets,
+  restorePersistentStorageSecrets
+} from '../../utils/config/builder.js'
+
+// In-memory BucketRegistry so the backend's registry layer runs for real without a DB.
+class MemoryBucketRegistry implements BucketRegistry {
+  private rows = new Map<string, BucketRow>()
+  async upsertBucket(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    createdAt: number,
+    label: string | null
+  ): Promise<void> {
+    const existing = this.rows.get(bucketId)
+    if (existing) {
+      existing.accessListJson = accessListJson
+      return
+    }
+    this.rows.set(bucketId, { bucketId, owner, accessListJson, createdAt, label })
+  }
+
+  async getBucket(bucketId: string): Promise<BucketRow | null> {
+    return this.rows.get(bucketId) ?? null
+  }
+
+  async listBucketsByOwner(owner: string): Promise<BucketRow[]> {
+    return [...this.rows.values()]
+      .filter((r) => r.owner === owner)
+      .sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  async deleteBucket(bucketId: string): Promise<boolean> {
+    return this.rows.delete(bucketId)
+  }
+
+  async updateBucketLabel(
+    bucketId: string,
+    owner: string,
+    label: string | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row || row.owner !== owner) return false
+    row.label = label
+    return true
+  }
+}
+
+// Records the last command the backend sent, and returns canned responses by command name.
+type SentCommand = { name: string; input: any }
+class MockS3Client {
+  // Minimal shape @aws-sdk/lib-storage's Upload reads off the client for a single-part PUT.
+  public config = {
+    requestHandler: { metadata: { handlerProtocol: 'http/1.1' } },
+    endpointProvider: () => ({ url: new URL('https://s3.example.com/bucket/key') })
+  }
+
+  public sent: SentCommand[] = []
+  public object: { body: string; lastModified: Date } = {
+    body: 'hello-persistent-s3',
+    lastModified: new Date('2024-01-02T03:04:05.000Z')
+  }
+
+  public listContents: Array<{ Key: string; Size: number; LastModified: Date }> = []
+  // When set, HeadObject rejects with this (AWS-style) error — used to test not-found mapping.
+  public headError: { name?: string; status?: number } | null = null
+  // Multi-page ListObjectsV2 responses, consumed in order; falls back to a single listContents page.
+  public listPages: Array<{
+    Contents: Array<{ Key: string; Size: number; LastModified: Date }>
+    IsTruncated?: boolean
+    NextContinuationToken?: string
+  }> | null = null
+
+  async send(command: any): Promise<any> {
+    const { name } = command.constructor
+    this.sent.push({ name, input: command.input })
+    switch (name) {
+      case 'HeadBucketCommand':
+        return {}
+      case 'HeadObjectCommand': {
+        if (this.headError) {
+          const err: any = new Error(this.headError.name ?? 'error')
+          err.name = this.headError.name
+          err.$metadata = { httpStatusCode: this.headError.status }
+          throw err
+        }
+        return {
+          ContentLength: Buffer.byteLength(this.object.body),
+          LastModified: this.object.lastModified
+        }
+      }
+      case 'GetObjectCommand': {
+        const range: string | undefined = command.input.Range
+        let { body } = this.object
+        if (range) {
+          const start = parseInt(range.replace('bytes=', '').split('-')[0], 10)
+          if (start >= Buffer.byteLength(this.object.body)) {
+            // Mirror S3: a first-byte-pos at/past EOF is InvalidRange (HTTP 416).
+            const err: any = new Error('InvalidRange')
+            err.name = 'InvalidRange'
+            err.$metadata = { httpStatusCode: 416 }
+            throw err
+          }
+          body = body.slice(start)
+        }
+        return {
+          Body: Readable.from(Buffer.from(body)),
+          $metadata: { httpStatusCode: range ? 206 : 200 }
+        }
+      }
+      case 'ListObjectsV2Command': {
+        if (this.listPages && this.listPages.length) {
+          return this.listPages.shift()
+        }
+        return { Contents: this.listContents, IsTruncated: false }
+      }
+      case 'PutObjectCommand':
+      case 'CreateMultipartUploadCommand':
+      case 'UploadPartCommand':
+      case 'CompleteMultipartUploadCommand':
+        // lib-storage Upload path; a small body resolves to a single PutObject.
+        return { ETag: '"mock-etag"', UploadId: 'mock-upload-id' }
+      case 'DeleteObjectCommand':
+        return {}
+      default:
+        throw new Error(`Unexpected command in mock: ${name}`)
+    }
+  }
+
+  lastOfType(name: string): SentCommand | undefined {
+    return [...this.sent].reverse().find((c) => c.name === name)
+  }
+}
+
+function makeFakeNode(opts?: {
+  allowBucketSharing?: boolean
+  objectKey?: string
+  endpoint?: string
+  allowedPrivateUrlRanges?: string[]
+  vfsCacheMaxSize?: string
+}): OceanNode {
+  return {
+    getConfig: () => ({
+      allowedPrivateUrlRanges: opts?.allowedPrivateUrlRanges ?? ([] as string[]),
+      persistentStorage: {
+        enabled: true,
+        type: 's3',
+        accessLists: [] as AccessList[],
+        allowBucketSharing: opts?.allowBucketSharing ?? false,
+        options: {
+          endpoint: opts?.endpoint ?? 'https://s3.example.com',
+          bucket: 'ocean-node-ps',
+          objectKey: opts?.objectKey,
+          accessKeyId: 'ak',
+          secretAccessKey: 'sk',
+          forcePathStyle: true,
+          vfsCacheMaxSize: opts?.vfsCacheMaxSize
+        }
+      }
+    })
+  } as unknown as OceanNode
+}
+
+function makeBackend(opts?: {
+  allowBucketSharing?: boolean
+  objectKey?: string
+  vfsCacheMaxSize?: string
+}): {
+  backend: PersistentStorageS3
+  registry: MemoryBucketRegistry
+  client: MockS3Client
+} {
+  const registry = new MemoryBucketRegistry()
+  const backend = new PersistentStorageS3(makeFakeNode(opts), registry)
+  const client = new MockS3Client()
+  // Bypass the real init()/HeadBucket network call and inject the mock client.
+  ;(backend as any).client = client
+  // Stand-in for the on-chain access-list check: any address is on any non-empty ACL.
+  backend.isAllowed = (_consumer, accessLists) => Promise.resolve(accessLists.length > 0)
+  return { backend, registry, client }
+}
+
+const OWNER = getAddress(Wallet.createRandom().address)
+const FILE = 'data.bin'
+
+async function seedBucket(
+  registry: MemoryBucketRegistry,
+  owner = OWNER,
+  accessList: AccessList[] = []
+): Promise<string> {
+  const bucketId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+  await registry.upsertBucket(
+    bucketId,
+    owner,
+    JSON.stringify(accessList),
+    Math.floor(Date.now() / 1000),
+    'label'
+  )
+  return bucketId
+}
+
+describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
+  describe('config schema', () => {
+    it('requires bucket for s3 (not objectKey)', () => {
+      const res = PersistentStorageConfigSchema.safeParse({
+        enabled: true,
+        type: 's3',
+        options: {
+          endpoint: 'https://s3.example.com',
+          accessKeyId: 'ak',
+          secretAccessKey: 'sk'
+        }
+      })
+      expect(res.success).to.equal(false)
+      if (!res.success) {
+        const msgs = res.error.issues.map((i) => i.message).join(' | ')
+        expect(msgs).to.contain('bucket')
+      }
+    })
+
+    it('accepts s3 with bucket and omitted objectKey', () => {
+      const res = PersistentStorageConfigSchema.safeParse({
+        enabled: true,
+        type: 's3',
+        options: {
+          endpoint: 'https://s3.example.com',
+          bucket: 'ocean-node-ps',
+          accessKeyId: 'ak',
+          secretAccessKey: 'sk'
+        }
+      })
+      expect(res.success).to.equal(true)
+    })
+  })
+
+  describe('key mapping', () => {
+    it('maps bucketId + fileName to <prefix>/buckets/<bucketId>/<fileName>', async () => {
+      const { backend, registry, client } = makeBackend({ objectKey: '/data/' })
+      const bucketId = await seedBucket(registry)
+      await backend.getFileInfo(bucketId, FILE, OWNER)
+      const head = client.lastOfType('HeadObjectCommand')
+      expect(head?.input.Key).to.equal(`data/buckets/${bucketId}/${FILE}`)
+      expect(head?.input.Bucket).to.equal('ocean-node-ps')
+    })
+
+    it('omits the prefix segment when objectKey is unset', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      await backend.getFileInfo(bucketId, FILE, OWNER)
+      const head = client.lastOfType('HeadObjectCommand')
+      expect(head?.input.Key).to.equal(`buckets/${bucketId}/${FILE}`)
+    })
+  })
+
+  describe('validation', () => {
+    it('rejects a fileName containing a slash', async () => {
+      const { backend, registry } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      try {
+        await backend.getFileInfo(bucketId, 'nested/evil', OWNER)
+        expect.fail('should have thrown')
+      } catch (e: any) {
+        expect(e.message).to.contain('Invalid fileName')
+      }
+    })
+
+    it('rejects a non-UUID bucketId', async () => {
+      const { backend } = makeBackend()
+      try {
+        await backend.getFileInfo('not-a-uuid', FILE, OWNER)
+        expect.fail('should have thrown')
+      } catch (e: any) {
+        expect(e.message).to.contain('Invalid bucketId')
+      }
+    })
+
+    it('throws "Bucket not found" for an unknown (but valid) bucketId', async () => {
+      const { backend } = makeBackend()
+      try {
+        await backend.getFileInfo('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', FILE, OWNER)
+        expect.fail('should have thrown')
+      } catch (e: any) {
+        expect(e.message).to.contain('Bucket not found')
+      }
+    })
+  })
+
+  describe('ACL', () => {
+    it('denies a non-owner when sharing is off', async () => {
+      const { backend, registry } = makeBackend({ allowBucketSharing: false })
+      const bucketId = await seedBucket(registry, OWNER, [
+        { '8996': [Wallet.createRandom().address] }
+      ])
+      const other = getAddress(Wallet.createRandom().address)
+      try {
+        await backend.listFiles(bucketId, other)
+        expect.fail('should have thrown')
+      } catch (e) {
+        expect(e).to.be.instanceOf(PersistentStorageAccessDeniedError)
+      }
+    })
+
+    it('allows a non-owner on the ACL when sharing is on', async () => {
+      const { backend, registry } = makeBackend({ allowBucketSharing: true })
+      const bucketId = await seedBucket(registry, OWNER, [
+        { '8996': [Wallet.createRandom().address] }
+      ])
+      const other = getAddress(Wallet.createRandom().address)
+      const files = await backend.listFiles(bucketId, other)
+      expect(files).to.be.an('array')
+    })
+  })
+
+  describe('listFiles', () => {
+    it('strips the prefix and skips nested keys / the dir marker', async () => {
+      const { backend, registry, client } = makeBackend({ objectKey: 'root' })
+      const bucketId = await seedBucket(registry)
+      const prefix = `root/buckets/${bucketId}/`
+      client.listContents = [
+        { Key: prefix, Size: 0, LastModified: new Date() }, // marker, skipped
+        { Key: `${prefix}a.txt`, Size: 3, LastModified: new Date(1000) },
+        { Key: `${prefix}b.bin`, Size: 7, LastModified: new Date(2000) },
+        { Key: `${prefix}sub/c.txt`, Size: 9, LastModified: new Date(3000) } // nested, skipped
+      ]
+      const files = await backend.listFiles(bucketId, OWNER)
+      expect(files.map((f) => f.name).sort()).to.deep.equal(['a.txt', 'b.bin'])
+      const a = files.find((f) => f.name === 'a.txt')
+      expect(a?.size).to.equal(3)
+    })
+  })
+
+  describe('getReadableStream offset handling', () => {
+    it('sends no Range for a full read (offset 0)', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      await backend.getReadableStream(bucketId, FILE, OWNER, 0)
+      const get = client.lastOfType('GetObjectCommand')
+      expect(get?.input.Range).to.equal(undefined)
+    })
+
+    it('sends Range bytes=<offset>- for a partial read', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      await backend.getReadableStream(bucketId, FILE, OWNER, 5)
+      const get = client.lastOfType('GetObjectCommand')
+      expect(get?.input.Range).to.equal('bytes=5-')
+    })
+
+    it('rejects an offset at or past EOF', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      const size = Buffer.byteLength(client.object.body)
+      try {
+        await backend.getReadableStream(bucketId, FILE, OWNER, size)
+        expect.fail('should have thrown')
+      } catch (e: any) {
+        expect(e.message).to.contain('not satisfiable')
+      }
+    })
+
+    it('requires a consumerAddress', async () => {
+      const { backend, registry } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      try {
+        await backend.getReadableStream(bucketId, FILE, undefined, 0)
+        expect.fail('should have thrown')
+      } catch (e: any) {
+        expect(e.message).to.contain('consumerAddress is required')
+      }
+    })
+  })
+
+  describe('getFileChecksum', () => {
+    it('returns the sha256 of the object body', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      const { createHash } = await import('crypto')
+      const expected = createHash('sha256').update(client.object.body).digest('hex')
+      const checksum = await backend.getFileChecksum(bucketId, FILE, OWNER)
+      expect(checksum).to.equal(expected)
+    })
+  })
+
+  describe('createNewBucket', () => {
+    it('writes a registry row and returns a uuid bucketId', async () => {
+      const { backend, registry } = makeBackend()
+      const res = await backend.createNewBucket([], OWNER, 'my-label')
+      expect(res.bucketId).to.match(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+      )
+      expect(res.label).to.equal('my-label')
+      const row = await registry.getBucket(res.bucketId)
+      expect(row?.owner).to.equal(OWNER)
+    })
+  })
+
+  describe('compute mount methods (Phase 3, rclone volume plugin)', () => {
+    it('getDockerMountObject returns a read-only rclone volume mount for the bucket prefix', async () => {
+      const { backend, registry } = makeBackend({ objectKey: 'root' })
+      const bucketId = await seedBucket(registry)
+      const mount = await backend.getDockerMountObject(bucketId, FILE, OWNER)
+      expect(mount.Type).to.equal('volume')
+      expect(mount.ReadOnly).to.equal(true)
+      expect(mount.Target).to.equal(`/data/persistentStorage/${bucketId}`)
+      const driver = mount.VolumeOptions?.DriverConfig
+      expect(driver?.Name).to.equal('rclone')
+      expect(driver?.Options?.remote).to.equal(
+        `:s3:ocean-node-ps/root/buckets/${bucketId}`
+      )
+      expect(driver?.Options?.['s3-endpoint']).to.equal('https://s3.example.com')
+      // forcePathStyle true (makeFakeNode) → rclone provider 'Other' (path-style w/ endpoint)
+      expect(driver?.Options?.['s3-provider']).to.equal('Other')
+      expect(driver?.Options?.['vfs-cache-mode']).to.equal('minimal')
+      expect(driver?.Options?.['s3-secret-access-key']).to.equal('sk')
+      // read-only input: no fallback cap is set here (nothing to buffer), the engine leaves it alone
+      expect(driver?.Options?.['vfs-cache-max-size']).to.equal(undefined)
+    })
+
+    it('getDockerOutputMountObject returns a writable rclone volume mount at /data/outputs', async () => {
+      const { backend, registry } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      const mount = await backend.getDockerOutputMountObject(bucketId, OWNER)
+      expect(mount.Type).to.equal('volume')
+      expect(mount.ReadOnly).to.equal(false)
+      expect(mount.Target).to.equal('/data/outputs')
+      const driver = mount.VolumeOptions?.DriverConfig
+      // minimal streams write-only output straight to S3 (live quota, no host-disk fill); only a
+      // read+write file falls back to the on-disk cache, which the engine caps per job.
+      expect(driver?.Options?.['vfs-cache-mode']).to.equal('minimal')
+      expect(driver?.Options?.['vfs-write-back']).to.equal('5s')
+      expect(driver?.Options?.['vfs-cache-max-age']).to.equal('1h')
+      // no operator vfsCacheMaxSize configured and no per-job quota at build time → unset here
+      expect(driver?.Options?.['vfs-cache-max-size']).to.equal(undefined)
+      // Source is left empty for the engine to assign a unique per-job/service volume name
+      expect(mount.Source).to.equal('')
+    })
+
+    it('getDockerOutputMountObject applies the operator vfsCacheMaxSize fallback on the writable mount', async () => {
+      const { backend, registry } = makeBackend({ vfsCacheMaxSize: '2G' })
+      const bucketId = await seedBucket(registry)
+      const mount = await backend.getDockerOutputMountObject(bucketId, OWNER)
+      expect(mount.VolumeOptions?.DriverConfig?.Options?.['vfs-cache-max-size']).to.equal(
+        '2G'
+      )
+    })
+
+    it('does not apply vfsCacheMaxSize to a read-only input mount', async () => {
+      const { backend, registry } = makeBackend({ vfsCacheMaxSize: '2G' })
+      const bucketId = await seedBucket(registry)
+      const mount = await backend.getDockerMountObject(bucketId, FILE, OWNER)
+      expect(mount.VolumeOptions?.DriverConfig?.Options?.['vfs-cache-max-size']).to.equal(
+        undefined
+      )
+    })
+
+    it('getDockerMountObject rejects a file missing in S3 (HEAD 404)', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      client.headError = { name: 'NotFound', status: 404 }
+      try {
+        await backend.getDockerMountObject(bucketId, FILE, OWNER)
+        expect.fail('should have thrown for a missing input file')
+      } catch (e: any) {
+        expect(e.message.toLowerCase()).to.contain('not found')
+      }
+    })
+  })
+
+  describe('uploadFile', () => {
+    it('uploads to the mapped key and returns size from a follow-up HEAD', async () => {
+      const { backend, registry, client } = makeBackend({ objectKey: 'root' })
+      const bucketId = await seedBucket(registry)
+      const info = await backend.uploadFile(
+        bucketId,
+        FILE,
+        Readable.from(Buffer.from('abc')),
+        OWNER
+      )
+      expect(info.name).to.equal(FILE)
+      expect(info.size).to.equal(Buffer.byteLength(client.object.body))
+      const put =
+        client.lastOfType('PutObjectCommand') ??
+        client.lastOfType('CreateMultipartUploadCommand')
+      expect(put?.input.Key).to.equal(`root/buckets/${bucketId}/${FILE}`)
+    })
+
+    it('returns the streamed byte count when the post-upload HEAD fails (upload committed)', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      // The multipart upload succeeds, then the follow-up HeadObject fails (e.g. a transient 503):
+      // the write is already committed, so uploadFile must NOT report it as a failure.
+      client.headError = { name: 'ServiceUnavailable', status: 503 }
+      const body = Buffer.from('abcde')
+      const info = await backend.uploadFile(bucketId, FILE, Readable.from(body), OWNER)
+      expect(info.name).to.equal(FILE)
+      expect(info.size).to.equal(body.length)
+      expect(info.lastModified).to.be.a('number').and.greaterThan(0)
+    })
+
+    it('rejects an invalid fileName before any S3 call', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      try {
+        await backend.uploadFile(bucketId, 'a/b', Readable.from(Buffer.from('x')), OWNER)
+        expect.fail('should have thrown')
+      } catch (e: any) {
+        expect(e.message).to.contain('Invalid fileName')
+      }
+      expect(client.sent.length).to.equal(0)
+    })
+
+    it('denies a non-owner before any S3 call (sharing off)', async () => {
+      const { backend, registry, client } = makeBackend({ allowBucketSharing: false })
+      const bucketId = await seedBucket(registry, OWNER, [
+        { '8996': [Wallet.createRandom().address] }
+      ])
+      const other = getAddress(Wallet.createRandom().address)
+      try {
+        await backend.uploadFile(bucketId, FILE, Readable.from(Buffer.from('x')), other)
+        expect.fail('should have thrown')
+      } catch (e) {
+        expect(e).to.be.instanceOf(PersistentStorageAccessDeniedError)
+      }
+      expect(client.sent.length).to.equal(0)
+    })
+  })
+
+  describe('deleteFile', () => {
+    it('HEADs then DELETEs the mapped key', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      await backend.deleteFile(bucketId, FILE, OWNER)
+      const order = client.sent.map((c) => c.name)
+      expect(order.indexOf('HeadObjectCommand')).to.be.lessThan(
+        order.indexOf('DeleteObjectCommand')
+      )
+      expect(client.lastOfType('DeleteObjectCommand')?.input.Key).to.equal(
+        `buckets/${bucketId}/${FILE}`
+      )
+    })
+
+    it('throws "File not found" and does NOT send DELETE for a missing file', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      client.headError = { name: 'NotFound', status: 404 }
+      try {
+        await backend.deleteFile(bucketId, FILE, OWNER)
+        expect.fail('should have thrown')
+      } catch (e: any) {
+        expect(e.message).to.contain('File not found')
+      }
+      expect(client.lastOfType('DeleteObjectCommand')).to.equal(undefined)
+    })
+  })
+
+  describe('headObject error mapping', () => {
+    for (const shape of [
+      { name: 'NotFound', status: 404 },
+      { name: 'NoSuchKey', status: undefined },
+      { name: 'SomethingElse', status: 404 }
+    ]) {
+      it(`maps ${shape.name}/${shape.status} to "File not found"`, async () => {
+        const { backend, registry, client } = makeBackend()
+        const bucketId = await seedBucket(registry)
+        client.headError = shape
+        try {
+          await backend.getFileInfo(bucketId, FILE, OWNER)
+          expect.fail('should have thrown')
+        } catch (e: any) {
+          expect(e.message).to.contain('File not found')
+        }
+      })
+    }
+
+    it('maps a non-not-found error (403) to a generic message, not "File not found"', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      client.headError = { name: 'AccessDenied', status: 403 }
+      try {
+        await backend.getFileInfo(bucketId, FILE, OWNER)
+        expect.fail('should have thrown')
+      } catch (e: any) {
+        expect(e.message).to.equal('Persistent storage operation failed')
+        expect(e.message).to.not.contain('AccessDenied')
+      }
+    })
+  })
+
+  describe('getFileInfo / getFileObject', () => {
+    it('getFileInfo returns size and lastModified', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      const info = await backend.getFileInfo(bucketId, FILE, OWNER)
+      expect(info.size).to.equal(Buffer.byteLength(client.object.body))
+      expect(info.lastModified).to.equal(client.object.lastModified.getTime())
+    })
+
+    it('getFileObject returns the nodePersistentStorage descriptor', async () => {
+      const { backend, registry } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      const obj = await backend.getFileObject(bucketId, FILE, OWNER)
+      expect(obj).to.deep.equal({
+        type: 'nodePersistentStorage',
+        bucketId,
+        fileName: FILE
+      })
+    })
+  })
+
+  describe('listFiles pagination', () => {
+    it('merges pages and forwards the continuation token', async () => {
+      const { backend, registry, client } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      const prefix = `buckets/${bucketId}/`
+      client.listPages = [
+        {
+          Contents: [{ Key: `${prefix}a.txt`, Size: 1, LastModified: new Date(1000) }],
+          IsTruncated: true,
+          NextContinuationToken: 'tok-1'
+        },
+        {
+          Contents: [{ Key: `${prefix}b.txt`, Size: 2, LastModified: new Date(2000) }],
+          IsTruncated: false
+        }
+      ]
+      const files = await backend.listFiles(bucketId, OWNER)
+      expect(files.map((f) => f.name).sort()).to.deep.equal(['a.txt', 'b.txt'])
+      const listCalls = client.sent.filter((c) => c.name === 'ListObjectsV2Command')
+      expect(listCalls.length).to.equal(2)
+      expect(listCalls[0].input.ContinuationToken).to.equal(undefined)
+      expect(listCalls[1].input.ContinuationToken).to.equal('tok-1')
+      expect(listCalls[0].input.Delimiter).to.equal('/')
+    })
+
+    it('returns [] for an empty bucket', async () => {
+      const { backend, registry } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      const files = await backend.listFiles(bucketId, OWNER)
+      expect(files).to.deep.equal([])
+    })
+  })
+
+  describe('redactPersistentStorageSecrets (admin config-echo safety)', () => {
+    it('masks accessKeyId and secretAccessKey in place', () => {
+      const cfg: any = {
+        persistentStorage: {
+          type: 's3',
+          options: {
+            endpoint: 'https://s3.example.com',
+            bucket: 'b',
+            accessKeyId: 'AKIAREAL',
+            secretAccessKey: 'supersecret'
+          }
+        }
+      }
+      redactPersistentStorageSecrets(cfg)
+      expect(cfg.persistentStorage.options.secretAccessKey).to.equal(
+        '[*** HIDDEN CONTENT ***]'
+      )
+      expect(cfg.persistentStorage.options.accessKeyId).to.equal(
+        '[*** HIDDEN CONTENT ***]'
+      )
+      // endpoint/bucket are not secrets and are left intact
+      expect(cfg.persistentStorage.options.bucket).to.equal('b')
+    })
+
+    it('is a no-op for a localfs / missing options config', () => {
+      const cfg: any = {
+        persistentStorage: { type: 'localfs', options: { folder: '/x' } }
+      }
+      expect(() => redactPersistentStorageSecrets(cfg)).to.not.throw()
+      expect(() => redactPersistentStorageSecrets({})).to.not.throw()
+      expect(cfg.persistentStorage.options.folder).to.equal('/x')
+    })
+
+    it('masks secrets when persistentStorage is a JSON string (env-var form)', () => {
+      const cfg: any = {
+        persistentStorage: JSON.stringify({
+          type: 's3',
+          options: {
+            bucket: 'b',
+            accessKeyId: 'AKIAREAL',
+            secretAccessKey: 'supersecret'
+          }
+        })
+      }
+      redactPersistentStorageSecrets(cfg)
+      // still a string, but the secrets inside are masked (no plaintext echoed)
+      expect(cfg.persistentStorage).to.be.a('string')
+      expect(cfg.persistentStorage).to.not.contain('supersecret')
+      expect(cfg.persistentStorage).to.not.contain('AKIAREAL')
+      const parsed = JSON.parse(cfg.persistentStorage)
+      expect(parsed.options.secretAccessKey).to.equal('[*** HIDDEN CONTENT ***]')
+      expect(parsed.options.accessKeyId).to.equal('[*** HIDDEN CONTENT ***]')
+      expect(parsed.options.bucket).to.equal('b')
+    })
+  })
+
+  describe('restorePersistentStorageSecrets (push round-trip safety)', () => {
+    const real = { bucket: 'b', accessKeyId: 'AKIAREAL', secretAccessKey: 'supersecret' }
+    const masked = {
+      bucket: 'b',
+      accessKeyId: '[*** HIDDEN CONTENT ***]',
+      secretAccessKey: '[*** HIDDEN CONTENT ***]'
+    }
+
+    it('restores placeholder secrets from the source (object form)', () => {
+      const target: any = { persistentStorage: { type: 's3', options: { ...masked } } }
+      const source: any = { persistentStorage: { type: 's3', options: { ...real } } }
+      restorePersistentStorageSecrets(target, source)
+      expect(target.persistentStorage.options.secretAccessKey).to.equal('supersecret')
+      expect(target.persistentStorage.options.accessKeyId).to.equal('AKIAREAL')
+    })
+
+    it('leaves an explicitly changed secret untouched', () => {
+      const target: any = {
+        persistentStorage: {
+          type: 's3',
+          options: { ...masked, secretAccessKey: 'brand-new-secret' }
+        }
+      }
+      const source: any = { persistentStorage: { type: 's3', options: { ...real } } }
+      restorePersistentStorageSecrets(target, source)
+      expect(target.persistentStorage.options.secretAccessKey).to.equal(
+        'brand-new-secret'
+      )
+      // the still-masked accessKeyId is restored
+      expect(target.persistentStorage.options.accessKeyId).to.equal('AKIAREAL')
+    })
+
+    it('restores when target persistentStorage is a JSON string', () => {
+      const target: any = {
+        persistentStorage: JSON.stringify({ type: 's3', options: { ...masked } })
+      }
+      const source: any = { persistentStorage: { type: 's3', options: { ...real } } }
+      restorePersistentStorageSecrets(target, source)
+      const parsed = JSON.parse(target.persistentStorage)
+      expect(parsed.options.secretAccessKey).to.equal('supersecret')
+      expect(parsed.options.accessKeyId).to.equal('AKIAREAL')
+    })
+
+    it('restores when target is a double-encoded JSON string', () => {
+      const target: any = {
+        persistentStorage: JSON.stringify(
+          JSON.stringify({ type: 's3', options: { ...masked } })
+        )
+      }
+      const source: any = { persistentStorage: { type: 's3', options: { ...real } } }
+      restorePersistentStorageSecrets(target, source)
+      // re-serialized to a single-encoded string, with the secrets restored
+      const parsed = JSON.parse(target.persistentStorage)
+      expect(parsed.options.secretAccessKey).to.equal('supersecret')
+    })
+  })
+
+  describe('hasUnresolvedPersistentStorageSecret (push poison-value guard)', () => {
+    it('is true when a secret is still the placeholder (no source to restore from)', () => {
+      const cfg: any = {
+        persistentStorage: {
+          type: 's3',
+          options: {
+            bucket: 'b',
+            accessKeyId: 'AKIAREAL',
+            secretAccessKey: '[*** HIDDEN CONTENT ***]'
+          }
+        }
+      }
+      expect(hasUnresolvedPersistentStorageSecret(cfg)).to.equal(true)
+    })
+
+    it('is false once real credentials are present', () => {
+      const cfg: any = {
+        persistentStorage: {
+          type: 's3',
+          options: { bucket: 'b', accessKeyId: 'AKIAREAL', secretAccessKey: 'real' }
+        }
+      }
+      expect(hasUnresolvedPersistentStorageSecret(cfg)).to.equal(false)
+    })
+
+    it('detects an unresolved placeholder inside a JSON-string config', () => {
+      const cfg: any = {
+        persistentStorage: JSON.stringify({
+          type: 's3',
+          options: { bucket: 'b', secretAccessKey: '[*** HIDDEN CONTENT ***]' }
+        })
+      }
+      expect(hasUnresolvedPersistentStorageSecret(cfg)).to.equal(true)
+    })
+
+    it('is false for localfs / missing options', () => {
+      expect(
+        hasUnresolvedPersistentStorageSecret({
+          persistentStorage: { type: 'localfs', options: { folder: '/x' } }
+        })
+      ).to.equal(false)
+      expect(hasUnresolvedPersistentStorageSecret({})).to.equal(false)
+    })
+  })
+
+  describe('redactPersistentStorageSecrets (double-encoded JSON string)', () => {
+    it('masks secrets inside a double-encoded persistentStorage string', () => {
+      const cfg: any = {
+        persistentStorage: JSON.stringify(
+          JSON.stringify({
+            type: 's3',
+            options: {
+              bucket: 'b',
+              accessKeyId: 'AKIAREAL',
+              secretAccessKey: 'supersecret'
+            }
+          })
+        )
+      }
+      redactPersistentStorageSecrets(cfg)
+      expect(cfg.persistentStorage).to.not.contain('supersecret')
+      expect(cfg.persistentStorage).to.not.contain('AKIAREAL')
+    })
+  })
+
+  describe('constructor SSRF validation', () => {
+    it('throws for a private-range endpoint not in allowedPrivateUrlRanges', () => {
+      expect(
+        () =>
+          new PersistentStorageS3(
+            makeFakeNode({ endpoint: 'http://127.0.0.1:9000' }),
+            new MemoryBucketRegistry()
+          )
+      ).to.throw(/Invalid persistent storage S3 endpoint/)
+    })
+
+    it('accepts a loopback endpoint when it is allowed', () => {
+      expect(
+        () =>
+          new PersistentStorageS3(
+            makeFakeNode({
+              endpoint: 'http://127.0.0.1:9000',
+              allowedPrivateUrlRanges: ['127.0.0.1/32']
+            }),
+            new MemoryBucketRegistry()
+          )
+      ).to.not.throw()
+    })
+  })
+})
