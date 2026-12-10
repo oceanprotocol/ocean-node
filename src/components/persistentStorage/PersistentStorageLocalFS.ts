@@ -533,22 +533,21 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   // provided the read+write is serialized (runExclusiveQuotaAlloc) and the registry read below
   // actually succeeded.
   private async allocateProjectId(): Promise<number> {
-    let rows
+    let max
     try {
-      rows = await this.dbListAllBuckets()
+      // Pushed down to the DB (MAX / max aggregation): no bucket rows loaded into memory on
+      // this hot path (runs on every bucket create), and on Elasticsearch it sees ids beyond
+      // MAX_RESULT_WINDOW — a capped list would miss the newest ids and re-issue a live one.
+      max = await this.dbGetMaxProjectId()
     } catch (e: any) {
       // A read failure must NOT fall back to an unverified id: an existing bucket could already
       // hold PROJECT_ID_BASE, and sharing it would merge two buckets into one quota pool. Fail
       // the allocation so a later retry can allocate after a successful registry read.
       throw new Error(
-        `Quota: cannot list buckets to allocate a project id: ${e?.message ?? e}`
+        `Quota: cannot determine max project id to allocate one: ${e?.message ?? e}`
       )
     }
-    let max = PROJECT_ID_BASE - 1
-    for (const row of rows) {
-      if (typeof row.projectId === 'number' && row.projectId > max) max = row.projectId
-    }
-    return max + 1
+    return Math.max(max, PROJECT_ID_BASE - 1) + 1
   }
 
   // Apply a project-quota hard limit on a bucket dir. Returns true on success, false when

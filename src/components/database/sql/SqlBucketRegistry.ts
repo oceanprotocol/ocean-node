@@ -92,6 +92,15 @@ export class SqlBucketRegistry implements BucketRegistry {
     )
   }
 
+  // MAX over the column: O(1)-ish on both backends, no rows into memory. INT8 is parsed to a
+  // JS number by PostgresClient; an empty table yields NULL -> 0.
+  async getMaxProjectId(): Promise<number> {
+    const row = await this.db.get<{ maxId: number | null }>(
+      `SELECT MAX("projectId") AS "maxId" FROM persistent_storage_buckets`
+    )
+    return row?.maxId ?? 0
+  }
+
   async deleteBucket(bucketId: string): Promise<boolean> {
     const { changes } = await this.db.run(
       'DELETE FROM persistent_storage_buckets WHERE "bucketId" = ?',

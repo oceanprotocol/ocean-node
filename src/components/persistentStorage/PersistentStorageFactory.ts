@@ -308,6 +308,10 @@ export abstract class PersistentStorageFactory {
     return this.buckets.listAllBuckets()
   }
 
+  dbGetMaxProjectId(): Promise<number> {
+    return this.buckets.getMaxProjectId()
+  }
+
   dbUpdateBucketQuota(
     bucketId: string,
     owner: string | null,

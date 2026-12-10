@@ -60,6 +60,14 @@ describe('SqlBucketRegistry quota columns', () => {
     expect(ids).to.deep.equal(['early', 'late'])
   })
 
+  it('getMaxProjectId: 0 when empty, highest id otherwise', async () => {
+    expect(await reg.getMaxProjectId()).to.equal(0)
+    await reg.upsertBucket('a', '0xa', '[]', null, 1, null, null, 100_000)
+    await reg.upsertBucket('b', '0xa', '[]', null, 2, null, null, 100_005)
+    await reg.upsertBucket('c', '0xa', '[]', null, 3, null) // null projectId ignored
+    expect(await reg.getMaxProjectId()).to.equal(100_005)
+  })
+
   it('updateBucketQuota: owner check, null owner bypass, unknown id', async () => {
     await reg.upsertBucket('a', '0xa', '[]', null, 1, null)
     expect(await reg.updateBucketQuota('a', '0xwrong', 9, 9)).to.equal(false)

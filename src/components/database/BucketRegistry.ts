@@ -31,8 +31,15 @@ export interface BucketRegistry {
   getBucket(bucketId: string): Promise<BucketRow | null>
   // exact owner match, createdAt ascending
   listBucketsByOwner(owner: string): Promise<BucketRow[]>
-  // all buckets, oldest first — used at startup to reconcile kernel quota limits from the DB
+  // all buckets, oldest first — used at startup to reconcile kernel quota limits from the DB.
+  // Must return EVERY bucket (on Elasticsearch it pages past MAX_RESULT_WINDOW with
+  // search_after), so the reconcile never silently skips the newest buckets.
   listAllBuckets(): Promise<BucketRow[]>
+  // Highest projectId across all buckets, or 0 when none is set. Pushed down to the DB
+  // (SQL MAX / Elasticsearch max aggregation) so project-id allocation never loads every
+  // bucket into memory, and — crucially on Elasticsearch — sees ids beyond MAX_RESULT_WINDOW.
+  // A truncated max would re-issue a live id and merge two buckets into one kernel quota pool.
+  getMaxProjectId(): Promise<number>
   deleteBucket(bucketId: string): Promise<boolean>
   // false when the bucket is unknown or the owner does not match
   updateBucketLabel(

@@ -6,7 +6,8 @@ import {
   createElasticsearchClientWithRetry,
   ensureIndex,
   getOrNull,
-  isStatus
+  isStatus,
+  searchAllPages
 } from './ElasticsearchConfigHelper.js'
 import { stateSchemas } from './ElasticSchemas.js'
 
@@ -87,18 +88,31 @@ export class ElasticsearchBucketRegistry implements BucketRegistry {
     return result.hits.hits.map((hit) => toRow(hit._id, hit._source))
   }
 
-  // Used by the startup quota reconcile. Capped at MAX_RESULT_WINDOW: a deployment with more
-  // buckets than that on Elasticsearch would reconcile only the oldest window. SQLite/Postgres
-  // have no such cap. If very large bucket counts on ES become real, switch to search_after.
+  // Used by the startup quota reconcile, which must see EVERY bucket. Pages the whole index
+  // with search_after on a point in time (via searchAllPages), so it is not capped at
+  // MAX_RESULT_WINDOW — a deployment with more buckets than that still reconciles all of them.
   async listAllBuckets(): Promise<BucketRow[]> {
+    const client = await this.client()
+    const hits = await searchAllPages<BucketDoc>(client, {
+      index: INDEX,
+      query: { match_all: {} },
+      sort: [{ createdAt: { order: 'asc' } }]
+    })
+    return hits.map((hit) => toRow(hit._id, hit._source))
+  }
+
+  // Highest projectId across all buckets (0 when none). A max aggregation is not subject to
+  // MAX_RESULT_WINDOW, so it sees every bucket — unlike a capped search — and never reports a
+  // stale max that would let allocateProjectId re-issue a live id. size:0 fetches no documents.
+  async getMaxProjectId(): Promise<number> {
     const client = await this.client()
     const result = await client.search<BucketDoc>({
       index: INDEX,
-      query: { match_all: {} },
-      sort: [{ createdAt: { order: 'asc' } }],
-      size: MAX_RESULT_WINDOW
+      size: 0,
+      aggs: { maxProjectId: { max: { field: 'projectId' } } }
     })
-    return result.hits.hits.map((hit) => toRow(hit._id, hit._source))
+    const agg = result.aggregations?.maxProjectId as { value: number | null } | undefined
+    return agg?.value ?? 0
   }
 
   async deleteBucket(bucketId: string): Promise<boolean> {

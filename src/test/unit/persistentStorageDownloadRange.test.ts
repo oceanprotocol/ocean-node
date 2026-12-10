@@ -66,6 +66,15 @@ class InMemoryBucketRegistry implements BucketRegistry {
   }
 
   // eslint-disable-next-line require-await
+  async getMaxProjectId(): Promise<number> {
+    let max = 0
+    for (const r of this.rows.values()) {
+      if (typeof r.projectId === 'number' && r.projectId > max) max = r.projectId
+    }
+    return max
+  }
+
+  // eslint-disable-next-line require-await
   async deleteBucket(bucketId: string): Promise<boolean> {
     return this.rows.delete(bucketId)
   }
