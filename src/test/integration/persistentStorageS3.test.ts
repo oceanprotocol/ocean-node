@@ -394,12 +394,18 @@ describe('PersistentStorageS3 integration (live S3 endpoint)', function () {
   })
 
   it('operations on an unregistered bucket are rejected', async function () {
+    // Capture the error OUTSIDE the catch: an in-try expect.fail would be caught here and, as an
+    // AssertionError whose message need not contain "not found", could mask a silent success.
+    let caught: any
     try {
       await backend.listFiles(randomUUID(), owner)
-      expect.fail('expected a not-found error for an unregistered bucket')
     } catch (err: any) {
-      expect(err.message.toLowerCase()).to.contain('not found')
+      caught = err
     }
+    expect(caught, 'expected a not-found error for an unregistered bucket').to.be.an(
+      'error'
+    )
+    expect(caught.message.toLowerCase()).to.contain('not found')
   })
 
   it('streams a multipart upload (>16MB) through to a correct checksum', async function () {

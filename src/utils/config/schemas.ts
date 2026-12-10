@@ -352,6 +352,16 @@ export const PersistentStorageConfigSchema = z
           path: ['options', 'volumePlugin']
         })
       }
+      // vfsCacheMaxSize is the optional fallback cap for the compute-mount VFS cache; a string.
+      const { vfsCacheMaxSize } = data.options as any
+      if (vfsCacheMaxSize !== undefined && typeof vfsCacheMaxSize !== 'string') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'persistentStorage.options.vfsCacheMaxSize must be a string when provided',
+          path: ['options', 'vfsCacheMaxSize']
+        })
+      }
     }
   })
 

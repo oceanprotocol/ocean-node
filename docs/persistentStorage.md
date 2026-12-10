@@ -164,6 +164,15 @@ container, so the untrusted job container does **not** need `CAP_SYS_ADMIN`.
 - **Output buckets** are mounted **read-write** at `/data/outputs`.
 - The node creates one Docker volume per job/service per bucket (driven by the plugin + rclone S3
   options derived from the backend config), and removes it on job/service cleanup.
+- **VFS cache mode:** mounts use rclone `vfs-cache-mode: minimal`, so read-only and write-only files
+  are streamed straight to/from S3 with no local cache. A write-only output therefore uploads as it
+  is written and an over-quota write is rejected **live** by the object store (see the note below).
+  Only a file opened **read+write** falls back to an on-disk cache in the plugin container; because
+  that cache is not counted against the C2D disk quota, the node caps it per job/service with
+  `vfs-cache-max-size`, sized from the job's **disk reservation** (falling back to
+  `options.vfsCacheMaxSize` when there is no reservation, e.g. a service with no disk resource). A
+  write-only output that is not written strictly sequentially (needs seek — e.g. SQLite/HDF5) is the
+  case that opens read+write and thus uses that bounded cache.
 - **Startup requirement:** when the `s3` backend is enabled, the node **requires** the configured
   volume plugin to be installed and enabled on the Docker daemon. If it is missing/disabled (or the
   Docker socket is unreachable), the node **refuses to start with S3 persistent storage enabled**.
@@ -175,13 +184,14 @@ container, so the untrusted job container does **not** need `CAP_SYS_ADMIN`.
   The plugin name is configurable via `options.volumePlugin`; matching tolerates the `:tag` suffix
   and an install `--alias`.
 
-> **No hard size cap on mounted buckets.** A plugin live-mount is a FUSE view of the remote, not a
-> fixed-size filesystem, so the container never hits a local out-of-disk (`ENOSPC`) limit for the
-> bucket — writes succeed locally and stream to the object store. Size enforcement is left entirely
-> to the object store's own quotas, and that enforcement is typically **eventual, not immediate**:
-> e.g. Ceph RGW checks bucket quota against cached usage stats (`rgw_bucket_quota_ttl`, default
-> 600 s), so a write that pushes a bucket over quota is usually accepted, with rejection only on
-> later writes once usage stats catch up. Do not rely on the mount to stop an over-quota write.
+> **Size enforcement is the object store's job, and may be eventual.** A plugin live-mount is a FUSE
+> view of the remote, not a fixed-size filesystem. With `vfs-cache-mode: minimal` a write-only output
+> streams to the object store as it is written, so an over-quota write is rejected roughly when it
+> happens — but that still depends on how the store accounts quota: e.g. Ceph RGW checks bucket quota
+> against cached usage stats (`rgw_bucket_quota_ttl`, default 600 s), so a write that pushes a bucket
+> over quota can still be accepted, with rejection only on later writes once usage stats catch up. Do
+> not rely on the mount for exact, immediate quota enforcement. The `vfs-cache-max-size` cap above
+> bounds only the **local** read+write cache (host disk), not the object store's total usage.
 
 > **Concurrent read-write of one bucket across containers is unsafe on S3** (no locking;
 > last-writer-wins at `PUT`; no cross-mount cache coherence). Mount a bucket read-write in at most
@@ -201,7 +211,7 @@ Key fields:
 - `allowBucketSharing`: boolean, default `false` — whether bucket access lists are honoured (see [Bucket sharing toggle](#bucket-sharing-toggle)). Env override: `PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING`
 - `options`:
   - localfs: `{ "folder": "/path/to/storage" }`
-  - s3: `{ endpoint, bucket, accessKeyId, secretAccessKey, objectKey?, region?, forcePathStyle?, volumePlugin? }`
+  - s3: `{ endpoint, bucket, accessKeyId, secretAccessKey, objectKey?, region?, forcePathStyle?, volumePlugin?, vfsCacheMaxSize? }`
     - `endpoint` (required): S3 endpoint URL (a scheme-less value is treated as `https://`).
     - `bucket` (required): the real S3 bucket all logical buckets live in.
     - `accessKeyId`, `secretAccessKey` (required): credentials. Never echoed by the admin
@@ -215,6 +225,16 @@ Key fields:
       is the install `--alias`, i.e. what `docker volume create -d <name>` uses, not the install
       image. Required to be installed+enabled at startup when the `s3` backend is enabled. Detection
       tolerates the `:tag` suffix and the alias vs the full image reference.
+    - `vfsCacheMaxSize` (optional): fallback cap for the writable-mount read+write VFS cache, as an
+      rclone size string (e.g. `"2G"`, `"500M"`). Used only when a job/service has **no** disk
+      reservation to size the cap from; when a reservation exists it is overridden by that per-job
+      quota. Omitted means no fallback cap (the cache is then bounded only by host disk).
+
+> **Upgrading an existing `s3` config.** `bucket` is now required and `objectKey` is now an optional
+> **key prefix** (it used to be the required object key). Before upgrading, set `bucket` to the real
+> S3 bucket, keep `objectKey` only if you want that prefix, or disable persistent storage. A config
+> with `type: "s3"` that sets `objectKey` but no `bucket` now fails validation at startup. The
+> previous `s3` backend was a non-functional stub, so no working deployment should be affected.
 
 ---
 

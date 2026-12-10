@@ -11,7 +11,8 @@ import { ReadableString } from '../../P2P/handleProtocolCommands.js'
 import {
   getConfiguration,
   getConfigFilePath,
-  redactPersistentStorageSecrets
+  redactPersistentStorageSecrets,
+  restorePersistentStorageSecrets
 } from '../../../utils/config/index.js'
 import { OceanNodeConfigSchema } from '../../../utils/config/schemas.js'
 import { assertNoOverlappingServiceHostPortRanges } from '../../../utils/config/builder.js'
@@ -80,6 +81,10 @@ export class PushConfigHandler extends AdminCommandHandler {
 
       const mergedConfig = { ...currentConfig, ...task.config }
       mergedConfig.isEnterprise = this.getOceanNode().getConfig().isEnterprise
+      // a client that echoed an older pushConfig/fetchConfig response back may push the masked S3
+      // credential placeholders; restore the real values from the on-disk config so the write does
+      // not clobber them (explicitly changed credentials are not the placeholder and pass through).
+      restorePersistentStorageSecrets(mergedConfig, currentConfig)
       // a client that echoed an older pushConfig response back may have saved `over` - a
       // copy of the raw private key - into the file; this write drops it
       delete mergedConfig.over

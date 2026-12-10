@@ -157,21 +157,6 @@ if (!config) {
   process.exit(1)
 }
 
-// Startup gate: S3 persistent storage mounts buckets into compute via a Docker volume plugin
-// (Phase 3). If that plugin is not installed+enabled (or Docker is unreachable), refuse to enable
-// S3 persistent storage and stop the node, rather than start with a backend that cannot mount.
-if (config.persistentStorage?.enabled && config.persistentStorage.type === 's3') {
-  try {
-    await checkVolumePluginForConfig(config)
-  } catch (e) {
-    OCEAN_NODE_LOGGER.error(
-      `S3 persistent storage cannot be enabled: ${e instanceof Error ? e.message : String(e)}`
-    )
-    await flushLogs()
-    process.exit(1)
-  }
-}
-
 let node: OceanP2P = null
 let indexer = null
 const dbconn: Database | null = await initDatabaseWithRetry(
@@ -231,6 +216,28 @@ await oceanNode.addC2DEngines()
 // Attach the compute observable-gauge callbacks. No-ops cleanly when C2D is disabled
 // (getC2DEngines() is undefined) or when telemetry is unconfigured.
 registerComputeGauges(oceanNode.getC2DEngines())
+
+// Startup gate: S3 persistent storage mounts buckets into compute via a Docker volume plugin
+// (Phase 3). Check it on every built Docker engine's own live client, so each daemon (unix socket
+// OR TCP/TLS) that could mount a bucket is verified with the exact client it mounts through. If the
+// plugin is missing/disabled or a daemon is unreachable, refuse to start rather than run a backend
+// that cannot mount. (With no Docker engines it falls back to a one-off socket probe.)
+if (config.persistentStorage?.enabled && config.persistentStorage.type === 's3') {
+  const dockerDaemons = (oceanNode.getC2DEngines()?.getAllEngines() ?? [])
+    .map((engine: any, i: number) =>
+      engine?.docker ? { docker: engine.docker, label: `docker engine #${i}` } : null
+    )
+    .filter((d: any): d is { docker: any; label: string } => d !== null)
+  try {
+    await checkVolumePluginForConfig(config, dockerDaemons)
+  } catch (e) {
+    OCEAN_NODE_LOGGER.error(
+      `S3 persistent storage cannot be enabled: ${e instanceof Error ? e.message : String(e)}`
+    )
+    await flushLogs()
+    process.exit(1)
+  }
+}
 
 function removeExtraSlashes(req: any, res: any, next: any) {
   req.url = req.url.replace(/\/{2,}/g, '/')

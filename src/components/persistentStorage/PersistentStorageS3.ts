@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'crypto'
-import { Readable } from 'stream'
+import { PassThrough, Readable } from 'stream'
 import { pipeline } from 'stream/promises'
 import { uniqueNamesGenerator, adjectives, animals } from 'unique-names-generator'
 
@@ -47,8 +47,10 @@ function normalizeEndpoint(endpoint: string): string {
  * `objectKey` prefix is trimmed of surrounding slashes). The bucket registry (node DB) remains the
  * source of truth for bucket ownership / access lists exactly as for the localfs backend.
  *
- * Compute mounting (`getDockerMountObject` / `getDockerOutputMountObject`) is Phase 3 and throws
- * here; this backend currently serves the plain file-store surface.
+ * Compute mounting (`getDockerMountObject` / `getDockerOutputMountObject`) returns a
+ * `Type: 'volume'` descriptor whose driver config is an on-the-fly rclone S3 remote for this
+ * bucket's key prefix; the C2D engine materialises a per-job/service Docker volume from it (see
+ * `buildVolumeMount` and `compute_engine_docker.ts`).
  */
 export class PersistentStorageS3 extends PersistentStorageFactory {
   private options: PersistentStorageS3Options
@@ -129,8 +131,22 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
         secretAccessKey: this.options.secretAccessKey
       }
     })
-    // Verify the real bucket is reachable / credentials valid before serving requests.
-    await client.send(new HeadBucketCommand({ Bucket: this.options.bucket }))
+    // Verify the real bucket is reachable / credentials valid before serving requests. Map any
+    // failure to a safe, bucket-specific error: a raw SDK message can carry the endpoint/bucket and
+    // reaches callers (createNewBucket, the first file op) and startup logs. init() clears the
+    // cached promise on rejection, so a later call still retries.
+    try {
+      await client.send(new HeadBucketCommand({ Bucket: this.options.bucket }))
+    } catch (e: any) {
+      CORE_LOGGER.error(
+        `PersistentStorageS3 init failed: ${e?.name ?? 'Error'}${
+          e?.$metadata?.httpStatusCode ? ` (HTTP ${e.$metadata.httpStatusCode})` : ''
+        }`
+      )
+      throw new Error(
+        'Persistent storage S3 bucket is not reachable or the credentials are invalid'
+      )
+    }
     this.client = client
     CORE_LOGGER.info(
       `PersistentStorageS3 initialized (bucket=${this.options.bucket}, prefix='${this.prefix}')`
@@ -266,6 +282,17 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     PersistentStorageS3.validateFileName(fileName)
 
     const client = await this.getClient()
+    // Count bytes as they stream through, so a post-commit HeadObject failure (the write itself
+    // having succeeded) can still report an accurate size instead of failing the upload.
+    let bytesUploaded = 0
+    const counter = new PassThrough()
+    counter.on('data', (chunk: Buffer) => {
+      bytesUploaded += chunk.length
+    })
+    // .pipe does not forward a source error to the destination; forward it explicitly so a failed
+    // source read aborts the upload (a genuine failure) rather than silently truncating the object.
+    ;(content as Readable).on('error', (err) => counter.destroy(err))
+    ;(content as Readable).pipe(counter)
     try {
       // Streaming multipart upload so large files are not buffered in memory. 16MB parts keep the
       // 10,000-part S3 ceiling well above common file sizes (~160GB max per object).
@@ -274,7 +301,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
         params: {
           Bucket: this.options.bucket,
           Key: this.keyFor(bucketId, fileName),
-          Body: content as Readable,
+          Body: counter,
           ContentType: 'application/octet-stream'
         },
         queueSize: 4,
@@ -286,8 +313,18 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       throw PersistentStorageS3.mapS3Error(e, fileName)
     }
 
-    const { size, lastModified } = await this.headObject(bucketId, fileName)
-    return { bucketId, name: fileName, size, lastModified }
+    // The upload is committed. Prefer authoritative S3 metadata, but a HEAD failure here must not
+    // turn a successful write into a reported failure — fall back to the streamed byte count.
+    try {
+      const { size, lastModified } = await this.headObject(bucketId, fileName)
+      return { bucketId, name: fileName, size, lastModified }
+    } catch (e: any) {
+      CORE_LOGGER.error(
+        `PersistentStorageS3 uploadFile: post-upload HeadObject failed for ${fileName}; ` +
+          `returning the streamed byte count`
+      )
+      return { bucketId, name: fileName, size: bytesUploaded, lastModified: Date.now() }
+    }
   }
 
   async deleteFile(
@@ -360,10 +397,23 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       's3-secret-access-key': this.options.secretAccessKey,
       // let the (possibly non-root) job process read the FUSE mount
       'allow-other': 'true',
-      // minimal VFS cache for read-only inputs; full cache for writable outputs (atomic-ish writes)
-      'vfs-cache-mode': readOnly ? 'minimal' : 'full'
+      // 'minimal' for both inputs and outputs: read-only and write-only files are streamed straight
+      // to/from S3 (no local cache), so output writes hit the S3 quota live and cannot fill host
+      // disk with never-uploaded data. Only a file opened read+write falls back to the on-disk
+      // cache — the C2D engine caps that per job via `vfs-cache-max-size` (from the disk quota).
+      'vfs-cache-mode': 'minimal',
+      // flush a closed file to S3 promptly (shrinks the window of not-yet-uploaded output)
+      'vfs-write-back': '5s',
+      // evict a cached object this long after last use, to release disk
+      'vfs-cache-max-age': '1h'
     }
     if (this.options.region) options['s3-region'] = this.options.region
+    // Operator fallback cap for the read+write cache when there is no disk reservation to size it
+    // from (e.g. a service with no disk resource). The engine overrides this with the per-job quota
+    // whenever one exists, so the consumer's reservation always wins.
+    if (!readOnly && this.options.vfsCacheMaxSize) {
+      options['vfs-cache-max-size'] = this.options.vfsCacheMaxSize
+    }
 
     return {
       Type: 'volume',

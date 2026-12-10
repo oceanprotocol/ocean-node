@@ -2630,11 +2630,14 @@ export class C2DEngineDocker extends C2DEngine {
    * plugin) gets a Docker volume created from its DriverConfig, labelled so cleanup can find it, and
    * is returned mounting that named volume. `ownerId` is the jobId or serviceId; `tag` must be
    * unique per mount within that owner (e.g. the asset index, or `out`) to avoid name collisions.
+   * `diskQuotaGB` is the owner's disk reservation (GB); when > 0 it caps the volume-plugin VFS
+   * cache for a writable mount (see below).
    */
   private async materializePersistentStorageMount(
     mount: DockerMountObject,
     ownerId: string,
-    tag: string | number
+    tag: string | number,
+    diskQuotaGB = 0
   ): Promise<MountSettings> {
     if (mount.Type !== 'volume' || !mount.VolumeOptions?.DriverConfig) {
       // bind mount (localfs): pass through unchanged
@@ -2647,6 +2650,19 @@ export class C2DEngineDocker extends C2DEngine {
     }
     const volName = `${ownerId}-psvol-${tag}`
     const driver = mount.VolumeOptions.DriverConfig
+    // Bound the volume-plugin (rclone) VFS cache for a WRITABLE mount. Even in vfs-cache-mode
+    // 'minimal' a file opened read+write is buffered to the plugin's cache dir (and 'writes'/'full'
+    // buffer all writes); that cache lives in the plugin container, NOT the job volume, so it is
+    // not counted against the C2D disk quota and could otherwise fill host disk with data that is
+    // never uploaded. Cap it to the owner's disk reservation so rclone evicts already-uploaded data
+    // to stay under it. The per-job quota takes precedence over any operator-configured
+    // `vfsCacheMaxSize` fallback that the backend may have set in the driver options; that fallback
+    // is left in place only when there is no reservation (diskQuotaGB <= 0, e.g. a service with no
+    // disk resource). Read-only inputs are streamed, so their cache is negligible and left as is.
+    const driverOptions: Record<string, string> = { ...(driver.Options ?? {}) }
+    if (!mount.ReadOnly && diskQuotaGB > 0) {
+      driverOptions['vfs-cache-max-size'] = `${diskQuotaGB}G`
+    }
     // The volume name is deterministic, so a re-materialize (service restart without a prior stop,
     // or a job re-entering volume setup) could otherwise reuse a pre-existing volume with STALE
     // driver options (old credentials/endpoint), since `docker volume create` is idempotent on an
@@ -2671,7 +2687,7 @@ export class C2DEngineDocker extends C2DEngine {
       {
         Name: volName,
         Driver: driver.Name,
-        DriverOpts: driver.Options,
+        DriverOpts: driverOptions,
         Labels: { [PS_VOLUME_LABEL]: ownerId }
       },
       false
@@ -3084,7 +3100,8 @@ export class C2DEngineDocker extends C2DEngine {
           const outputMount = await this.materializePersistentStorageMount(
             await ps.getDockerOutputMountObject(job.outputBucketId, job.owner),
             job.jobId,
-            'out'
+            'out',
+            this.getDiskQuota(job)
           )
           CORE_LOGGER.debug(
             `Mounting output bucket ${job.outputBucketId} to folder ${outputMount.Target}`
@@ -3626,7 +3643,11 @@ export class C2DEngineDocker extends C2DEngine {
     })
   }
 
-  private getDiskQuota(job: DBComputeJob): number {
+  // Accepts any job-like with a `resources` list (DBComputeJob and ServiceJob share the shape), so
+  // it can size the persistent-storage VFS cache cap for both compute jobs and on-demand services.
+  private getDiskQuota(job: {
+    resources?: Array<{ id: string; amount: number }>
+  }): number {
     if (!job.resources) return 0
 
     const diskResource = job.resources.find((resource) => resource.id === 'disk')
@@ -5476,7 +5497,12 @@ export class C2DEngineDocker extends C2DEngine {
 
       const outputMounts = await Promise.all(
         (await this.serviceOutputMounts(job)).map((m, idx) =>
-          this.materializePersistentStorageMount(m, serviceId, `out${idx}`)
+          this.materializePersistentStorageMount(
+            m,
+            serviceId,
+            `out${idx}`,
+            this.getDiskQuota(job)
+          )
         )
       )
       const hfPlan = await this.serviceHfPlan(job.containerImage, env, serviceId)
@@ -7371,7 +7397,12 @@ export class C2DEngineDocker extends C2DEngine {
       // 8. Create and start new container
       const outputMounts = await Promise.all(
         (await this.serviceOutputMounts(job)).map((m, idx) =>
-          this.materializePersistentStorageMount(m, serviceId, `out${idx}`)
+          this.materializePersistentStorageMount(
+            m,
+            serviceId,
+            `out${idx}`,
+            this.getDiskQuota(job)
+          )
         )
       )
       const hfPlan = await this.serviceHfPlan(effContainerImage, env, serviceId)

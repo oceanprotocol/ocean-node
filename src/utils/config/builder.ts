@@ -400,14 +400,35 @@ function maskConfigSecrets(value: any, key: string = ''): any {
   return typeof value === 'string' ? redactUrls(value) : value
 }
 
+// Placeholder written in place of a redacted secret in admin config echoes.
+export const HIDDEN_SECRET_PLACEHOLDER = '[*** HIDDEN CONTENT ***]'
+
+const PERSISTENT_STORAGE_SECRET_KEYS = ['secretAccessKey', 'accessKeyId'] as const
+
 // Redact persistent-storage S3 credentials in place. Used by the admin config-read/write
 // endpoints, which echo the config back to the caller and must not leak long-lived secrets
 // (parity with the privateKey redaction). Safe to call on any config shape.
 export function redactPersistentStorageSecrets(config: any): void {
   const options = config?.persistentStorage?.options
   if (options && typeof options === 'object') {
-    if (options.secretAccessKey) options.secretAccessKey = '[*** HIDDEN CONTENT ***]'
-    if (options.accessKeyId) options.accessKeyId = '[*** HIDDEN CONTENT ***]'
+    for (const key of PERSISTENT_STORAGE_SECRET_KEYS) {
+      if (options[key]) options[key] = HIDDEN_SECRET_PLACEHOLDER
+    }
+  }
+}
+
+// Undo an echoed redaction before a config is persisted. pushConfig may receive back a config that
+// a client first read via fetchConfig, where the S3 credentials were masked with
+// HIDDEN_SECRET_PLACEHOLDER — writing that placeholder would clobber the real credential (and the
+// handler would then echo it back masked, hiding the corruption). For each secret still equal to
+// the placeholder, restore the real value from `source` (the current on-disk config). A credential
+// the caller actually changed is not the placeholder, so it passes through unchanged.
+export function restorePersistentStorageSecrets(target: any, source: any): void {
+  const t = target?.persistentStorage?.options
+  const s = source?.persistentStorage?.options
+  if (!t || typeof t !== 'object' || !s || typeof s !== 'object') return
+  for (const key of PERSISTENT_STORAGE_SECRET_KEYS) {
+    if (t[key] === HIDDEN_SECRET_PLACEHOLDER) t[key] = s[key]
   }
 }
 

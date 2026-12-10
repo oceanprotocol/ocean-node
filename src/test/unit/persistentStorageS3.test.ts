@@ -149,6 +149,7 @@ function makeFakeNode(opts?: {
   objectKey?: string
   endpoint?: string
   allowedPrivateUrlRanges?: string[]
+  vfsCacheMaxSize?: string
 }): OceanNode {
   return {
     getConfig: () => ({
@@ -164,14 +165,19 @@ function makeFakeNode(opts?: {
           objectKey: opts?.objectKey,
           accessKeyId: 'ak',
           secretAccessKey: 'sk',
-          forcePathStyle: true
+          forcePathStyle: true,
+          vfsCacheMaxSize: opts?.vfsCacheMaxSize
         }
       }
     })
   } as unknown as OceanNode
 }
 
-function makeBackend(opts?: { allowBucketSharing?: boolean; objectKey?: string }): {
+function makeBackend(opts?: {
+  allowBucketSharing?: boolean
+  objectKey?: string
+  vfsCacheMaxSize?: string
+}): {
   backend: PersistentStorageS3
   registry: MemoryBucketRegistry
   client: MockS3Client
@@ -418,6 +424,8 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
       expect(driver?.Options?.['s3-provider']).to.equal('Other')
       expect(driver?.Options?.['vfs-cache-mode']).to.equal('minimal')
       expect(driver?.Options?.['s3-secret-access-key']).to.equal('sk')
+      // read-only input: no fallback cap is set here (nothing to buffer), the engine leaves it alone
+      expect(driver?.Options?.['vfs-cache-max-size']).to.equal(undefined)
     })
 
     it('getDockerOutputMountObject returns a writable rclone volume mount at /data/outputs', async () => {
@@ -428,9 +436,33 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
       expect(mount.ReadOnly).to.equal(false)
       expect(mount.Target).to.equal('/data/outputs')
       const driver = mount.VolumeOptions?.DriverConfig
-      expect(driver?.Options?.['vfs-cache-mode']).to.equal('full')
+      // minimal streams write-only output straight to S3 (live quota, no host-disk fill); only a
+      // read+write file falls back to the on-disk cache, which the engine caps per job.
+      expect(driver?.Options?.['vfs-cache-mode']).to.equal('minimal')
+      expect(driver?.Options?.['vfs-write-back']).to.equal('5s')
+      expect(driver?.Options?.['vfs-cache-max-age']).to.equal('1h')
+      // no operator vfsCacheMaxSize configured and no per-job quota at build time → unset here
+      expect(driver?.Options?.['vfs-cache-max-size']).to.equal(undefined)
       // Source is left empty for the engine to assign a unique per-job/service volume name
       expect(mount.Source).to.equal('')
+    })
+
+    it('getDockerOutputMountObject applies the operator vfsCacheMaxSize fallback on the writable mount', async () => {
+      const { backend, registry } = makeBackend({ vfsCacheMaxSize: '2G' })
+      const bucketId = await seedBucket(registry)
+      const mount = await backend.getDockerOutputMountObject(bucketId, OWNER)
+      expect(mount.VolumeOptions?.DriverConfig?.Options?.['vfs-cache-max-size']).to.equal(
+        '2G'
+      )
+    })
+
+    it('does not apply vfsCacheMaxSize to a read-only input mount', async () => {
+      const { backend, registry } = makeBackend({ vfsCacheMaxSize: '2G' })
+      const bucketId = await seedBucket(registry)
+      const mount = await backend.getDockerMountObject(bucketId, FILE, OWNER)
+      expect(mount.VolumeOptions?.DriverConfig?.Options?.['vfs-cache-max-size']).to.equal(
+        undefined
+      )
     })
 
     it('getDockerMountObject rejects a file missing in S3 (HEAD 404)', async () => {

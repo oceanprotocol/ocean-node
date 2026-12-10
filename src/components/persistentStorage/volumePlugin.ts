@@ -52,22 +52,45 @@ export interface DockerLikePluginClient {
   listPlugins(): Promise<Array<{ Name: string; Enabled: boolean }>>
 }
 
+/** Reject if `p` has not settled within `ms` (0 disables). Keeps a stalled daemon from hanging. */
+async function withTimeout<T>(p: Promise<T>, ms: number, message: string): Promise<T> {
+  if (!ms || ms <= 0) return p
+  let timer: NodeJS.Timeout
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms)
+  })
+  try {
+    return await Promise.race([p, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * Throw a clear, operator-facing error unless `pluginName` is installed AND enabled on the daemon
- * reachable through `docker`. Used to gate S3 persistent storage at startup.
+ * reachable through `docker`. Used to gate S3 persistent storage at startup. `context` (e.g. the
+ * engine's socket/host) is woven into the failure so a multi-daemon setup names the bad daemon;
+ * `timeoutMs` bounds the `listPlugins` call so a stalled daemon fails fast instead of hanging boot.
  */
 export async function assertVolumePluginAvailable(
   docker: DockerLikePluginClient,
-  pluginName: string
+  pluginName: string,
+  opts: { context?: string; timeoutMs?: number } = {}
 ): Promise<void> {
+  const { context, timeoutMs = 15000 } = opts
+  const where = context ? ` on ${context}` : ''
   let plugins: Array<{ Name: string; Enabled: boolean }>
   try {
-    plugins = await docker.listPlugins()
+    plugins = await withTimeout(
+      docker.listPlugins(),
+      timeoutMs,
+      `timed out after ${timeoutMs}ms`
+    )
   } catch (e: any) {
     throw new Error(
-      `Cannot verify the Docker volume plugin '${pluginName}' required for S3 persistent storage: ` +
-        `the Docker daemon is unreachable (${e?.message ?? e}). Install the plugin and ensure the ` +
-        `node can reach the Docker socket, or disable S3 persistent storage.`
+      `Cannot verify the Docker volume plugin '${pluginName}' required for S3 persistent storage` +
+        `${where}: the Docker daemon is unreachable (${e?.message ?? e}). Install the plugin and ` +
+        `ensure the node can reach the Docker socket, or disable S3 persistent storage.`
     )
   }
   const match = (plugins ?? []).find((p) => pluginNameMatches(p.Name, pluginName))
@@ -79,18 +102,18 @@ export async function assertVolumePluginAvailable(
         ? ` Install it, e.g. '${VOLUME_PLUGIN_INSTALL_HINT}'.`
         : ' Install and enable it on the Docker daemon.'
     throw new Error(
-      `S3 persistent storage requires the Docker volume plugin '${pluginName}', which is not ` +
-        `installed.${hint}`
+      `S3 persistent storage requires the Docker volume plugin '${pluginName}'${where}, which is ` +
+        `not installed.${hint}`
     )
   }
   if (!match.Enabled) {
     throw new Error(
-      `S3 persistent storage requires the Docker volume plugin '${match.Name}', which is installed ` +
-        `but disabled. Enable it with 'docker plugin enable ${match.Name}'.`
+      `S3 persistent storage requires the Docker volume plugin '${match.Name}'${where}, which is ` +
+        `installed but disabled. Enable it with 'docker plugin enable ${match.Name}'.`
     )
   }
   CORE_LOGGER.info(
-    `S3 persistent storage: Docker volume plugin '${match.Name}' is installed and enabled.`
+    `S3 persistent storage: Docker volume plugin '${match.Name}' is installed and enabled${where}.`
   )
 }
 
@@ -105,17 +128,44 @@ function resolveDockerSocketPath(config: OceanNodeConfig): string {
   return '/var/run/docker.sock'
 }
 
+/** A Docker daemon to gate: its live plugin client plus a label for diagnostics. */
+export interface VolumePluginDaemon {
+  docker: DockerLikePluginClient
+  label?: string
+}
+
 /**
  * Startup gate: when S3 persistent storage is enabled, require its Docker volume plugin to be
  * installed+enabled. Throws otherwise (the node then refuses to enable S3 persistent storage).
  * No-op for a disabled or non-S3 persistent-storage configuration.
+ *
+ * Preferred form: pass the live Docker clients of the built C2D engines (`daemons`). Each is then
+ * checked with the exact client it mounts through, so every daemon — unix socket OR TCP/TLS — is
+ * covered without re-deriving its connection here. When no engine clients are available (e.g. the
+ * check runs before engines are built, or C2D is disabled), it falls back to a one-off probe of the
+ * resolved Docker socket.
  */
-export async function checkVolumePluginForConfig(config: OceanNodeConfig): Promise<void> {
+export async function checkVolumePluginForConfig(
+  config: OceanNodeConfig,
+  daemons?: VolumePluginDaemon[]
+): Promise<void> {
   if (!config?.persistentStorage?.enabled || config.persistentStorage.type !== 's3') {
     return
   }
   const pluginName = getConfiguredVolumePlugin(config)
+  const usable = (daemons ?? []).filter((d) => d && d.docker)
+  if (usable.length > 0) {
+    for (const d of usable) {
+      await assertVolumePluginAvailable(d.docker, pluginName, { context: d.label })
+    }
+    return
+  }
+  // Fallback: no live engine clients → one-off probe of the resolved socket. The finite `timeout`
+  // means a stalled daemon surfaces as the unreachable error instead of hanging the node boot.
   const socketPath = resolveDockerSocketPath(config)
-  const docker = new Dockerode({ socketPath }) as unknown as DockerLikePluginClient
-  await assertVolumePluginAvailable(docker, pluginName)
+  const docker = new Dockerode({
+    socketPath,
+    timeout: 10000
+  }) as unknown as DockerLikePluginClient
+  await assertVolumePluginAvailable(docker, pluginName, { context: socketPath })
 }

@@ -29,6 +29,13 @@ export interface PersistentStorageS3Options {
    * storage. Detection is tolerant of the `:tag` suffix and of the alias vs the full image reference.
    */
   volumePlugin?: string
+  /**
+   * Fallback cap for the volume-plugin (rclone) read+write VFS cache on writable compute mounts,
+   * as an rclone size string (e.g. `"2G"`, `"500M"`). Used only when a job/service has no disk
+   * reservation to size the cap from; when a reservation exists the C2D engine overrides this with
+   * that per-job quota. Omitted means no fallback cap (the cache is then bounded only by host disk).
+   */
+  vfsCacheMaxSize?: string
 }
 
 export interface PersistentStorageConfig {

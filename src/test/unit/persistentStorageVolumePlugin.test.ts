@@ -5,6 +5,7 @@ import type { OceanNodeConfig } from '../../@types/OceanNode.js'
 import {
   DEFAULT_VOLUME_PLUGIN,
   assertVolumePluginAvailable,
+  checkVolumePluginForConfig,
   getConfiguredVolumePlugin,
   pluginNameMatches
 } from '../../components/persistentStorage/volumePlugin.js'
@@ -84,24 +85,30 @@ describe('persistent storage volume-plugin gate (unit)', () => {
     })
 
     it('throws when the plugin is not installed', async () => {
+      // Capture the rejection outside the try so a resolved promise cannot be mistaken for the
+      // expected error (an in-try expect.fail would be caught and swallowed below).
+      let caught: any
       try {
         await assertVolumePluginAvailable(okClient([]), 'rclone/docker-volume-rclone')
-        expect.fail('expected a not-installed error')
       } catch (e: any) {
-        expect(e.message).to.contain('not installed')
+        caught = e
       }
+      expect(caught, 'expected a not-installed error').to.be.an('error')
+      expect(caught.message).to.contain('not installed')
     })
 
     it('throws when the plugin is installed but disabled', async () => {
+      let caught: any
       try {
         await assertVolumePluginAvailable(
           okClient([{ Name: 'rclone/docker-volume-rclone:amd64', Enabled: false }]),
           'rclone/docker-volume-rclone'
         )
-        expect.fail('expected a disabled error')
       } catch (e: any) {
-        expect(e.message.toLowerCase()).to.contain('disabled')
+        caught = e
       }
+      expect(caught, 'expected a disabled error').to.be.an('error')
+      expect(caught.message.toLowerCase()).to.contain('disabled')
     })
 
     it('throws a clear error when the Docker daemon is unreachable', async () => {
@@ -110,12 +117,87 @@ describe('persistent storage volume-plugin gate (unit)', () => {
           throw new Error('connect ENOENT /var/run/docker.sock')
         }
       }
+      let caught: any
       try {
         await assertVolumePluginAvailable(failing, 'rclone/docker-volume-rclone')
-        expect.fail('expected an unreachable-daemon error')
       } catch (e: any) {
-        expect(e.message.toLowerCase()).to.contain('unreachable')
+        caught = e
       }
+      expect(caught, 'expected an unreachable-daemon error').to.be.an('error')
+      expect(caught.message.toLowerCase()).to.contain('unreachable')
+    })
+
+    it('times out a stalled listPlugins and reports it as unreachable', async () => {
+      const hanging = {
+        listPlugins: () => new Promise<never>(() => {}) // never settles
+      }
+      let caught: any
+      try {
+        await assertVolumePluginAvailable(hanging, 'rclone/docker-volume-rclone', {
+          timeoutMs: 20
+        })
+      } catch (e: any) {
+        caught = e
+      }
+      expect(caught, 'expected a timeout to surface as unreachable').to.be.an('error')
+      expect(caught.message.toLowerCase()).to.contain('unreachable')
+    })
+
+    it('names the daemon in the failure via context', async () => {
+      let caught: any
+      try {
+        await assertVolumePluginAvailable(okClient([]), 'rclone/docker-volume-rclone', {
+          context: 'docker engine #2'
+        })
+      } catch (e: any) {
+        caught = e
+      }
+      expect(caught.message).to.contain('docker engine #2')
+    })
+  })
+
+  describe('checkVolumePluginForConfig (multi-daemon)', () => {
+    const okClient = (plugins: Array<{ Name: string; Enabled: boolean }>) => ({
+      listPlugins: async () => plugins
+    })
+    const installed = [{ Name: 'rclone/docker-volume-rclone:amd64', Enabled: true }]
+
+    it('is a no-op when persistent storage is disabled or not s3', async () => {
+      const bad = okClient([]) // would throw if ever checked
+      await checkVolumePluginForConfig(
+        {
+          persistentStorage: { enabled: false, type: 's3', options: {} }
+        } as unknown as OceanNodeConfig,
+        [{ docker: bad, label: 'x' }]
+      )
+      await checkVolumePluginForConfig(
+        {
+          persistentStorage: { enabled: true, type: 'localfs', options: {} }
+        } as unknown as OceanNodeConfig,
+        [{ docker: bad, label: 'x' }]
+      )
+    })
+
+    it('resolves when every daemon has the plugin enabled', async () => {
+      await checkVolumePluginForConfig(cfg(), [
+        { docker: okClient(installed), label: 'docker engine #0' },
+        { docker: okClient(installed), label: 'docker engine #1' }
+      ])
+    })
+
+    it('throws naming the first daemon that is missing the plugin', async () => {
+      let caught: any
+      try {
+        await checkVolumePluginForConfig(cfg(), [
+          { docker: okClient(installed), label: 'docker engine #0' },
+          { docker: okClient([]), label: 'docker engine #1' }
+        ])
+      } catch (e: any) {
+        caught = e
+      }
+      expect(caught, 'expected a missing-plugin error').to.be.an('error')
+      expect(caught.message).to.contain('not installed')
+      expect(caught.message).to.contain('docker engine #1')
     })
   })
 })
