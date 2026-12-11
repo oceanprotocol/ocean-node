@@ -191,13 +191,20 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       } catch (e) {
         // The create failed. Remove the (possibly partially tagged) dir first; only if that
         // succeeds drop the reserved row, so a dir we could NOT remove keeps its id reserved and
-        // can never be reused for another bucket (shared quota pool). A lingering empty row for an
-        // unremovable dir is harmless — reconcile skips a missing/failing dir and it never collides.
+        // can never be reused for another bucket (shared quota pool).
         const removed = await fsp
           .rm(dir, { recursive: true, force: true })
           .then(() => true)
           .catch(() => false)
-        if (removed) await this.dbDeleteBucket(bucketId).catch(() => {})
+        if (removed) {
+          await this.dbDeleteBucket(bucketId).catch(() => {})
+        } else {
+          // The dir (and its reserved row) survive but were never capped. QUARANTINE the bucket so a
+          // later upload — which would otherwise see an existing, non-quarantined dir and SKIP quota
+          // verification at the uploadFile preamble — instead re-verifies and refuses the write until
+          // the cap can be applied, rather than writing to an uncapped bucket under enforcement.
+          this.quotaReconcileFailed.add(bucketId)
+        }
         throw e
       }
     } else {
@@ -277,11 +284,16 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         try {
           applied = await this.ensureBucketQuotaAppliedLocked(bucketId)
         } finally {
-          // Remove ONLY a dir THIS call created (never a pre-existing one holding caller data)
-          // when it could not be capped — including if ensureBucketQuotaAppliedLocked throws — so
-          // the next upload does not see a left-behind untagged dir and skip the restore.
-          if (!applied && !existed) {
-            await fsp.rm(targetDir, { recursive: true, force: true }).catch(() => {})
+          if (!applied) {
+            // Could not bring the dir under its cap (including if ensureBucketQuotaAppliedLocked
+            // threw). QUARANTINE the bucket so a later upload re-verifies instead of skipping the
+            // restore on an existing dir — this also covers the case where the cleanup rm below
+            // fails and leaves a recreated-but-uncapped dir behind.
+            this.quotaReconcileFailed.add(bucketId)
+            // Remove ONLY a dir THIS call created (never a pre-existing one holding caller data).
+            if (!existed) {
+              await fsp.rm(targetDir, { recursive: true, force: true }).catch(() => {})
+            }
           }
         }
         if (!applied) {

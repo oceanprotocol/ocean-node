@@ -409,6 +409,12 @@ describe('Should validate PERSISTENT_STORAGE_QUOTA_ENFORCED override', () => {
       envValues.push(override)
     }
     const overrides = buildEnvOverrideConfig(envVars, envValues)
+    // For the no-override case, an env value inherited from the test process would override the
+    // config and make the assertion read that instead of the configured value. setupEnvironment
+    // only manages the variables it is given, so clear this one explicitly and restore it after.
+    const qeName = ENVIRONMENT_VARIABLES.PERSISTENT_STORAGE_QUOTA_ENFORCED.name
+    const savedQe = override === undefined ? process.env[qeName] : undefined
+    if (override === undefined) delete process.env[qeName]
     try {
       await setupEnvironment(TEST_ENV_CONFIG_PATH, overrides)
       const cfg = await getConfiguration(true)
@@ -416,6 +422,7 @@ describe('Should validate PERSISTENT_STORAGE_QUOTA_ENFORCED override', () => {
         ?.quotaEnforced
     } finally {
       await tearDownEnvironment(overrides)
+      if (override === undefined && savedQe !== undefined) process.env[qeName] = savedQe
     }
   }
 

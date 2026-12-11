@@ -546,6 +546,12 @@ describe('Persistent storage — quota reservation + enforcement', () => {
     expect(err, 'upload must be refused').to.be.instanceOf(Error)
     // the recreated dir is removed again so the next upload retries instead of writing uncapped
     expect(fs.existsSync(dir), 'recreated dir removed for retry').to.equal(false)
+    // and the bucket is quarantined, so even if cleanup had left the dir behind the next upload
+    // would re-verify the cap (not skip it on an existing-but-uncapped dir) under enforcement
+    expect(
+      qBackend.getQuarantinedBuckets(),
+      'quarantined after a failed restore'
+    ).to.include(bid)
   })
 
   it('enforced: concurrent uploads to a missing-dir bucket serialize, all refuse, leave no dir', async () => {
