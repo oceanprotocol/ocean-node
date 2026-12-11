@@ -285,6 +285,11 @@ export const PersistentStorageConfigSchema = z
       .default([]),
     // Unless true, bucket accessLists are ignored and only the bucket owner can use it.
     allowBucketSharing: booleanFromString.optional().default(false),
+    // When true, the node refuses to start unless kernel project quotas are available on the
+    // localfs folder. Default false (warn + fall back to soft du accounting).
+    quotaEnforced: booleanFromString.optional().default(false),
+    // Node-defined per-bucket disk quota (bytes) applied to every bucket. 0 = no quota.
+    maxBucketSizeBytes: z.coerce.number().int().nonnegative().optional().default(0),
     options: z.any().optional()
   })
   .superRefine((data, ctx) => {

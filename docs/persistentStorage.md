@@ -38,12 +38,15 @@ Persistent Storage uses two stores:
 
 1. **Bucket registry (node database)**
 
-- Table or index: `buckets` (id = `bucketId`)
+- Table or index: `buckets` (id = `bucketId`). Backed identically on **SQLite, PostgreSQL and Elasticsearch** (the shared SQL registry serves the first two; an Elasticsearch index serves the third). Older databases are migrated in place (new columns added idempotently).
 - Fields:
   - `bucketId` (primary key)
   - `owner` (address, stored as a string)
   - `accessListJson` (JSON-encoded access list array)
   - `createdAt` (unix timestamp)
+  - `label` (optional human-readable name)
+  - `maxSizeBytes` (the node-defined per-bucket disk quota applied to this bucket, in bytes; node-set, not caller-set in this phase)
+  - `projectId` (XFS/ext4 project id tagged on the bucket subtree, so quotas can be reconciled at startup)
 
 2. **Backend data**
 
@@ -61,9 +64,9 @@ Every bucket has a single **owner** address, stored in the bucket registry.
 - When a bucket is created, the node sets:
   - `owner = consumerAddress` (normalized via `ethers.getAddress`)
 
-### Bucket access list
+### Bucket access lists (read vs write)
 
-Each bucket stores an **AccessList[]** (per-chain list(s) of access list contract addresses):
+Each bucket stores **two** access lists (each a per-chain list of access-list contract addresses):
 
 ```ts
 export interface AccessList {
@@ -71,7 +74,12 @@ export interface AccessList {
 }
 ```
 
-This access list is used to decide whether a given `consumerAddress` is allowed to interact with a bucket.
+- **`accessLists`** — the **read/use** list. A member may read the bucket (list/download/checksum) and mount it **read-only** (`mode: "ro"`), and may use its files as compute inputs.
+- **`writeAccessLists`** — the **write** list. A member may additionally **upload/delete** and mount the bucket **read-write** (`mode: "rw"`), including as an `outputBucketId`. **Write implies read.**
+
+The **owner** always has full read + write access. A consumer on the read list only is **denied** a write/`rw` request (HTTP 403 / `PersistentStorageAccessDeniedError`). Both lists are set at bucket-create time and require [bucket sharing](#bucket-sharing-toggle) to be enabled; when sharing is off, only the owner can access the bucket at all.
+
+> **Upgrade note (read/write split).** Before this split a bucket had a **single** access list that governed read *and* write, so any shared member could upload, delete, or use the bucket as an `outputBucketId`. The write list is new, and buckets created by an older node upgrade with an **empty `writeAccessLists`** — so after upgrade **only the owner can write** to a pre-existing bucket. Previously-shared members will get **403** on upload/delete/output (and `serviceExtend`/`serviceRestart` for their running services that write to such a bucket will fail). Access lists are **fixed at bucket-create time** — the update command only changes the `label`, so there is no way to add writers to an existing bucket. To restore write sharing the owner must **create a new bucket** (with the intended members on its `writeAccessLists`), **copy** the existing files into it, and **repoint** workloads at the new `bucketId`. Note the file API exposes only flat, **top-level regular files** (a `fileName` can never contain `/`), so if an `rw` workload created nested directories in the old bucket, copy at the **host-directory** level to preserve them — an API-driven copy would miss the nested content. Services that mounted the old bucket must be **stopped and started again** with the new id (a service's `buckets` are fixed at `serviceStart` and cannot be changed by `serviceRestart`). This tightening is intentional (read-only sharing must not imply write); it only affects deployments that had sharing enabled with non-owner writers.
 
 ### Bucket sharing toggle
 
@@ -92,7 +100,7 @@ Access checks happen at two levels:
 1. **Backend enforcement** (required)
 
 - Backend operations `listFiles`, `uploadFile`, `deleteFile`, and `getFileObject` all require `consumerAddress`.
-- The base class helper `assertConsumerAllowedForBucket(consumerAddress, bucketId)` loads the bucket ACL and throws `PersistentStorageAccessDeniedError` if the consumer is not allowed.
+- The base class helper `assertConsumerAllowedForBucket(consumerAddress, bucketId, mode)` loads the bucket ACLs and throws `PersistentStorageAccessDeniedError` if the consumer is not allowed in the requested `mode`. Read paths pass `'ro'` (read list or write list); write paths — `uploadFile`, `deleteFile`, the output mount, and a `getDockerBucketMountObject` called with `mode: 'rw'` — pass `'rw'` and require **write-list** membership.
 
 2. **Handler enforcement** (command-specific)
 
@@ -113,7 +121,13 @@ Access checks happen at two levels:
 ### Supported today
 
 - **Create bucket**
-  - Creates a bucket id (UUID), persists it in the `buckets` index with `owner` and `accessListJson`, and creates a local directory (localfs).
+  - Creates a bucket id (UUID), persists it in the `buckets` index with `owner` and `accessListJson`, and creates a local directory (localfs). The node applies its configured [per-bucket disk quota](#per-bucket-disk-quotas) automatically.
+
+- **Update bucket**
+  - Owner-gated change of a bucket's `label`.
+
+- **Mount whole buckets into compute/services**
+  - Declare `buckets: [{ bucketId, mode }]` on compute/service start — see [Mounting whole buckets](#mounting-whole-buckets-into-compute-jobs-and-services).
 
 - **List buckets (by owner)**
   - Returns buckets from the registry filtered by `owner` (mandatory arg).
@@ -156,6 +170,8 @@ Key fields:
 - `type`: `"localfs"` or `"s3"`
 - `accessLists`: AccessList[] — node-level allow list to create buckets
 - `allowBucketSharing`: boolean, default `false` — whether bucket access lists are honoured (see [Bucket sharing toggle](#bucket-sharing-toggle)). Env override: `PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING`
+- `quotaEnforced`: boolean, default `false` — if `true`, the node refuses to start unless kernel per-bucket disk quotas are available (localfs only). Env override: `PERSISTENT_STORAGE_QUOTA_ENFORCED`. See [Per-bucket disk quotas](#per-bucket-disk-quotas).
+- `maxBucketSizeBytes`: number (bytes), default `0` (no quota) — the node-defined disk quota applied to every bucket. Env override: `PERSISTENT_STORAGE_MAX_BUCKET_SIZE`.
 - `options`:
   - localfs: `{ "folder": "/path/to/storage" }`
   - s3: `{ endpoint, objectKey, accessKeyId, secretAccessKey, ... }` (future)
@@ -252,8 +268,174 @@ Because results are regular bucket files, they can feed the next compute job wit
 
 ---
 
+## Mounting whole buckets into compute jobs and services
+
+Beyond the single-file `nodePersistentStorage` dataset input and the single `outputBucketId`, a caller can explicitly declare **whole buckets** to bind-mount into a compute job **or** an on-demand service, each in read-only or read-write mode:
+
+```json
+{
+  "command": "freeStartCompute",
+  "...": "...",
+  "buckets": [
+    { "bucketId": "a4ad237d-dfd8-404c-a5d6-b8fc3a1f66d3", "mode": "ro" },
+    { "bucketId": "6ce52db0-e35b-428f-abab-79d6aecf27c3", "mode": "rw" }
+  ]
+}
+```
+
+- `mode` is `"ro"` (default when omitted) or `"rw"`.
+- The same `buckets` field is accepted on `freeStartCompute`, `startCompute` (paid) and `serviceStart`. For services this is also the only way to attach **input** buckets. A service's `buckets` are **fixed at `serviceStart`: `serviceRestart` cannot add, remove, or change them** (it has no `buckets` parameter) — the set is carried over to the new container unchanged. To change them, stop the service and start a new one.
+
+### The mount path is server-derived (security)
+
+The mount target is **never caller-supplied**. Each bucket is always mounted at:
+
+```
+/data/persistentStorage/<bucketId>/
+```
+
+Deriving the path from the `bucketId` (and pinning it under the already-reserved `/data/persistentStorage/` subtree) removes the entire path-traversal / reserved-path-clobbering attack surface a caller-chosen mount path would create. Distinct bucket ids map to distinct, non-nested targets. The only residual check is that the `bucketId` is a plain, path-safe id (enforced as UUIDv4).
+
+### Validation (before payment)
+
+`buckets[]` is validated **before escrow is claimed**, so a bad bucket never burns the caller's payment. Each entry must:
+
+- have a path-safe `bucketId` and a `mode` of `ro`/`rw` → otherwise **400** (`mode` defaults to `ro` when omitted);
+- if **any** entry is `rw`, the node must have kernel quota support available **and** a positive `PERSISTENT_STORAGE_MAX_BUCKET_SIZE` → otherwise the whole request is **400**. This is checked **before** the per-bucket ACL/existence checks below, so on a node that cannot hard-cap buckets an `rw` request fails `400` regardless of the bucket's ACL or whether it exists;
+- pass the bucket ACL for the consumer at the requested mode → otherwise **403**: an `ro` mount needs read (or write) access, an `rw` mount needs **write** access (owner, or on the bucket's `writeAccessLists`). A read-only member asking for `rw` is rejected here, before payment. Once the checks above pass, a well-formed `bucketId` that does **not** exist also returns **403** (not 404/400) — existence is checked at the ACL step and a missing bucket is reported as access-denied so the API does not reveal which bucket ids exist.
+
+Additionally the list must have **no duplicate `bucketId`**, must **not** repeat the `outputBucketId` (a bucket may be mounted at most once — the output bucket is already mounted at `/data/outputs`), and must contain at most **8** entries (`MAX_BUCKET_MOUNTS`, a mount-flooding guard) → otherwise **400**.
+
+### Ordering and dedup with per-file inputs
+
+Whole-bucket mounts are processed **before** per-file `nodePersistentStorage` dataset mounts. If a per-file input references a bucket that is already whole-mounted, its per-file mount is **silently skipped** (not an error): the file is already present at the same conventional path `/data/persistentStorage/<bucketId>/<fileName>` inside the whole-bucket mount, so an algorithm reading that path sees no difference.
+
+### Results semantics
+
+Archive-and-return semantics apply **only** to the default output directory, and only when there is no output bucket. Without an `outputBucketId`, `/data/outputs` is archived into `outputs.zip` and recorded as the job's `output` result entry. With an `outputBucketId`, that bucket is bind-mounted at `/data/outputs` and is **not** archived and carries **no** `output` result entry — its files land directly in the bucket and are retrieved through the persistent-storage list/get APIs (see [Using a bucket for compute-job outputs](#using-a-bucket-for-compute-job-outputs)). A `rw` bucket mounted elsewhere via `buckets[]` is likewise **not** zipped or returned — its writes also land directly in the bucket, which *is* the persistence. Writes into any bucket mount are billed against the **bucket's own quota**, not the job's priced ephemeral disk.
+
+---
+
+## Per-bucket disk quotas
+
+A read-write bucket mount lets a workload write unbounded data into the bucket, which could fill the host disk. To bound this, each bucket can carry a **kernel-enforced hard disk quota** implemented with **XFS/ext4 project quotas** — a hard block limit attached to the bucket's inode subtree. Because the limit is on the subtree (not the mount), it survives the Docker bind mount and charges any writer (the node's own upload API **and** a container writing through an `rw` mount) with `EDQUOT` at the syscall.
+
+### How the quota is set
+
+In this phase the quota is **node-defined, not caller-settable**: the operator sets a single value, `PERSISTENT_STORAGE_MAX_BUCKET_SIZE` (bytes), and the node applies it to **every** bucket at creation. There is no `maxSizeBytes` field on the bucket create/update commands — a bucket owner cannot request or change the quota.
+
+- The node writes the applied quota + a derived project id onto the bucket's DB row, and **reconciles** every bucket at startup: a moved `folder`, a reset filesystem, or an operator changing `PERSISTENT_STORAGE_MAX_BUCKET_SIZE` re-applies the current node value to all buckets.
+- `PERSISTENT_STORAGE_MAX_BUCKET_SIZE = 0` (or unset) ⇒ no quota is applied. Setting it back to `0` after buckets were already capped and restarting **lifts** the previously applied kernel limit on every bucket during the startup reconcile (it is not left stuck at the old cap). This clearing runs only unenforced — `PERSISTENT_STORAGE_QUOTA_ENFORCED=true` with a `0` limit is a fatal misconfiguration at startup.
+- A write that exceeds the quota returns **HTTP 507** (Insufficient Storage) on the upload API, and fails with `EDQUOT` for a container writing through an `rw` mount.
+
+> A future phase may expose a per-bucket, owner-settable quota (raise/lower). The DB schema already carries the per-bucket value to make that change additive.
+
+### Startup behavior (`PERSISTENT_STORAGE_QUOTA_ENFORCED`)
+
+At startup the node **probes** the localfs folder for project-quota support (it tries to set a project id + limit on a temp subdir and classifies the result — it does not parse `/proc/mounts`). Then:
+
+| `PERSISTENT_STORAGE_QUOTA_ENFORCED` | quotas available | behavior |
+| --- | --- | --- |
+| `true`  | yes | hard quotas applied + existing buckets reconciled from the DB |
+| `true`  | **no** | **fatal log + the node exits** (refuses to start) |
+| `false` | yes | hard quotas applied (best-effort upgrade) |
+| `false` | no  | warn once, continue with soft `du` accounting; `ro` whole-bucket mounts stay available, `rw` whole-bucket mounts are **refused** (they cannot be hard-capped) |
+
+Only the `localfs` backend supports quotas; for other backends `quotaEnforced: true` logs that it is not applicable instead of crashing.
+
+### Configuring XFS/ext4 project quotas
+
+Applying a project quota needs two things the node cannot do by itself inside a container: the filesystem must be **mounted with project-quota support** (a host, root, mount-time action), and the process applying the limit needs **`CAP_SYS_ADMIN`**. This node ships the quota tooling (`xfs_quota`, `setquota`, `chattr`) in its image and grants those binaries file capabilities, so the unprivileged `node` user can invoke them **when the container is run with `cap_add: [SYS_ADMIN]`** (privilege Model 2 — "no additional builds"; one image, no sidecar).
+
+> **Security note.** `CAP_SYS_ADMIN` is broad (≈ root). Where C2D/localfs runs, the node already holds the Docker socket (docker group ≈ host root), so the marginal increase there is small; on a socket-less node it is a real escalation. Enable quotas only on nodes that need them.
+
+#### Hardening against quota tampering (seccomp guard)
+
+A project quota binds the inode subtree, but a workload with an `rw` bucket mount **owns** the files it writes there, and the kernel lets a file's owner reassign its project id (`ioctl` `FS_IOC_FSSETXATTR`) — so a hostile algorithm could re-tag its files to project `0` (unaccounted → escape its own cap) or to another bucket's id (ids are sequential from `100000` → fill another tenant's quota). `CapDrop: [ALL]` does **not** stop this (the ioctl is owner-gated, not capability-gated).
+
+Set **`C2D_BUCKET_SECCOMP_GUARD=true`** to attach a seccomp profile that denies the project-id / inode-flag ioctls (`FS_IOC_FSSETXATTR`, `FS_IOC_SETFLAGS`), closing the escape on both XFS and ext4 (and also the `+i`-immutable trick a root service could use to break the node's own re-tagging). The profile is attached **only to containers that actually mount a writable bucket** — a job with an `rw` `buckets[]` entry or an `outputBucketId` (mounted `rw` at `/data/outputs`); a job with no writable bucket mount owns no file on a quota tree, so the guard would be pointless and is not applied. This profile **replaces** Docker's default seccomp profile, so point **`C2D_SECCOMP_BASE_PROFILE_PATH`** at Docker's default profile (e.g. the host's `/etc/docker/seccomp.json`, or the upstream moby `default.json`) and the guard layers its deny rules on top; if omitted it falls back to an allow-all base that keeps only the deny rules (the containers still run with `CapDrop: [ALL]` + `no-new-privileges`). The guard is **off by default** — enable it on nodes that offer `rw` bucket mounts to untrusted workloads.
+>
+> Note that if a compute environment's advanced configuration already supplies its own `seccomp=` security option, the node does **not** add the bucket-quota guard on top (a container takes a single seccomp profile — the operator's is assumed to already be hardened). Operators who set a custom `seccomp=` on such an environment must include the project-id / inode-flag `ioctl` denials (`FS_IOC_FSSETXATTR`, `FS_IOC_SETFLAGS`, `FS_IOC32_SETFLAGS`) in that profile themselves.
+
+> A workload can also plant a symlink, an immutable file, or a very large number of files in its own `rw` bucket, which makes the node's `chattr -R` (re)tagging fail or time out. Such a bucket is **quarantined** at startup rather than aborting the node: the node still boots and serves every other bucket. **Under `PERSISTENT_STORAGE_QUOTA_ENFORCED=true`** the quarantine covers **node-mediated writes and newly-established mounts**: the upload API re-verifies the cap on each attempt and **refuses** the write until the bucket can be capped again, and a new `rw` bucket mount is likewise refused. That keeps one tenant from bricking an enforced node's startup without dropping the hard-cap guarantee for every write the node still gates. It does **not** retroactively cap a *live* mount that predates the quarantine — e.g. a service container resumed across the same restart that quarantined the bucket keeps writing through its existing `rw` bind until it stops (a kernel project tag cannot be forced onto an already-running mount). When enforcement is **off** the node is best-effort: a reconcile failure was never fatal in that mode, and uploads to such a bucket **bypass the quarantine recheck entirely and proceed unverified and uncapped** (the upload API does not `du`-measure them), exactly as for any bucket on a node without quota support.
+
+#### XFS
+
+XFS has project quotas built in.
+
+1. Mount the filesystem that holds the persistent-storage folder with the `pquota` option (in `/etc/fstab`):
+
+   ```
+   /dev/sdb1  /srv/ocean-storage  xfs  defaults,pquota  0 0
+   ```
+
+   (Remount / reboot so it takes effect; `pquota` must be set at mount time — it cannot be enabled on an already-mounted XFS.)
+
+2. Run the node container with the capability and the storage bind-mounted. Make sure the mounted
+   directory is **writable by the container's runtime user** (`node`) — the entrypoint drops to
+   `node` and the node creates `buckets/` under `folder` at startup, so a freshly mounted
+   root-owned `0755` directory fails with `EACCES` before the quota probe even runs. Grant access
+   on the host before start, e.g. `chown -R <node-uid>:<node-gid> /srv/ocean-storage` (the image's
+   `node` uid/gid), or mount a directory the runtime user already owns.
+
+   ```yaml
+   services:
+     ocean-node:
+       cap_add: [SYS_ADMIN]
+       volumes:
+         - /srv/ocean-storage:/srv/ocean-storage
+       environment:
+         PERSISTENT_STORAGE: '{"enabled":true,"type":"localfs","options":{"folder":"/srv/ocean-storage"}}'
+         PERSISTENT_STORAGE_QUOTA_ENFORCED: "true"
+         PERSISTENT_STORAGE_MAX_BUCKET_SIZE: "107374182400"
+   ```
+
+   Mount the storage at the **same path inside the container as on the host** (here
+   `/srv/ocean-storage` on both sides) and point `folder` at it. For C2D the node reaches the host
+   Docker daemon over its socket, and a bucket bind mount's source is the node's own
+   `folder/buckets/<bucketId>` path, which the daemon resolves **on the host**. If the container
+   path differs from the host path, that source does not exist on the host and the workload bucket
+   mount fails even though the quota probe passed.
+
+The node assigns a project id per bucket and runs `xfs_quota -x -c 'project -s -p <dir> <projid>'` then `xfs_quota -x -c 'limit -p bhard=<bytes> <projid>'`.
+
+#### ext4
+
+ext4 needs the `project` quota feature enabled on the filesystem first.
+
+1. Enable the feature and the quota, on an **unmounted** filesystem:
+
+   ```bash
+   tune2fs -O project /dev/sdb1
+   tune2fs -Q prjquota /dev/sdb1
+   # (on older e2fsprogs: quotacheck -cvRP /dev/sdb1)
+   ```
+
+2. Mount with project quota (in `/etc/fstab`):
+
+   ```
+   /dev/sdb1  /srv/ocean-storage  ext4  defaults,prjquota  0 0
+   ```
+
+3. Run the container exactly as in the XFS example above.
+
+The node tags the subtree (recursively, so pre-existing files are covered too) with `chattr -R -p <projid> +P <dir>` and sets the limit with `setquota -P <projid> 0 <hardKB> 0 0 <filesystem>`.
+
+#### Verifying / falling back
+
+Start the node and check the log: `Persistent-storage disk quotas available (fs=…)` means quotas are active; a warning (or, under `PERSISTENT_STORAGE_QUOTA_ENFORCED=true`, a fatal exit) means the probe failed — re-check the mount options and `cap_add`. Without quotas the node still runs (unless enforcement is on) using soft `du` accounting, which is best-effort and not a hard cap.
+
+---
+
+## Symlink safety
+
+Bucket files are opened with `O_NOFOLLOW` and existence is checked with `lstat` (never a following `stat`). A symlink planted in a bucket directory — e.g. by a workload that has a read-write mount — is therefore treated as "not a regular file": it is never listed, never downloaded, never checksummed, and an upload can never write *through* it to an arbitrary host path. `fileName` may never contain a path separator, so the only attacker-controlled path component is the leaf, which this guard fully covers.
+
+---
+
 ## Limitations and notes
 
 - The bucket registry lives in the node database. Nodes that share one PostgreSQL or Elasticsearch share the registry; nodes with separate databases have independent registries.
 - `listBuckets(owner)` requires `owner` and only returns buckets that were created with that owner recorded.
-- Filenames in `localfs` are constrained (no path separators) to avoid path traversal.
+- Filenames in `localfs` are constrained (no path separators) to avoid path traversal, and are opened with `O_NOFOLLOW` so a planted symlink is never followed (see [Symlink safety](#symlink-safety)).
+- Per-bucket quotas require a quota-capable host (XFS/ext4 project quotas + `CAP_SYS_ADMIN`). Without one the node falls back to soft accounting unless `PERSISTENT_STORAGE_QUOTA_ENFORCED=true`, which makes it refuse to start.

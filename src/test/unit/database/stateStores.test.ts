@@ -175,39 +175,52 @@ describe('SQL bucket registry', () => {
   afterEach(() => db.close())
 
   it('creates a bucket and reads it back', async () => {
-    await buckets.upsertBucket('b1', OWNER, '[]', 100, null)
+    await buckets.upsertBucket('b1', OWNER, '[]', null, 100, null)
     expect(await buckets.getBucket('b1')).to.deep.equal({
       bucketId: 'b1',
       owner: OWNER,
       accessListJson: '[]',
+      writeAccessListJson: null,
       createdAt: 100,
-      label: null
+      label: null,
+      maxSizeBytes: null,
+      projectId: null
     })
     expect(await buckets.getBucket('none')).to.equal(null)
   })
 
   it('a second create changes the access list only', async () => {
-    await buckets.upsertBucket('b1', OWNER, '[]', 100, 'first')
-    await buckets.upsertBucket('b1', OTHER_OWNER, '[{"8996":["0x1"]}]', 200, 'second')
+    await buckets.upsertBucket('b1', OWNER, '[]', null, 100, 'first')
+    await buckets.upsertBucket(
+      'b1',
+      OTHER_OWNER,
+      '[{"8996":["0x1"]}]',
+      null,
+      200,
+      'second'
+    )
     expect(await buckets.getBucket('b1')).to.deep.equal({
       bucketId: 'b1',
       owner: OWNER,
       accessListJson: '[{"8996":["0x1"]}]',
+      writeAccessListJson: null,
       createdAt: 100,
-      label: 'first'
+      label: 'first',
+      maxSizeBytes: null,
+      projectId: null
     })
   })
 
   it('lists the buckets of an owner, oldest first', async () => {
-    await buckets.upsertBucket('new', OWNER, '[]', 200, null)
-    await buckets.upsertBucket('old', OWNER, '[]', 100, null)
-    await buckets.upsertBucket('other', OTHER_OWNER, '[]', 150, null)
+    await buckets.upsertBucket('new', OWNER, '[]', null, 200, null)
+    await buckets.upsertBucket('old', OWNER, '[]', null, 100, null)
+    await buckets.upsertBucket('other', OTHER_OWNER, '[]', null, 150, null)
     const ids = (await buckets.listBucketsByOwner(OWNER)).map((b) => b.bucketId)
     expect(ids).to.deep.equal(['old', 'new'])
   })
 
   it('changes the label for the owner only, and deletes a bucket', async () => {
-    await buckets.upsertBucket('b1', OWNER, '[]', 100, null)
+    await buckets.upsertBucket('b1', OWNER, '[]', null, 100, null)
     expect(await buckets.updateBucketLabel('b1', OTHER_OWNER, 'x')).to.equal(false)
     expect(await buckets.updateBucketLabel('b1', OWNER, 'mine')).to.equal(true)
     expect((await buckets.getBucket('b1')).label).to.equal('mine')

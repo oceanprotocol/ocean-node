@@ -341,6 +341,12 @@ missing or wrong manifest only changes what that service's own progress report s
 generically probed service that became `ready` with its download unfinished is sampled the same
 way from then on.
 
+## Mounting persistent-storage buckets
+
+A service can declare whole persistent-storage buckets to bind-mount with `buckets: [{ bucketId, mode }]` (`mode` is `"ro"` default or `"rw"`). Each is mounted at the server-derived path `/data/persistentStorage/<bucketId>/`, validated (identity + ACL) before escrow, and capped at 8. This is also the only way a service gets **input** buckets (read-only).
+
+**Buckets are fixed at `serviceStart` and cannot be changed by `serviceRestart`.** `serviceRestart` has no `buckets` parameter; the set declared at start is carried over to the new container unchanged (you cannot add, remove, or change the mode of a bucket on restart). To change the mounted buckets, stop the service and start a new one. Writes to an `rw` bucket are billed against the bucket's own quota, not the service's disk, and are not part of the service's output archive. See [persistent storage → mounting whole buckets](persistentStorage.md#mounting-whole-buckets-into-compute-jobs-and-services).
+
 ## Service outputs
 
 A service writes its results to `/data/outputs`. With an `outputBucketId` that folder is the

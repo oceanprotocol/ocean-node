@@ -138,18 +138,41 @@ type VolumeCache = {
 }
 const daemonVolumeCaches = new Map<string, VolumeCache>()
 
+// Container mount target prefix for user-declared whole-bucket mounts (buckets[]): a bucket
+// is mounted at `<prefix><bucketId>`. Writes there hit the BUCKET's own kernel quota, not the
+// job's priced disk, so they are excluded from service disk accounting (same rationale as the
+// output bucket at SERVICE_OUTPUTS_PATH).
+export const PERSISTENT_STORAGE_MOUNT_PREFIX = '/data/persistentStorage/'
+
+// Destinations of the buckets a job actually declared (`<prefix><bucketId>`), for the
+// accounting exclusion below.
+export function bucketMountDestinations(buckets?: { bucketId: string }[]): Set<string> {
+  return new Set((buckets ?? []).map((b) => PERSISTENT_STORAGE_MOUNT_PREFIX + b.bucketId))
+}
+
 // SizeRw excludes every mount. Only writable disk-backed mounts belong in the extra
 // charge: buckets have their own billing, RO model caches are shared, and tmpfs is RAM.
 export function serviceDiskMounts(
   mounts: Dockerode.ContainerInspectInfo['Mounts'],
-  outputBucketId?: string
+  outputBucketId?: string,
+  bucketDestinations?: ReadonlySet<string>
 ): ServiceMount[] {
   return mounts.filter(
     (mount) =>
       mount.RW &&
       !mount.Mode?.split(',').includes('ro') &&
       (mount.Type === 'bind' || mount.Type === 'volume') &&
-      !(outputBucketId && mount.Destination === SERVICE_OUTPUTS_PATH)
+      !(outputBucketId && mount.Destination === SERVICE_OUTPUTS_PATH) &&
+      // user bucket mounts: billed against the bucket quota, not the job disk. Exclude ONLY the
+      // EXACT destinations of the buckets this job declared — not every path under the prefix —
+      // so an image that declares e.g. `VOLUME /data/persistentStorage/cache` (a destination no
+      // bucket claims) cannot escape disk accounting. A bucketId is an unguessable UUID, so an
+      // image cannot collide with a real bucket's destination.
+      !(
+        bucketDestinations &&
+        mount.Destination &&
+        bucketDestinations.has(mount.Destination)
+      )
   )
 }
 
@@ -305,7 +328,11 @@ export async function measureServiceLocalDiskUsage(
   // whole sample: one unreadable path must not switch enforcement off for good.
   let bytes = details.SizeRw
   const unmeasured: string[] = []
-  const mounts = serviceDiskMounts(details.Mounts ?? [], job.outputBucketId)
+  const mounts = serviceDiskMounts(
+    details.Mounts ?? [],
+    job.outputBucketId,
+    bucketMountDestinations(job.buckets)
+  )
 
   const volumes = [
     ...new Map(

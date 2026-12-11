@@ -57,6 +57,14 @@ constraints, availability gating, and the fee structure.
   short timeout (`buildTimeoutSeconds`, default `300`, capped at the job's own duration) rather
   than the full `maxJobDuration`. For paid jobs, image build time still counts toward billable
   duration.
+- **Persistent-storage bucket mounts**: a job can declare `buckets: [{ bucketId, mode }]` on
+  `startCompute` / `freeStartCompute` to bind-mount whole persistent-storage buckets (read-only
+  or read-write) at `/data/persistentStorage/<bucketId>/`, plus `outputBucketId` for results at
+  `/data/outputs`. Writes to a bucket count against the bucket's own disk quota, independent of
+  the job's priced `disk` — but that is a hard cap only when a positive per-bucket quota is
+  configured **and** kernel enforcement is available; otherwise writes are not hard-capped (which
+  is why `rw` mounts are refused unless an enforced quota exists). See
+  [persistent storage](persistentStorage.md#mounting-whole-buckets-into-compute-jobs-and-services).
 
 ---
 

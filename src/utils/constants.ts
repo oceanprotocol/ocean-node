@@ -208,6 +208,10 @@ export const TOKEN_INELIGIBLE_COMMANDS: string[] = [
 export const MAX_TOKEN_AUDIENCE_ENTRIES = 16
 export const MAX_TOKEN_SCOPE_ENTRIES = 32
 
+// Max whole-bucket mounts a single compute job / service may declare in `buckets[]`
+// (flooding / mount-count DoS guard). See validateBucketMounts.
+export const MAX_BUCKET_MOUNTS = 8
+
 // Maintenance (drain) mode. When enabled, the node refuses NEW commitment (compute/service
 // starts, initialize, extend) but keeps serving already-committed work. The flag persists in
 // the config DB under this key and is cached in memory on the OceanNode singleton.
@@ -746,6 +750,19 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
     value: process.env.ALLOWED_DOCKER_REGISTRIES,
     required: false
   },
+  C2D_BUCKET_SECCOMP_GUARD: {
+    // When true, compute/service containers get a seccomp profile denying the project-id/flag
+    // ioctls, so an rw-bucket workload cannot escape or forge its per-bucket kernel disk quota.
+    name: 'C2D_BUCKET_SECCOMP_GUARD',
+    value: process.env.C2D_BUCKET_SECCOMP_GUARD,
+    required: false
+  },
+  C2D_SECCOMP_BASE_PROFILE_PATH: {
+    // Optional base seccomp profile (ideally Docker's default) the guard layers deny rules onto.
+    name: 'C2D_SECCOMP_BASE_PROFILE_PATH',
+    value: process.env.C2D_SECCOMP_BASE_PROFILE_PATH,
+    required: false
+  },
   ALLOWED_DOCKER_REGISTRY_REALMS: {
     // ON-18: opt-in extra token-realm hosts trusted to receive registry credentials (JSON
     // array). Separate from ALLOWED_DOCKER_REGISTRIES so trusting a realm never enables the
@@ -964,6 +981,16 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
   PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING: {
     name: 'PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING',
     value: process.env.PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING,
+    required: false
+  },
+  PERSISTENT_STORAGE_QUOTA_ENFORCED: {
+    name: 'PERSISTENT_STORAGE_QUOTA_ENFORCED',
+    value: process.env.PERSISTENT_STORAGE_QUOTA_ENFORCED,
+    required: false
+  },
+  PERSISTENT_STORAGE_MAX_BUCKET_SIZE: {
+    name: 'PERSISTENT_STORAGE_MAX_BUCKET_SIZE',
+    value: process.env.PERSISTENT_STORAGE_MAX_BUCKET_SIZE,
     required: false
   },
   C2D_DOWNLOAD_TIMEOUT: {

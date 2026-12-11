@@ -27,6 +27,12 @@ import { fileURLToPath } from 'url'
 import cors from 'cors'
 import { scheduleCronJobs } from './utils/cronjobs/scheduleCronJobs.js'
 import { requestValidator } from './components/httpRoutes/requestValidator.js'
+import {
+  checkPersistentStorageQuotaSupport,
+  setQuotaRuntimeSupport,
+  type QuotaSupport
+} from './components/persistentStorage/quotaSupport.js'
+import { PersistentStorageLocalFS } from './components/persistentStorage/PersistentStorageLocalFS.js'
 import type { OceanNodeDBConfig } from './@types/OceanNode.js'
 // Telemetry gauge registration. These modules depend on `@opentelemetry/api` only (no SDK), so
 // importing them here does not pull the OTel SDK into the graph ahead of the `--import` bootstrap
@@ -121,6 +127,97 @@ process.on('SIGTERM', () => {
   void gracefulShutdown('SIGTERM')
 })
 
+// Probe for kernel-enforced per-bucket disk quotas (XFS/ext4 project quotas) on the localfs
+// persistent-storage folder and apply the PERSISTENT_STORAGE_QUOTA_ENFORCED matrix:
+//   enforced + available   → apply hard quotas (and reconcile existing buckets from the DB)
+//   enforced + unavailable → FATAL: log + exit (the node refuses to start)
+//   !enforced + available  → apply hard quotas (best-effort upgrade)
+//   !enforced + unavailable→ warn once + continue with soft `du` accounting
+// No-op (and never fatal) for a disabled PS backend or a non-localfs backend.
+async function checkAndApplyPersistentStorageQuota(
+  oceanNode: OceanNode,
+  cfg: typeof config
+): Promise<void> {
+  const ps = cfg.persistentStorage
+  if (!ps?.enabled) return
+  const enforced = ps.quotaEnforced === true
+  if (ps.type !== 'localfs') {
+    const msg = `Persistent-storage quota enforcement is not applicable to backend "${ps.type}"`
+    if (enforced) OCEAN_NODE_LOGGER.warn(`${msg}; continuing without hard quotas`)
+    return
+  }
+  const storage = oceanNode.getPersistentStorage()
+  if (!(storage instanceof PersistentStorageLocalFS)) return
+  // Probe the directory that actually holds the bucket subtrees (baseFolder/buckets), not the base
+  // folder: the quota commands act on dirs under here, so the probe must detect THIS filesystem's
+  // type and mount point. If `buckets` is a different mount than baseFolder, probing baseFolder
+  // would apply the wrong fs/mount point to every bucket quota (uncapped buckets, or false abort).
+  const baseFolder = storage.getBucketsFolder()
+
+  let support: QuotaSupport
+  try {
+    support = await checkPersistentStorageQuotaSupport(baseFolder)
+  } catch (e) {
+    support = {
+      ok: false,
+      reason: 'unknown',
+      fsType: 'unknown',
+      detail: e instanceof Error ? e.message : String(e)
+    }
+  }
+  setQuotaRuntimeSupport(support)
+
+  if (support.ok) {
+    // Enforcement with a zero/unset per-bucket limit is contradictory: the host can hard-cap,
+    // but reconcileQuotas / createNewBucket apply NO limit, so the node would run "enforced" yet
+    // leave every bucket uncapped. Refuse to start rather than present a false guarantee.
+    if (enforced && storage.getPerBucketQuotaBytes() <= 0) {
+      OCEAN_NODE_LOGGER.error(
+        `FATAL: PERSISTENT_STORAGE_QUOTA_ENFORCED is on but PERSISTENT_STORAGE_MAX_BUCKET_SIZE is 0 ` +
+          `(no per-bucket limit). Set a positive limit or disable enforcement. Refusing to start.`
+      )
+      await flushLogs()
+      process.exit(1)
+    }
+    OCEAN_NODE_LOGGER.info(
+      `Persistent-storage disk quotas available (fs=${support.fsType}, mount=${support.mountPoint}); applying per-bucket project quotas`
+    )
+    try {
+      await storage.reconcileQuotas()
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e)
+      // Under enforcement an incomplete reconcile (a bucket that could not be hard-capped) is
+      // fatal: the node must not run with uncapped buckets. Best-effort otherwise.
+      if (enforced) {
+        OCEAN_NODE_LOGGER.error(
+          `FATAL: PERSISTENT_STORAGE_QUOTA_ENFORCED is on but quota reconcile failed: ${detail}. ` +
+            `Refusing to start.`
+        )
+        await flushLogs()
+        process.exit(1)
+      }
+      OCEAN_NODE_LOGGER.error(`Quota reconcile failed: ${detail}`)
+    }
+    return
+  }
+
+  const detail = `reason=${support.reason}${support.detail ? ` (${support.detail})` : ''}`
+  if (enforced) {
+    OCEAN_NODE_LOGGER.error(
+      `FATAL: PERSISTENT_STORAGE_QUOTA_ENFORCED is on but kernel disk quotas are unavailable on ${baseFolder}: ${detail}. ` +
+        `Configure XFS/ext4 project quotas (see docs/persistentStorage.md) or disable enforcement. Refusing to start.`
+    )
+    await flushLogs()
+    process.exit(1)
+  }
+  OCEAN_NODE_LOGGER.warn(
+    `Persistent-storage kernel disk quotas are UNAVAILABLE on ${baseFolder}: ${detail}. ` +
+      `Falling back to soft (du) accounting. ro whole-bucket mounts remain available, but rw ` +
+      `whole-bucket mounts are REFUSED (they cannot be hard-capped). ` +
+      `See docs/persistentStorage.md "Configuring XFS/ext4 project quotas".`
+  )
+}
+
 // const port = getRandomInt(6000,6500)
 
 declare global {
@@ -210,6 +307,11 @@ const oceanNode = OceanNode.getInstance(
 // window in which an early P2P command could be dispatched before the flag is loaded.
 // Guards internally for a missing config DB.
 await oceanNode.loadMaintenanceMode()
+
+// Persistent-storage per-bucket disk quota capability check (localfs only). Runs before
+// engines so a quota-enforced node refuses to start if kernel project quotas are unavailable.
+await checkAndApplyPersistentStorageQuota(oceanNode, config)
+
 await oceanNode.addC2DEngines()
 // Attach the compute observable-gauge callbacks. No-ops cleanly when C2D is disabled
 // (getC2DEngines() is undefined) or when telemetry is unconfigured.

@@ -1,21 +1,45 @@
 import type { BucketRegistry, BucketRow } from '../BucketRegistry.js'
 import type { SqlClient } from './SqlClient.js'
 
-const COLUMNS = '"bucketId", "owner", "accessListJson", "createdAt", "label"'
+const COLUMNS =
+  '"bucketId", "owner", "accessListJson", "writeAccessListJson", "createdAt", "label", "maxSizeBytes", "projectId"'
 
 // one row per persistent-storage bucket
 export class SqlBucketRegistry implements BucketRegistry {
   constructor(private db: SqlClient) {}
 
-  init(): Promise<void> {
-    return this.db.exec(`
+  async init(): Promise<void> {
+    await this.db.exec(`
       CREATE TABLE IF NOT EXISTS persistent_storage_buckets (
         "bucketId" TEXT PRIMARY KEY,
         "owner" TEXT NOT NULL,
         "accessListJson" TEXT NOT NULL,
+        "writeAccessListJson" TEXT,
         "createdAt" BIGINT NOT NULL,
-        "label" TEXT
+        "label" TEXT,
+        "maxSizeBytes" BIGINT,
+        "projectId" BIGINT
       )`)
+    // Bring an older table (created before these columns) up to date. Idempotent and
+    // dialect-agnostic on both SQLite and PostgreSQL: a re-run that finds the column already
+    // present throws a "duplicate/already exists" error, which we swallow. New databases got
+    // the columns from CREATE TABLE above, so this is a no-op there.
+    await this.addColumnIfMissing('writeAccessListJson', 'TEXT')
+    await this.addColumnIfMissing('maxSizeBytes', 'BIGINT')
+    await this.addColumnIfMissing('projectId', 'BIGINT')
+  }
+
+  private async addColumnIfMissing(column: string, type: string): Promise<void> {
+    try {
+      await this.db.exec(
+        `ALTER TABLE persistent_storage_buckets ADD COLUMN "${column}" ${type}`
+      )
+    } catch (e: any) {
+      const msg = (e?.message ?? '').toLowerCase()
+      // SQLite: "duplicate column name"; PostgreSQL: "column ... already exists"
+      if (msg.includes('duplicate column') || msg.includes('already exists')) return
+      throw e
+    }
   }
 
   // a conflict changes the access list only, so a second create never removes a new name
@@ -23,13 +47,26 @@ export class SqlBucketRegistry implements BucketRegistry {
     bucketId: string,
     owner: string,
     accessListJson: string,
+    writeAccessListJson: string | null,
     createdAt: number,
-    label: string | null
+    label: string | null,
+    maxSizeBytes: number | null = null,
+    projectId: number | null = null
   ): Promise<void> {
     await this.db.run(
-      `INSERT INTO persistent_storage_buckets (${COLUMNS}) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT ("bucketId") DO UPDATE SET "accessListJson" = excluded."accessListJson"`,
-      [bucketId, owner, accessListJson, createdAt, label]
+      `INSERT INTO persistent_storage_buckets (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT ("bucketId") DO UPDATE SET "accessListJson" = excluded."accessListJson",
+         "writeAccessListJson" = excluded."writeAccessListJson"`,
+      [
+        bucketId,
+        owner,
+        accessListJson,
+        writeAccessListJson,
+        createdAt,
+        label,
+        maxSizeBytes,
+        projectId
+      ]
     )
   }
 
@@ -49,6 +86,21 @@ export class SqlBucketRegistry implements BucketRegistry {
     )
   }
 
+  listAllBuckets(): Promise<BucketRow[]> {
+    return this.db.all<BucketRow>(
+      `SELECT ${COLUMNS} FROM persistent_storage_buckets ORDER BY "createdAt" ASC`
+    )
+  }
+
+  // MAX over the column: O(1)-ish on both backends, no rows into memory. INT8 is parsed to a
+  // JS number by PostgresClient; an empty table yields NULL -> 0.
+  async getMaxProjectId(): Promise<number> {
+    const row = await this.db.get<{ maxId: number | null }>(
+      `SELECT MAX("projectId") AS "maxId" FROM persistent_storage_buckets`
+    )
+    return row?.maxId ?? 0
+  }
+
   async deleteBucket(bucketId: string): Promise<boolean> {
     const { changes } = await this.db.run(
       'DELETE FROM persistent_storage_buckets WHERE "bucketId" = ?',
@@ -66,6 +118,22 @@ export class SqlBucketRegistry implements BucketRegistry {
       'UPDATE persistent_storage_buckets SET "label" = ? WHERE "bucketId" = ? AND "owner" = ?',
       [label, bucketId, owner]
     )
+    return changes === 1
+  }
+
+  async updateBucketQuota(
+    bucketId: string,
+    owner: string | null,
+    maxSizeBytes: number | null,
+    projectId: number | null
+  ): Promise<boolean> {
+    const sql = owner
+      ? 'UPDATE persistent_storage_buckets SET "maxSizeBytes" = ?, "projectId" = ? WHERE "bucketId" = ? AND "owner" = ?'
+      : 'UPDATE persistent_storage_buckets SET "maxSizeBytes" = ?, "projectId" = ? WHERE "bucketId" = ?'
+    const params = owner
+      ? [maxSizeBytes, projectId, bucketId, owner]
+      : [maxSizeBytes, projectId, bucketId]
+    const { changes } = await this.db.run(sql, params)
     return changes === 1
   }
 }

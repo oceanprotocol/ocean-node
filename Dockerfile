@@ -15,11 +15,28 @@ RUN npm run build && npm prune --omit=dev
 
 
 FROM node:26.13.1-trixie-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc AS runner
+# xfsprogs/quota/e2fsprogs: tooling for kernel-enforced per-bucket disk quotas (XFS/ext4
+# project quotas) used by persistent storage. libcap2-bin provides setcap. The node process
+# runs unprivileged (gosu node); applying a project quota needs CAP_SYS_ADMIN, so the quota
+# binaries are file-capability'd below and the deployment must grant the container
+# `cap_add: [SYS_ADMIN]` (privilege Model 2 — see docs/persistentStorage.md). Quotas are
+# OFF unless configured, so a node that does not use them is unaffected.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     dumb-init \
     gosu \
     libatomic1 \
+    xfsprogs \
+    quota \
+    e2fsprogs \
+    libcap2-bin \
     && rm -rf /var/lib/apt/lists/*
+# Grant only the quota binaries CAP_SYS_ADMIN so the unprivileged `node` user can set project
+# quotas without the whole process being privileged. Effective only when the container is run
+# with cap_add: [SYS_ADMIN]; otherwise the calls fail and the node degrades to soft accounting.
+# `|| true`: tolerate a distro path change — the startup probe reports if quotas are unusable.
+RUN setcap cap_sys_admin+ep /usr/sbin/xfs_quota 2>/dev/null || true; \
+    setcap cap_sys_admin+ep /usr/sbin/setquota 2>/dev/null || true; \
+    setcap cap_sys_admin+ep /usr/bin/chattr 2>/dev/null || true
 
 ENV NODE_ENV=production \
     IPFS_GATEWAY='https://ipfs.io/' \

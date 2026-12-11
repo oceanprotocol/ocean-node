@@ -14,7 +14,7 @@ import {
   getAlgoChecksums,
   validateAlgoForDataset,
   validateOutput,
-  validateOutputBucket
+  validateBucketMounts
 } from './utils.js'
 import {
   ValidateParams,
@@ -222,13 +222,15 @@ export class CommonComputeHandler extends CommandHandler {
     return null
   }
 
-  // validateOutputBucket + validateOutput (identical pair, called at different times).
+  // validateBucketMounts (output bucket + user buckets[]) + validateOutput. All run
+  // pre-escrow so a bad bucket never burns the caller's payment.
   protected async validateOutputs(
     task: FreeComputeStartCommand,
     node: OceanNode
   ): Promise<P2PCommandResponse | null> {
-    const isValidOutputBucket = await validateOutputBucket(
+    const isValidOutputBucket = await validateBucketMounts(
       node,
+      task.buckets,
       task.outputBucketId,
       task.output,
       task.consumerAddress
@@ -902,7 +904,8 @@ export class PaidComputeStartHandler extends CommonComputeHandler {
           task.additionalViewers,
           task.queueMaxWaitTime,
           task.encryptedDockerRegistryAuth,
-          task.outputBucketId
+          task.outputBucketId,
+          task.buckets
         )
         if (response?.length > 0) {
           CORE_LOGGER.info(
@@ -1132,7 +1135,8 @@ export class FreeComputeStartHandler extends CommonComputeHandler {
         task.additionalViewers,
         task.queueMaxWaitTime,
         task.encryptedDockerRegistryAuth,
-        task.outputBucketId
+        task.outputBucketId,
+        task.buckets
       )
 
       if (response?.length > 0) {

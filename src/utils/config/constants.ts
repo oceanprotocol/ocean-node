@@ -22,6 +22,8 @@ export const ENV_TO_CONFIG_MAPPING = {
   ALLOWED_PRIVATE_URL_RANGES: 'allowedPrivateUrlRanges',
   ALLOWED_DOCKER_REGISTRIES: 'allowedDockerRegistries',
   ALLOWED_DOCKER_REGISTRY_REALMS: 'allowedDockerRegistryRealms',
+  C2D_BUCKET_SECCOMP_GUARD: 'c2dBucketSeccompGuard',
+  C2D_SECCOMP_BASE_PROFILE_PATH: 'c2dSeccompBaseProfilePath',
   FILEINFO_ALLOWED_HEADERS: 'fileInfoAllowedHeaders',
   FILEINFO_MAX_REQ_PER_MINUTE: 'fileInfoRateLimit',
   IS_BOOTSTRAP: 'isBootstrap',
@@ -142,8 +144,10 @@ export const ENV_TO_CONFIG_MAPPING = {
   ENABLE_BENCHMARK: 'enableBenchmark',
   PERSISTENT_STORAGE: 'persistentStorage',
   // NOTE: deliberately flat (not under persistentStorage.*) — PERSISTENT_STORAGE is a JSON
-  // string until the schema parses it, so buildMergedConfig() applies this after parsing.
-  PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING: 'PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING'
+  // string until the schema parses it, so buildMergedConfig() applies these after parsing.
+  PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING: 'PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING',
+  PERSISTENT_STORAGE_QUOTA_ENFORCED: 'PERSISTENT_STORAGE_QUOTA_ENFORCED',
+  PERSISTENT_STORAGE_MAX_BUCKET_SIZE: 'PERSISTENT_STORAGE_MAX_BUCKET_SIZE'
 } as const
 
 // Configuration defaults

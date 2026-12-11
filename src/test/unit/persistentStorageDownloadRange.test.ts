@@ -24,15 +24,28 @@ class InMemoryBucketRegistry implements BucketRegistry {
     bucketId: string,
     owner: string,
     accessListJson: string,
+    writeAccessListJson: string | null,
     createdAt: number,
-    label: string | null
+    label: string | null,
+    maxSizeBytes: number | null = null,
+    projectId: number | null = null
   ): Promise<void> {
     const existing = this.rows.get(bucketId)
     if (existing) {
       existing.accessListJson = accessListJson
+      existing.writeAccessListJson = writeAccessListJson
       return
     }
-    this.rows.set(bucketId, { bucketId, owner, accessListJson, createdAt, label })
+    this.rows.set(bucketId, {
+      bucketId,
+      owner,
+      accessListJson,
+      writeAccessListJson,
+      createdAt,
+      label,
+      maxSizeBytes,
+      projectId
+    })
   }
 
   // eslint-disable-next-line require-await
@@ -45,6 +58,20 @@ class InMemoryBucketRegistry implements BucketRegistry {
     return [...this.rows.values()]
       .filter((r) => r.owner === owner)
       .sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  // eslint-disable-next-line require-await
+  async listAllBuckets(): Promise<BucketRow[]> {
+    return [...this.rows.values()].sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  // eslint-disable-next-line require-await
+  async getMaxProjectId(): Promise<number> {
+    let max = 0
+    for (const r of this.rows.values()) {
+      if (typeof r.projectId === 'number' && r.projectId > max) max = r.projectId
+    }
+    return max
   }
 
   // eslint-disable-next-line require-await
@@ -61,6 +88,21 @@ class InMemoryBucketRegistry implements BucketRegistry {
     const row = this.rows.get(bucketId)
     if (!row || row.owner !== owner) return false
     row.label = label
+    return true
+  }
+
+  // eslint-disable-next-line require-await
+  async updateBucketQuota(
+    bucketId: string,
+    owner: string | null,
+    maxSizeBytes: number | null,
+    projectId: number | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row) return false
+    if (owner && row.owner !== owner) return false
+    row.maxSizeBytes = maxSizeBytes
+    row.projectId = projectId
     return true
   }
 }
