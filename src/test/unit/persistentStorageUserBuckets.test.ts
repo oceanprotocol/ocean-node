@@ -479,7 +479,12 @@ describe('Persistent storage — quota reservation + enforcement', () => {
     registry = new InMemoryBucketRegistry()
     qBackend = new PersistentStorageLocalFS(qNode, registry)
     ref.backend = qBackend
-    setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType: 'unknown', mountPoint: qFolder })
+    setQuotaRuntimeSupport({
+      ok: true,
+      reason: 'ok',
+      fsType: 'unknown',
+      mountPoint: qFolder
+    })
     qCfg.persistentStorage.maxBucketSizeBytes = 10 * 1024 * 1024
   })
 
