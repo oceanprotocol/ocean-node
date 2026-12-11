@@ -456,10 +456,12 @@ describe('Persistent storage — user-mounted buckets', () => {
 })
 
 // Quota reservation + enforcement behaviour of createNewBucket / uploadFile. Host quota support is
-// reported as available, but the apply command is unavailable in the unit environment (fsType xfs
-// on a non-xfs mount / no xfs_quota binary), so applyBucketQuota deterministically returns false —
-// exactly the "quota cannot be enforced" branch these cases depend on. (A successful hard-cap apply
-// needs a real XFS/ext4 mount + CAP_SYS_ADMIN and is covered by the services-integration suite.)
+// reported as available but with fsType 'unknown', so applyProjectQuota throws ("not supported for
+// filesystem type") before invoking any binary and applyBucketQuota deterministically returns false
+// — exactly the "quota cannot be enforced" branch these cases depend on, in EVERY environment. (A
+// prior version used fsType 'xfs' and relied on xfs_quota being absent/failing; that is not true on
+// a CI runner where xfs_quota is installed and exits 0 on a non-XFS mount, so the apply "succeeded".
+// A real hard-cap apply needs a real XFS/ext4 mount + CAP_SYS_ADMIN and is covered by integration.)
 describe('Persistent storage — quota reservation + enforcement', () => {
   const qOwner = Wallet.createRandom().address
   let qFolder: string
@@ -477,7 +479,7 @@ describe('Persistent storage — quota reservation + enforcement', () => {
     registry = new InMemoryBucketRegistry()
     qBackend = new PersistentStorageLocalFS(qNode, registry)
     ref.backend = qBackend
-    setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType: 'xfs', mountPoint: qFolder })
+    setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType: 'unknown', mountPoint: qFolder })
     qCfg.persistentStorage.maxBucketSizeBytes = 10 * 1024 * 1024
   })
 

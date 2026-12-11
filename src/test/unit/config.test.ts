@@ -412,7 +412,8 @@ describe('Should validate PERSISTENT_STORAGE_QUOTA_ENFORCED override', () => {
     try {
       await setupEnvironment(TEST_ENV_CONFIG_PATH, overrides)
       const cfg = await getConfiguration(true)
-      return (cfg.persistentStorage as { quotaEnforced?: boolean } | undefined)?.quotaEnforced
+      return (cfg.persistentStorage as { quotaEnforced?: boolean } | undefined)
+        ?.quotaEnforced
     } finally {
       await tearDownEnvironment(overrides)
     }
