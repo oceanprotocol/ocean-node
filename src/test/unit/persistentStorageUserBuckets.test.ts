@@ -554,6 +554,43 @@ describe('Persistent storage — quota reservation + enforcement', () => {
     ).to.include(bid)
   })
 
+  it('enforced: an upload queued during a failing creation cannot write to the uncapped bucket', async () => {
+    // The reserved row is persisted (and so becomes discoverable) INSIDE the creation's quota-alloc
+    // lock, before the cap is applied. Launch a concurrent upload the instant that row appears: the
+    // creation then fails the apply and cleans up. Because the cleanup/quarantine now runs inside the
+    // same lock, the upload must serialize behind it and be refused — it must never acquire the lock
+    // in a gap, see the still-present dir, and write to the uncapped bucket.
+    qCfg.persistentStorage.quotaEnforced = true
+    let uploadResult: Promise<unknown> | undefined
+    const origUpsert = registry.upsertBucket.bind(registry)
+    ;(registry as any).upsertBucket = async (...args: any[]) => {
+      await (origUpsert as any)(...args)
+      if (!uploadResult) {
+        const bid = args[0] as string
+        uploadResult = qBackend
+          .uploadFile(bid, 'race.txt', Readable.from(['x']), qOwner)
+          .catch((e) => e)
+      }
+    }
+    let createErr: Error | undefined
+    try {
+      await qBackend.createNewBucket([], qOwner)
+    } catch (e: any) {
+      createErr = e
+    }
+    expect(createErr, 'create rejected under enforcement').to.be.instanceOf(Error)
+    expect(uploadResult, 'a concurrent upload was launched').to.not.equal(undefined)
+    expect(await uploadResult, 'queued upload refused').to.be.instanceOf(Error)
+    // and no file was written to any bucket dir (the bucket was never capped)
+    const dirs = await fsp.readdir(bucketsDir()).catch((): string[] => [])
+    for (const d of dirs) {
+      const files = await fsp
+        .readdir(path.join(bucketsDir(), d))
+        .catch((): string[] => [])
+      expect(files, 'no file written to an uncapped bucket').to.not.include('race.txt')
+    }
+  })
+
   it('enforced: concurrent uploads to a missing-dir bucket serialize, all refuse, leave no dir', async () => {
     const { bucketId: bid } = await qBackend.createNewBucket([], qOwner)
     const dir = path.join(bucketsDir(), bid)

@@ -163,8 +163,8 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       // and share one quota pool (one bucket's writes could then exhaust another's allowance).
       // Supported deployments never share one storage filesystem across nodes, so an in-process
       // lock is sufficient.
-      try {
-        await this.runExclusiveQuotaAlloc(async () => {
+      await this.runExclusiveQuotaAlloc(async () => {
+        try {
           const projectId = await this.allocateProjectId()
           // Reserve the project id on the row (size null) BEFORE tagging the tree. quotaSupport
           // tags the subtree and ONLY THEN sets the limit, so an interruption/crash between a
@@ -187,26 +187,30 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
             )
           }
           // else best-effort: leave the reserved row (size null) — reconcile retries the cap.
-        })
-      } catch (e) {
-        // The create failed. Remove the (possibly partially tagged) dir first; only if that
-        // succeeds drop the reserved row, so a dir we could NOT remove keeps its id reserved and
-        // can never be reused for another bucket (shared quota pool).
-        const removed = await fsp
-          .rm(dir, { recursive: true, force: true })
-          .then(() => true)
-          .catch(() => false)
-        if (removed) {
-          await this.dbDeleteBucket(bucketId).catch(() => {})
-        } else {
-          // The dir (and its reserved row) survive but were never capped. QUARANTINE the bucket so a
-          // later upload — which would otherwise see an existing, non-quarantined dir and SKIP quota
-          // verification at the uploadFile preamble — instead re-verifies and refuses the write until
-          // the cap can be applied, rather than writing to an uncapped bucket under enforcement.
-          this.quotaReconcileFailed.add(bucketId)
+        } catch (e) {
+          // The create failed. Clean up WHILE STILL HOLDING the quota-alloc lock: an upload's
+          // enforced preamble serializes on this same lock, so doing the cleanup here (rather than
+          // after the lock is released) guarantees no queued upload can acquire the lock in the gap,
+          // observe the still-present dir + reserved row, and skip quota verification (uploadFile
+          // line "existed && !quarantined") — writing to an uncapped bucket under enforcement.
+          // Remove the (possibly partially tagged) dir first; only if that succeeds drop the reserved
+          // row, so a dir we could NOT remove keeps its id reserved and can never be reused for
+          // another bucket (shared quota pool).
+          const removed = await fsp
+            .rm(dir, { recursive: true, force: true })
+            .then(() => true)
+            .catch(() => false)
+          if (removed) {
+            await this.dbDeleteBucket(bucketId).catch(() => {})
+          } else {
+            // The dir (and its reserved row) survive but were never capped. QUARANTINE the bucket so
+            // a later upload re-verifies (not skips) and refuses the write until the cap can be
+            // applied, rather than writing to an uncapped bucket under enforcement.
+            this.quotaReconcileFailed.add(bucketId)
+          }
+          throw e
         }
-        throw e
-      }
+      })
     } else {
       await persist(null, null)
     }
