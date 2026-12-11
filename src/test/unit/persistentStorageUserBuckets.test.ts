@@ -9,7 +9,10 @@ import { Wallet } from 'ethers'
 import type { OceanNode } from '../../OceanNode.js'
 import { PersistentStorageLocalFS } from '../../components/persistentStorage/PersistentStorageLocalFS.js'
 import { validateBucketMounts } from '../../components/core/compute/utils.js'
-import { setQuotaRuntimeSupport } from '../../components/persistentStorage/quotaSupport.js'
+import {
+  setQuotaRuntimeSupport,
+  PROJECT_ID_BASE
+} from '../../components/persistentStorage/quotaSupport.js'
 import type {
   BucketRegistry,
   BucketRow
@@ -449,5 +452,109 @@ describe('Persistent storage — user-mounted buckets', () => {
       )
       expect(ro.status.httpStatus).to.equal(200)
     })
+  })
+})
+
+// Quota reservation + enforcement behaviour of createNewBucket / uploadFile. Host quota support is
+// reported as available, but the apply command is unavailable in the unit environment (fsType xfs
+// on a non-xfs mount / no xfs_quota binary), so applyBucketQuota deterministically returns false —
+// exactly the "quota cannot be enforced" branch these cases depend on. (A successful hard-cap apply
+// needs a real XFS/ext4 mount + CAP_SYS_ADMIN and is covered by the services-integration suite.)
+describe('Persistent storage — quota reservation + enforcement', () => {
+  const qOwner = Wallet.createRandom().address
+  let qFolder: string
+  let registry: InMemoryBucketRegistry
+  let qBackend: PersistentStorageLocalFS
+  let qNode: OceanNode
+  let qCfg: any
+
+  const bucketsDir = () => path.join(qFolder, 'buckets')
+
+  beforeEach(async () => {
+    qFolder = await fsp.mkdtemp(path.join(os.tmpdir(), 'ocean-ps-q-'))
+    const ref: { backend?: PersistentStorageLocalFS } = {}
+    ;({ node: qNode, cfg: qCfg } = makeNode(qFolder, ref))
+    registry = new InMemoryBucketRegistry()
+    qBackend = new PersistentStorageLocalFS(qNode, registry)
+    ref.backend = qBackend
+    setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType: 'xfs', mountPoint: qFolder })
+    qCfg.persistentStorage.maxBucketSizeBytes = 10 * 1024 * 1024
+  })
+
+  afterEach(async () => {
+    setQuotaRuntimeSupport(null)
+    await fsp.rm(qFolder, { recursive: true, force: true })
+  })
+
+  it('best-effort: reserves the project id on the row even when the apply fails', async () => {
+    const { bucketId: bid } = await qBackend.createNewBucket([], qOwner)
+    const row = await registry.getBucket(bid)
+    expect(row, 'row persisted').to.not.equal(null)
+    expect(typeof row!.projectId, 'project id reserved before tagging').to.equal('number')
+    expect(row!.projectId!).to.be.greaterThanOrEqual(PROJECT_ID_BASE)
+    // the applied size is recorded only after a successful apply — here the apply failed
+    expect(row!.maxSizeBytes).to.equal(null)
+    // best-effort keeps the dir (soft-accounted)
+    expect(fs.existsSync(path.join(bucketsDir(), bid))).to.equal(true)
+  })
+
+  it('best-effort: a later bucket never reuses the first bucket reserved id', async () => {
+    // The reserved id is on the row BEFORE tagging, so allocateProjectId (max+1) cannot hand it
+    // out again even though neither apply succeeded — the core collision Finding guarded against.
+    const a = await qBackend.createNewBucket([], qOwner)
+    const b = await qBackend.createNewBucket([], qOwner)
+    const ra = await registry.getBucket(a.bucketId)
+    const rb = await registry.getBucket(b.bucketId)
+    expect(ra!.projectId).to.be.a('number')
+    expect(rb!.projectId).to.not.equal(ra!.projectId)
+  })
+
+  it('enforced: a failed apply leaves no orphan dir and no ghost row', async () => {
+    qCfg.persistentStorage.quotaEnforced = true
+    let threw = false
+    try {
+      await qBackend.createNewBucket([], qOwner)
+    } catch {
+      threw = true
+    }
+    expect(
+      threw,
+      'create must reject under enforcement when the cap cannot be applied'
+    ).to.equal(true)
+    expect(await registry.listAllBuckets(), 'no ghost row').to.have.length(0)
+    expect(await fsp.readdir(bucketsDir()), 'no orphan bucket dir').to.have.length(0)
+  })
+
+  it('enforced: upload to a bucket whose dir went missing is refused and leaves no untagged dir', async () => {
+    const { bucketId: bid } = await qBackend.createNewBucket([], qOwner) // best-effort
+    const dir = path.join(bucketsDir(), bid)
+    await fsp.rm(dir, { recursive: true, force: true }) // simulate a storage move
+    qCfg.persistentStorage.quotaEnforced = true
+    let err: Error | undefined
+    try {
+      await qBackend.uploadFile(bid, 'f.txt', Readable.from(['x']), qOwner)
+    } catch (e: any) {
+      err = e
+    }
+    expect(err, 'upload must be refused').to.be.instanceOf(Error)
+    // the recreated dir is removed again so the next upload retries instead of writing uncapped
+    expect(fs.existsSync(dir), 'recreated dir removed for retry').to.equal(false)
+  })
+
+  it('enforced: concurrent uploads to a missing-dir bucket serialize, all refuse, leave no dir', async () => {
+    const { bucketId: bid } = await qBackend.createNewBucket([], qOwner)
+    const dir = path.join(bucketsDir(), bid)
+    await fsp.rm(dir, { recursive: true, force: true })
+    qCfg.persistentStorage.quotaEnforced = true
+    const results = await Promise.allSettled([
+      qBackend.uploadFile(bid, 'a.txt', Readable.from(['a']), qOwner),
+      qBackend.uploadFile(bid, 'b.txt', Readable.from(['b']), qOwner)
+    ])
+    // no upload may slip through to an uncapped dir; the serialized preamble must not deadlock
+    expect(
+      results.every((r) => r.status === 'rejected'),
+      'both refused'
+    ).to.equal(true)
+    expect(fs.existsSync(dir), 'no untagged dir left behind').to.equal(false)
   })
 })

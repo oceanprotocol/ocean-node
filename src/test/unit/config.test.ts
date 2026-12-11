@@ -386,6 +386,65 @@ describe('Should validate P2P config from environment variables', () => {
   })
 })
 
+describe('Should validate PERSISTENT_STORAGE_QUOTA_ENFORCED override', () => {
+  // Builds config with a persistentStorage section that sets quotaEnforced to `configEnforced`,
+  // plus an optional PERSISTENT_STORAGE_QUOTA_ENFORCED env override, and returns the resulting
+  // quotaEnforced. The override must accept explicit true/false forms case-insensitively and must
+  // NOT silently disable an enforced config on an unrecognized value (fail-open of a safety gate).
+  async function enforcedWith(
+    configEnforced: boolean,
+    override?: string
+  ): Promise<boolean | undefined> {
+    const envVars: EnvVariable[] = [ENVIRONMENT_VARIABLES.PERSISTENT_STORAGE]
+    const envValues: string[] = [
+      JSON.stringify({
+        enabled: true,
+        type: 'localfs',
+        quotaEnforced: configEnforced,
+        options: { folder: '/tmp/ocean-ps-qe-test' }
+      })
+    ]
+    if (override !== undefined) {
+      envVars.push(ENVIRONMENT_VARIABLES.PERSISTENT_STORAGE_QUOTA_ENFORCED)
+      envValues.push(override)
+    }
+    const overrides = buildEnvOverrideConfig(envVars, envValues)
+    try {
+      await setupEnvironment(TEST_ENV_CONFIG_PATH, overrides)
+      const cfg = await getConfiguration(true)
+      return (cfg.persistentStorage as { quotaEnforced?: boolean } | undefined)?.quotaEnforced
+    } finally {
+      await tearDownEnvironment(overrides)
+    }
+  }
+
+  it('keeps an enforced config under an uppercase TRUE override (not silently disabled)', async () => {
+    expect(await enforcedWith(true, 'TRUE')).to.equal(true)
+  })
+
+  it('accepts explicit false forms (case-insensitive) to disable enforcement', async () => {
+    expect(await enforcedWith(true, 'FALSE')).to.equal(false)
+    expect(await enforcedWith(true, 'No')).to.equal(false)
+    expect(await enforcedWith(true, '0')).to.equal(false)
+  })
+
+  it('accepts explicit true forms (case-insensitive) to enable enforcement', async () => {
+    expect(await enforcedWith(false, 'True')).to.equal(true)
+    expect(await enforcedWith(false, 'YES')).to.equal(true)
+    expect(await enforcedWith(false, '1')).to.equal(true)
+  })
+
+  it('keeps the configured value when the override is unrecognized', async () => {
+    expect(await enforcedWith(true, 'maybe')).to.equal(true)
+    expect(await enforcedWith(false, 'garbage')).to.equal(false)
+  })
+
+  it('keeps the configured value when there is no override', async () => {
+    expect(await enforcedWith(true)).to.equal(true)
+    expect(await enforcedWith(false)).to.equal(false)
+  })
+})
+
 describe('JobType enum', () => {
   // The numeric values are part of the on-chain claim ABI, so a silent renumbering here would
   // change which subsidy path a job resolves to on-chain. Pin them.

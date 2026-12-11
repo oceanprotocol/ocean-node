@@ -321,6 +321,10 @@ export abstract class PersistentStorageFactory {
     return this.buckets.updateBucketQuota(bucketId, owner, maxSizeBytes, projectId)
   }
 
+  dbDeleteBucket(bucketId: string): Promise<boolean> {
+    return this.buckets.deleteBucket(bucketId)
+  }
+
   /**
    * The node-defined per-bucket disk quota in bytes (PERSISTENT_STORAGE_MAX_BUCKET_SIZE).
    * Applied to every bucket at create time; bucket owners cannot set or change it in this

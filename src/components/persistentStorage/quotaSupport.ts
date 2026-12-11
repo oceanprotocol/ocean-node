@@ -117,6 +117,26 @@ function classifyError(e: any): QuotaProbeReason {
   return 'unknown'
 }
 
+// Read the applied project id back from the subtree root and confirm it matches. A quota tool that
+// prints an error yet exits 0 would otherwise leave the tree UNTAGGED (uncapped) while the separate
+// limit command succeeds, making the node report a bucket as capped when it is not — defeating the
+// whole hard-cap guarantee. Throws on mismatch or if the id cannot be read (fail closed, so the
+// caller degrades to soft accounting / refuses an rw mount rather than trusting an unverified cap).
+async function verifyExt4ProjectTag(absolute: string, projectId: number): Promise<void> {
+  // lsattr -p prints the inode's project number as the first field; -d reports the dir itself (not
+  // its contents). chattr -R tags the whole subtree and fails loudly (non-zero) on error, so a
+  // correct root tag is a reliable proxy that the recursive tag ran. lsattr ships with chattr
+  // (e2fsprogs), so it is present wherever the apply tooling is.
+  const { stdout } = await run('lsattr', ['-pd', absolute])
+  const tagged = parseInt(stdout.trim().split(/\s+/)[0], 10)
+  if (tagged !== projectId) {
+    throw new Error(
+      `ext4 project-tag verification failed on ${absolute}: expected project ${projectId}, got ` +
+        `${Number.isNaN(tagged) ? 'none' : tagged}`
+    )
+  }
+}
+
 // Apply (create + set) a project-quota hard limit on `folder`. limitBytes <= 0 clears the
 // limit (unlimited). Throws on failure; the caller classifies/degrades.
 export async function applyProjectQuota(
@@ -151,6 +171,14 @@ export async function applyProjectQuota(
       `limit -p bhard=${Math.max(0, limitBytes)} ${projectId}`,
       mountPoint
     ])
+    // NOTE on verification: the one known xfsprogs case of "prints an error but exits 0, leaving
+    // the tree untagged" is `project -s`/`-c` splitting its `-c` argument on whitespace and tagging
+    // a truncated path. That trigger is rejected above (whitespace paths fail closed), and for a
+    // valid, whitespace-free path to an existing dir `project -s` either tags or exits non-zero.
+    // A full `project -c` re-walk per apply (the only xfs_quota read-back) is deliberately NOT run:
+    // it re-scans the whole subtree (costly on reconcile over large buckets) and parsing its output
+    // across xfsprogs versions is brittle enough to risk false negatives that would wrongly down
+    // a working node under enforcement. ext4 (below) is read back cheaply via lsattr on the root.
     return
   }
   if (fsType === 'ext4') {
@@ -173,6 +201,9 @@ export async function applyProjectQuota(
       '0',
       mountPoint
     ])
+    // Read the tag back and fail closed on a mismatch, so a chattr/setquota that reported success
+    // without actually tagging the subtree cannot make the node treat the bucket as capped.
+    await verifyExt4ProjectTag(absolute, projectId)
     return
   }
   throw new Error(`Project quota not supported for filesystem type: ${fsType}`)

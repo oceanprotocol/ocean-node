@@ -166,30 +166,38 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       try {
         await this.runExclusiveQuotaAlloc(async () => {
           const projectId = await this.allocateProjectId()
+          // Reserve the project id on the row (size null) BEFORE tagging the tree. quotaSupport
+          // tags the subtree and ONLY THEN sets the limit, so an interruption/crash between a
+          // successful tag and the row write would otherwise orphan a kernel-tagged tree whose id
+          // is absent from committed rows — and allocateProjectId (max(projectId)+1) would later
+          // hand that same id to a new bucket, merging both trees into one quota pool. Persisting
+          // the id first closes that window; reconcile retries applying the cap using this id.
+          await persist(null, projectId)
           const ok = await this.applyBucketQuota(dir, projectId, quotaBytes)
           if (ok) {
-            // Persist the applied value + project id only on success, so reconcile retries a
-            // bucket whose limit was not actually applied (and so the row never claims a cap
-            // the kernel is not enforcing).
-            await persist(quotaBytes, projectId)
+            // Record the applied SIZE only after the limit is actually enforced, so the row never
+            // claims a cap the kernel is not holding (the id was already reserved above). Use the
+            // quota updater, not persist()/upsert — upsert's ON CONFLICT only rewrites the ACL
+            // columns, so a second upsert would not update maxSizeBytes.
+            await this.dbUpdateBucketQuota(bucketId, null, quotaBytes, projectId)
           } else if (this.isQuotaEnforced()) {
             // Under enforcement a per-bucket apply failure must not leave an uncapped bucket.
             throw new Error(
               'Failed to apply the required per-bucket disk quota; bucket not created'
             )
-          } else {
-            // Not applied (best-effort), but the apply may have partially tagged the tree before
-            // failing (quotaSupport tags the subtree, then sets the limit). Reserve the project id
-            // on the row — size null — so allocateProjectId (max(projectId)+1) can never hand the
-            // same id to another bucket, which would merge both trees into one kernel quota pool.
-            // reconcile retries applying the cap using this reserved id.
-            await persist(null, projectId)
           }
+          // else best-effort: leave the reserved row (size null) — reconcile retries the cap.
         })
       } catch (e) {
-        // Any failure (registry read for id allocation, enforced apply, or the row write) must
-        // not leave an orphan bucket dir behind.
-        await fsp.rm(dir, { recursive: true, force: true }).catch(() => {})
+        // The create failed. Remove the (possibly partially tagged) dir first; only if that
+        // succeeds drop the reserved row, so a dir we could NOT remove keeps its id reserved and
+        // can never be reused for another bucket (shared quota pool). A lingering empty row for an
+        // unremovable dir is harmless — reconcile skips a missing/failing dir and it never collides.
+        const removed = await fsp
+          .rm(dir, { recursive: true, force: true })
+          .then(() => true)
+          .catch(() => false)
+        if (removed) await this.dbDeleteBucket(bucketId).catch(() => {})
         throw e
       }
     } else {
@@ -252,37 +260,44 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     }
 
     const targetDir = this.bucketPath(bucketId)
-    const dirExisted = fs.existsSync(targetDir)
-    await fsp.mkdir(targetDir, { recursive: true })
-    if (!dirExisted && this.isQuotaEnforced()) {
-      // The registry row exists (ensureBucketExists passed) but the directory was gone — e.g. a
-      // storage move that startup reconcile skipped with ENOENT. A freshly recreated dir carries
-      // no project tag, so writes into it would be uncapped. Under enforcement an uncapped bucket
-      // is not allowed, so (re)apply the quota and refuse the upload if it cannot be enforced.
-      // (Best-effort leaves it soft-accounted, as for any bucket created while support was down.)
-      if (!(await this.ensureBucketQuotaApplied(bucketId))) {
-        // Remove the dir we just recreated: if it is left behind untagged, the NEXT upload sees
-        // dirExisted===true, skips this restore, and writes to an uncapped bucket under
-        // enforcement. Removing it forces a retry (the row still records the bucket). The dir was
-        // created empty in this call, so nothing of the caller's is lost.
-        await fsp.rm(targetDir, { recursive: true, force: true }).catch(() => {})
-        throw new PersistentStorageQuotaExceededError(
-          `Bucket ${bucketId} directory was recreated but could not be brought under its disk ` +
-            `quota; refusing the upload`
-        )
-      }
-      this.quotaReconcileFailed.delete(bucketId)
-    } else if (this.isQuotaEnforced() && this.quotaReconcileFailed.has(bucketId)) {
-      // Startup reconcile could not hard-cap this (existing) bucket, so it is quarantined. Do NOT
-      // write to it uncapped under enforcement: re-verify (idempotent apply) and refuse if it still
-      // cannot be capped. The dir may hold the caller's existing files, so never remove it here.
-      if (!(await this.ensureBucketQuotaApplied(bucketId))) {
-        throw new PersistentStorageQuotaExceededError(
-          `Bucket ${bucketId} is quarantined: its disk quota could not be applied (it may contain ` +
-            `a symlink, an immutable file, or too many files to tag); refusing the upload until fixed`
-        )
-      }
-      this.quotaReconcileFailed.delete(bucketId)
+    if (this.isQuotaEnforced()) {
+      // Under enforcement a write must NEVER land in a directory that is not kernel-capped. The
+      // dir may be missing (a storage move that startup reconcile skipped with ENOENT) or present
+      // but quarantined (startup could not cap it). Detect + (re)create + verify the cap as ONE
+      // serialized critical section (the quota-alloc lock), so two concurrent uploads cannot both
+      // pass the check before either finishes the restore and then both write uncapped, nor can
+      // one skip the restore seeing a directory the other just created but has not yet capped.
+      await this.runExclusiveQuotaAlloc(async () => {
+        const existed = fs.existsSync(targetDir)
+        await fsp.mkdir(targetDir, { recursive: true })
+        // A present, non-quarantined dir is already tagged (the project tag is durable on the
+        // inode) — no re-verify needed. Only a freshly (re)created or quarantined dir is verified.
+        if (existed && !this.quotaReconcileFailed.has(bucketId)) return
+        let applied = false
+        try {
+          applied = await this.ensureBucketQuotaAppliedLocked(bucketId)
+        } finally {
+          // Remove ONLY a dir THIS call created (never a pre-existing one holding caller data)
+          // when it could not be capped — including if ensureBucketQuotaAppliedLocked throws — so
+          // the next upload does not see a left-behind untagged dir and skip the restore.
+          if (!applied && !existed) {
+            await fsp.rm(targetDir, { recursive: true, force: true }).catch(() => {})
+          }
+        }
+        if (!applied) {
+          throw new PersistentStorageQuotaExceededError(
+            existed
+              ? `Bucket ${bucketId} is quarantined: its disk quota could not be applied (it may ` +
+                  `contain a symlink, an immutable file, or too many files to tag); refusing the ` +
+                  `upload until fixed`
+              : `Bucket ${bucketId} directory was recreated but could not be brought under its ` +
+                  `disk quota; refusing the upload`
+          )
+        }
+        this.quotaReconcileFailed.delete(bucketId)
+      })
+    } else {
+      await fsp.mkdir(targetDir, { recursive: true })
     }
     const targetPath = path.join(targetDir, fileName)
 
@@ -656,28 +671,35 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   // a later allocation would reuse (shared quota pool); an id already committed on the row needs no
   // re-reservation.
   private ensureBucketQuotaApplied(bucketId: string): Promise<boolean> {
+    return this.runExclusiveQuotaAlloc(() =>
+      this.ensureBucketQuotaAppliedLocked(bucketId)
+    )
+  }
+
+  // Body of ensureBucketQuotaApplied WITHOUT the quota-alloc lock. Call only while already holding
+  // runExclusiveQuotaAlloc (the uploadFile preamble serializes dir-create + verify under the same
+  // lock, and must not re-enter it — the single promise chain would deadlock on itself).
+  private async ensureBucketQuotaAppliedLocked(bucketId: string): Promise<boolean> {
     const quotaBytes = this.getPerBucketQuotaBytes()
     const support = getQuotaRuntimeSupport()
-    if (quotaBytes <= 0 || !support?.ok) return Promise.resolve(true)
+    if (quotaBytes <= 0 || !support?.ok) return true
     const dir = path.resolve(this.bucketPath(bucketId))
-    return this.runExclusiveQuotaAlloc(async () => {
-      const row = await this.dbGetBucket(bucketId)
-      const existingId = row && typeof row.projectId === 'number' ? row.projectId : null
-      const projectId = existingId ?? (await this.allocateProjectId())
-      if (existingId === null) {
-        // A freshly-allocated id must be reserved (acknowledged) BEFORE applying, or do not tag
-        // the kernel dir — otherwise a crash could orphan an id a later allocation would reuse.
-        const reserved = await this.dbUpdateBucketQuota(bucketId, null, null, projectId)
-        if (!reserved) return false
-      }
-      const applied = await this.applyBucketQuota(dir, projectId, quotaBytes)
-      if (applied) {
-        await this.dbUpdateBucketQuota(bucketId, null, quotaBytes, projectId)
-        // Successfully (re)capped — lift any quarantine from a prior failed reconcile.
-        this.quotaReconcileFailed.delete(bucketId)
-      }
-      return applied
-    })
+    const row = await this.dbGetBucket(bucketId)
+    const existingId = row && typeof row.projectId === 'number' ? row.projectId : null
+    const projectId = existingId ?? (await this.allocateProjectId())
+    if (existingId === null) {
+      // A freshly-allocated id must be reserved (acknowledged) BEFORE applying, or do not tag
+      // the kernel dir — otherwise a crash could orphan an id a later allocation would reuse.
+      const reserved = await this.dbUpdateBucketQuota(bucketId, null, null, projectId)
+      if (!reserved) return false
+    }
+    const applied = await this.applyBucketQuota(dir, projectId, quotaBytes)
+    if (applied) {
+      await this.dbUpdateBucketQuota(bucketId, null, quotaBytes, projectId)
+      // Successfully (re)capped — lift any quarantine from a prior failed reconcile.
+      this.quotaReconcileFailed.delete(bucketId)
+    }
+    return applied
   }
 
   // Before returning a WRITABLE (rw) bind, the specific bucket MUST be kernel-capped (an uncapped
