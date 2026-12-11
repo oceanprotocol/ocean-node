@@ -5,6 +5,7 @@ import { buildInvalidRequestMessage } from '../../httpRoutes/validateCommands.js
 import { CommandHandler } from './handler.js'
 import { P2PCommandResponse } from '../../../@types/OceanNode.js'
 import { parseFromTimestampSeconds } from '../utils/timestamps.js'
+import { omitDBComputeFieldsFromComputeJob } from '../../c2d/index.js'
 
 export class GetJobsHandler extends CommandHandler {
   validate(command: GetJobsCommand) {
@@ -50,16 +51,13 @@ export class GetJobsHandler extends CommandHandler {
         undefined,
         task.runningJobs
       )
-      const sanitizedJobs = jobs.map((job) => {
-        if (job.algorithm) {
-          const { envs, meta, ...restAlgo } = job.algorithm
-          const sanitizedAlgo = meta
-            ? { ...restAlgo, meta: (({ rawcode, ...restMeta }) => restMeta)(meta) }
-            : restAlgo
-          return { ...job, algorithm: sanitizedAlgo }
-        }
-        return job
-      })
+      // SECURITY: this node-wide listing requires no caller signature, so it must never carry
+      // per-job secrets. The bespoke sanitizer here used to strip only algorithm.envs and
+      // meta.rawcode while spreading the rest of the DBComputeJob — leaking every job's ECIES
+      // `output` (storage creds), `encryptedDockerRegistryAuth`, and dataset/algorithm
+      // `fileObject` ciphertexts, which another caller could replay. Route through the single
+      // DB->public mapper used by every other compute response instead, so these are dropped.
+      const sanitizedJobs = jobs.map((job) => omitDBComputeFieldsFromComputeJob(job))
       return {
         stream: Readable.from(JSON.stringify(sanitizedJobs)),
         status: {

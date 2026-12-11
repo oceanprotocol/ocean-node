@@ -7601,13 +7601,30 @@ export class C2DEngineDocker extends C2DEngine {
         // ACL for persistent storage).
         const resolved = await resolveComputeFileObject(job.algorithm)
         if (!resolved) {
-          const hasSource = !!(job.algorithm.fileObject || job.algorithm.documentId)
-          const msg = `Job ${job.jobId}: could not extract any files object from the compute algorithm, skipping`
-          if (hasSource) CORE_LOGGER.warn(msg)
-          else CORE_LOGGER.debug(msg)
+          if (isSpecifiedAlgorithmUnresolvable(job.algorithm, resolved)) {
+            // A file source WAS specified (inline fileObject, or documentId+serviceId) but could
+            // not be resolved/decrypted/bound. Letting the container start without the requested
+            // algorithm file would run the wrong code (or none), so fail provisioning instead of
+            // silently continuing. Image-only jobs (no source) still fall through below and run
+            // the container's own entrypoint.
+            CORE_LOGGER.error(
+              `Job ${job.jobId}: the specified compute algorithm files object could not be resolved; failing provisioning`
+            )
+            appendFileSync(
+              configLogPath,
+              'Could not resolve the specified algorithm files object; failing provisioning...\n'
+            )
+            return {
+              status: C2DStatusNumber.AlgorithmProvisioningFailed,
+              statusText: C2DStatusText.AlgorithmProvisioningFailed
+            }
+          }
+          CORE_LOGGER.debug(
+            `Job ${job.jobId}: no algorithm files object (image-only job), skipping algorithm file provisioning`
+          )
           appendFileSync(
             configLogPath,
-            'Could not extract any files object from the compute algorithm, skipping...\n'
+            'No algorithm files object (image-only job), skipping algorithm file provisioning...\n'
           )
         } else {
           try {
@@ -7682,6 +7699,11 @@ export class C2DEngineDocker extends C2DEngine {
       // without this check it would break if no fileObject is present
       if (asset.fileObject) {
         try {
+          // The object storage/getStorageType must see: the plaintext one. For an encrypted
+          // caller-supplied fileObject this is the DECRYPTED object, not asset.fileObject (which
+          // carries no `type`, so getStorageType(asset.fileObject) would throw "Storage type is
+          // not provided" and fail an otherwise-legitimate non-persistent encrypted input).
+          let resolvedFileObject: any = asset.fileObject
           if (asset.fileObject.type) {
             if (isPersistentStorageType(asset.fileObject.type)) {
               // persistent storage is handled during ConfiguringVolumes via bind mounts
@@ -7692,7 +7714,9 @@ export class C2DEngineDocker extends C2DEngine {
             CORE_LOGGER.debug(
               `Job ${job.jobId} asset ${i}: file object seems to be encrypted, checking it`
             )
-            // get the encrypted bytes
+            // Decrypt the caller-supplied encrypted file object. decryptFilesObject self-guards:
+            // a blob carrying asset identifiers (a replayed published asset's files) is refused
+            // and returns null — only a consumer's own file reference is served.
             let filesObject: any = await decryptFilesObject(asset.fileObject)
             // persistent storage assets are bind-mounted during ConfiguringVolumes;
             // skip download here even if the resolved object wasn't written back
@@ -7701,11 +7725,12 @@ export class C2DEngineDocker extends C2DEngine {
             }
             filesObject = await this.addUserDataToFilesObject(filesObject, asset.userdata)
             storage = Storage.getStorageClass(filesObject, config)
+            resolvedFileObject = filesObject
           }
 
           // we need the file info for the name (but could be something else here)
           fileInfo = await storage.getFileInfo({
-            type: storage.getStorageType(asset.fileObject)
+            type: storage.getStorageType(resolvedFileObject)
           })
         } catch (e) {
           CORE_LOGGER.error(
@@ -7735,8 +7760,13 @@ export class C2DEngineDocker extends C2DEngine {
             ).findAndFormatDdo(documentId)
             // 2. Get the service
             const service = DDOManager.getDDOClass(ddo).getService(serviceId) as Service
-            // 3. Decrypt the url
-            let decryptedFileObject = await decryptFilesObject(service.files)
+            // 3. Decrypt the url — bound to THIS ddo+service so a foreign/replayed files
+            // blob (one belonging to another asset) is refused, not served.
+            let decryptedFileObject = await decryptFilesObject(
+              service.files,
+              ddo,
+              service
+            )
             // persistent storage assets are bind-mounted during ConfiguringVolumes
             if (isPersistentStorageType(decryptedFileObject?.type)) {
               continue
@@ -8184,14 +8214,16 @@ export async function resolveComputeFileObject(
 ): Promise<BaseFileObject | null> {
   try {
     if (item.fileObject) {
-      // plaintext: type is directly available
+      // plaintext: type is directly available and usable as-is (the caller's own declared file)
       if ((item.fileObject as BaseFileObject).type) {
         return item.fileObject as BaseFileObject
       }
-      // encrypted: decrypt to reveal the type
+      // encrypted, caller-supplied blob: decryptFilesObject self-guards - a replayed published
+      // asset's files (carrying nftAddress/datatokenAddress) returns null, while a consumer's
+      // own encrypted file reference is resolved.
       return await decryptFilesObject(item.fileObject)
     }
-    // no file object: try documentId + serviceId
+    // no file object: try documentId + serviceId (the only bindable path)
     const { documentId, serviceId } = item
     if (documentId && serviceId) {
       const ddo = await new FindDdoHandler(OceanNode.getInstance()).findAndFormatDdo(
@@ -8204,13 +8236,31 @@ export async function resolveComputeFileObject(
       if (!service) {
         return null
       }
-      return await decryptFilesObject(service.files)
+      // bound to this ddo+service: a blob belonging to another asset is refused.
+      return await decryptFilesObject(service.files, ddo, service)
     }
     return null
   } catch (e) {
     CORE_LOGGER.error(`Unable to resolve compute file object: ${errorSummary(e)}`)
     return null
   }
+}
+
+/**
+ * True when an algorithm names a code source (an inline `fileObject` or a `documentId`) that
+ * `resolveComputeFileObject` could not resolve/decrypt/bind. Such a job can never run the
+ * requested algorithm, so it must be rejected - at provisioning, and (to avoid locking escrow
+ * for a job that cannot start) during initialize and the paid start pre-checks. Returns false
+ * for rawcode algorithms (the code is inline) and image-only jobs (no source), which legitimately
+ * have nothing to resolve.
+ */
+export function isSpecifiedAlgorithmUnresolvable(
+  algorithm: ComputeAlgorithm,
+  resolved: BaseFileObject | null
+): boolean {
+  if (algorithm?.meta?.rawcode && algorithm.meta.rawcode.length > 0) return false
+  const hasSource = !!(algorithm?.fileObject || algorithm?.documentId)
+  return hasSource && !resolved
 }
 
 export function getAlgorithmImage(algorithm: ComputeAlgorithm, jobId: string): string {

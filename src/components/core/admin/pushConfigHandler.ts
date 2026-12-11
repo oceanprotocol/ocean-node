@@ -10,7 +10,12 @@ import { CORE_LOGGER } from '../../../utils/logging/common.js'
 import { ReadableString } from '../../P2P/handleProtocolCommands.js'
 import { getConfiguration, getConfigFilePath } from '../../../utils/config/index.js'
 import { OceanNodeConfigSchema } from '../../../utils/config/schemas.js'
-import { assertNoOverlappingServiceHostPortRanges } from '../../../utils/config/builder.js'
+import {
+  assertNoOverlappingServiceHostPortRanges,
+  configContainsRedactedPlaceholder,
+  redactConfigSecrets,
+  restoreRedactedConfigValues
+} from '../../../utils/config/builder.js'
 import fs from 'fs'
 
 export class PushConfigHandler extends AdminCommandHandler {
@@ -27,7 +32,13 @@ export class PushConfigHandler extends AdminCommandHandler {
     // Pre-validate the config fields using Zod schema
     try {
       const currentConfig = this.getOceanNode().getConfig()
-      const mergedConfig = { ...currentConfig, ...command.config }
+      // The dashboard fetches a config (secrets redacted, credentialed URLs stripped), edits a
+      // few fields and pushes the whole thing back. Restore every still-redacted field from the
+      // running config before validating, so the Zod check sees the real values rather than the
+      // placeholder literals the client could not fill in. handle() does the same against the
+      // on-disk file before it merges and saves.
+      const restoredConfig = restoreRedactedConfigValues(command.config, currentConfig)
+      const mergedConfig = { ...currentConfig, ...restoredConfig }
 
       const parsedConfig = OceanNodeConfigSchema.parse(mergedConfig)
 
@@ -74,7 +85,26 @@ export class PushConfigHandler extends AdminCommandHandler {
       const configContent = await fs.promises.readFile(configPath, 'utf-8')
       const currentConfig = JSON.parse(configContent)
 
-      const mergedConfig = { ...currentConfig, ...task.config }
+      // Restore every field the client pushed back still in its redacted form (placeholder
+      // secrets, credential-stripped URLs) from the real on-disk config, so the fetch -> push
+      // round-trip keeps the live secrets instead of blanking them. A genuinely changed value is
+      // left as pushed. This is done against the file (not the in-memory config) because that is
+      // the exact source fetchConfig redacted.
+      const restoredPush = restoreRedactedConfigValues(task.config, currentConfig)
+
+      // Safety net: after restoring, no placeholder should remain. One that survives maps to no
+      // real value (an unknown path, or a literal the client invented) - refuse rather than write
+      // the public placeholder over a secret.
+      if (configContainsRedactedPlaceholder(restoredPush)) {
+        return buildInvalidParametersResponse(
+          buildInvalidRequestMessage(
+            'Config still contains redacted placeholder values after restoring known secrets; ' +
+              'replace them with the real values or omit those keys before pushing.'
+          )
+        )
+      }
+
+      const mergedConfig = { ...currentConfig, ...restoredPush }
       mergedConfig.isEnterprise = this.getOceanNode().getConfig().isEnterprise
       // a client that echoed an older pushConfig response back may have saved `over` - a
       // copy of the raw private key - into the file; this write drops it
@@ -85,8 +115,10 @@ export class PushConfigHandler extends AdminCommandHandler {
       this.getOceanNode().setConfig(newConfig)
       await this.getOceanNode().addC2DEngines()
 
-      const responseConfig = structuredClone(newConfig)
-      responseConfig.keys.privateKey = '[*** HIDDEN CONTENT ***]'
+      // Redact ALL secrets from the echoed-back config, not just privateKey. The reloaded
+      // config carries env-sourced secrets too (jwtSecret, DB credentials), so a one-field
+      // denylist would leak them in the response.
+      const responseConfig = redactConfigSecrets(newConfig)
       CORE_LOGGER.info(`Admin pushed config: saved to ${configPath} and reloaded`)
       CORE_LOGGER.debug(`Pushed config keys: ${Object.keys(task.config).join(', ')}`)
 

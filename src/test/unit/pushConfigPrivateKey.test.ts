@@ -164,6 +164,67 @@ describe('pushConfig / fetchConfig never return the private key', () => {
     expect(answer).to.not.have.property('over')
     expect(answer.keys.privateKey).to.equal(HIDDEN)
   })
+
+  it('pushConfig redacts jwtSecret (not only the private key) in its response', async () => {
+    const response = await new PushConfigHandler(node).handle({
+      ...signedCommand(PROTOCOL_COMMANDS.PUSH_CONFIG),
+      config: { rateLimit: 29 }
+    })
+    expect(response.status.httpStatus).to.equal(200)
+    const answer = JSON.parse(await streamToString(response.stream as Readable))
+    // jwtSecret is resolved (schema-required) and must come back redacted, never in the clear
+    expect(answer.jwtSecret).to.equal(HIDDEN)
+  })
+
+  it('pushConfig accepts a fetched config pushed back, keeping the real secrets', async () => {
+    // The dashboard's normal flow: fetch the config (secrets redacted) and push it back with an
+    // edit. The redaction placeholders must NOT be rejected (that would break every real push);
+    // they are restored from the live config, so the real jwtSecret/private key are never
+    // overwritten with the public placeholder literal.
+    const fetched = JSON.parse(
+      await streamToString(
+        (
+          await new FetchConfigHandler(node).handle(
+            signedCommand(PROTOCOL_COMMANDS.FETCH_CONFIG)
+          )
+        ).stream as Readable
+      )
+    )
+    expect(fetched.jwtSecret).to.equal(HIDDEN)
+    expect(fetched.keys.privateKey).to.equal(HIDDEN)
+
+    const response = await new PushConfigHandler(node).handle({
+      ...signedCommand(PROTOCOL_COMMANDS.PUSH_CONFIG),
+      config: { ...fetched, rateLimit: 42 }
+    })
+    expect(response.status.httpStatus).to.equal(200)
+
+    const saved = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
+    expect(saved.rateLimit).to.equal(42)
+    // the real jwtSecret survives: the placeholder was restored, not written over the secret
+    expect(saved.jwtSecret).to.equal('ocean-node-secret')
+    expect(saved.jwtSecret).to.not.equal(HIDDEN)
+    // keys.privateKey was force-surfaced as redacted by fetchConfig but is not in the file
+    // (the key comes from env); it must not be persisted as the placeholder literal
+    expect(saved.keys).to.not.have.property('privateKey')
+    // the node still runs with its real key
+    expect(node.getConfig().keys.privateKey).to.equal(privateKey())
+  })
+
+  it('pushConfig still rejects an unmappable placeholder it cannot restore', async () => {
+    // A placeholder under a key with no real value in the live config maps to nothing, so restore
+    // leaves it in place. The push is then refused (by schema validation and/or the post-restore
+    // safety net) rather than written over whatever is there, so the public literal is never
+    // saved.
+    const before = fs.readFileSync(configPath, 'utf-8')
+    const response = await new PushConfigHandler(node).handle({
+      ...signedCommand(PROTOCOL_COMMANDS.PUSH_CONFIG),
+      config: { dockerRegistrysAuth: [{ registry: 'ghcr.io', auth: HIDDEN }] }
+    })
+    expect(response.status.httpStatus).to.equal(400)
+    // nothing was written
+    expect(fs.readFileSync(configPath, 'utf-8')).to.equal(before)
+  })
 })
 
 describe('pushConfig rejects runtime isEnterprise changes', () => {

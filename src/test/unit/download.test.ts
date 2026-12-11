@@ -15,11 +15,8 @@ import {
   setupEnvironment,
   tearDownEnvironment
 } from '../utils/utils.js'
-import {
-  handleDownloadUrlCommand,
-  validateFilesStructure
-} from '../../components/core/handler/downloadHandler.js'
-import { isConfidentialChainDDO } from '../../utils/asset.js'
+import { handleDownloadUrlCommand } from '../../components/core/handler/downloadHandler.js'
+import { isConfidentialChainDDO, validateFilesStructure } from '../../utils/asset.js'
 import { DEVELOPMENT_CHAIN_ID, KNOWN_CONFIDENTIAL_EVMS } from '../../utils/address.js'
 import { DDO, DDOManager, Service } from '@oceanprotocol/ddo-js'
 import { Wallet } from 'ethers'
