@@ -7602,12 +7602,30 @@ export class C2DEngineDocker extends C2DEngine {
         const resolved = await resolveComputeFileObject(job.algorithm)
         if (!resolved) {
           const hasSource = !!(job.algorithm.fileObject || job.algorithm.documentId)
-          const msg = `Job ${job.jobId}: could not extract any files object from the compute algorithm, skipping`
-          if (hasSource) CORE_LOGGER.warn(msg)
-          else CORE_LOGGER.debug(msg)
+          if (hasSource) {
+            // A file source WAS specified (inline fileObject, or documentId+serviceId) but could
+            // not be resolved/decrypted/bound. Letting the container start without the requested
+            // algorithm file would run the wrong code (or none), so fail provisioning instead of
+            // silently continuing. Image-only jobs (no source) still fall through below and run
+            // the container's own entrypoint.
+            CORE_LOGGER.error(
+              `Job ${job.jobId}: the specified compute algorithm files object could not be resolved; failing provisioning`
+            )
+            appendFileSync(
+              configLogPath,
+              'Could not resolve the specified algorithm files object; failing provisioning...\n'
+            )
+            return {
+              status: C2DStatusNumber.AlgorithmProvisioningFailed,
+              statusText: C2DStatusText.AlgorithmProvisioningFailed
+            }
+          }
+          CORE_LOGGER.debug(
+            `Job ${job.jobId}: no algorithm files object (image-only job), skipping algorithm file provisioning`
+          )
           appendFileSync(
             configLogPath,
-            'Could not extract any files object from the compute algorithm, skipping...\n'
+            'No algorithm files object (image-only job), skipping algorithm file provisioning...\n'
           )
         } else {
           try {

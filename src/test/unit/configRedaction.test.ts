@@ -263,6 +263,34 @@ describe('redactConfigSecrets - URLs and JSON-string fields', () => {
     expect(parsed.options.endpoint).to.equal('https://s3')
   })
 
+  // Both forms below are accepted by schemas.ts persistentStorage preprocess; a single JSON.parse
+  // would fail on them and leak the S3 credentials verbatim in the fetchConfig response.
+  it('redacts secrets inside a SINGLE-QUOTED JSON persistentStorage', () => {
+    const out: any = redactConfigSecrets({
+      persistentStorage:
+        "{'type':'s3','options':{'endpoint':'https://s3','accessKeyId':'AK','secretAccessKey':'SK'}}"
+    })
+    expect(out.persistentStorage).to.not.include('AK')
+    expect(out.persistentStorage).to.not.include('SK')
+    const parsed = JSON.parse(out.persistentStorage)
+    expect(parsed.options.accessKeyId).to.equal(HIDDEN)
+    expect(parsed.options.secretAccessKey).to.equal(HIDDEN)
+    expect(parsed.options.endpoint).to.equal('https://s3')
+  })
+
+  it('redacts secrets inside a DOUBLE-ENCODED JSON persistentStorage', () => {
+    const inner = JSON.stringify({
+      type: 's3',
+      options: { endpoint: 'https://s3', accessKeyId: 'AK', secretAccessKey: 'SK' }
+    })
+    const out: any = redactConfigSecrets({ persistentStorage: JSON.stringify(inner) })
+    expect(out.persistentStorage).to.not.include('AK')
+    expect(out.persistentStorage).to.not.include('SK')
+    const parsed = JSON.parse(out.persistentStorage)
+    expect(parsed.options.accessKeyId).to.equal(HIDDEN)
+    expect(parsed.options.secretAccessKey).to.equal(HIDDEN)
+  })
+
   it('redacts flat DB_* keys an operator may put directly in config.json', () => {
     const out: any = redactConfigSecrets({
       DB_USERNAME: 'admin',
@@ -374,6 +402,61 @@ describe('restoreRedactedConfigValues', () => {
       { dockerRegistrysAuth: JSON.stringify(real) }
     )
     expect(JSON.parse(out.dockerRegistrysAuth)[0].auth).to.equal('dXNlcjpwYXNz')
+  })
+
+  // The pushConfig response returns JSON-string fields in their normalized OBJECT form, while the
+  // file may still store them as a JSON STRING. Pushing that response back must still restore the
+  // masked credentials rather than leave the placeholder (which would wrongly 400).
+  it('restores an OBJECT-form field against a JSON-STRING reference', () => {
+    const real = [{ registry: 'ghcr.io', auth: 'dXNlcjpwYXNz' }]
+    const out: any = restoreRedactedConfigValues(
+      { dockerRegistrysAuth: [{ registry: 'ghcr.io', auth: REDACTED_PLACEHOLDER }] },
+      { dockerRegistrysAuth: JSON.stringify(real) } // reference stored as a JSON string
+    )
+    expect(out.dockerRegistrysAuth[0].auth).to.equal('dXNlcjpwYXNz')
+    expect(configContainsRedactedPlaceholder(out)).to.equal(false)
+  })
+
+  // fallbackRPCs are restored by matching each endpoint by value, not by array index, so a client
+  // that reorders or drops entries does not end up with credential-free URLs saved.
+  it('restores reordered fallbackRPCs by endpoint, not by position', () => {
+    const a = 'https://ua:pa@rpc-a.example/x'
+    const b = 'https://ub:pb@rpc-b.example/y'
+    const sa = redactConfigSecrets({ dbConfig: { url: a } }).dbConfig.url
+    const sb = redactConfigSecrets({ dbConfig: { url: b } }).dbConfig.url
+    const out: any = restoreRedactedConfigValues(
+      { supportedNetworks: { '137': { fallbackRPCs: [sb, sa] } } }, // reversed order
+      { supportedNetworks: { '137': { fallbackRPCs: [a, b] } } }
+    )
+    expect(out.supportedNetworks['137'].fallbackRPCs).to.deep.equal([b, a])
+  })
+
+  it('restores remaining fallbackRPCs when the client dropped the first entry', () => {
+    const a = 'https://ua:pa@rpc-a.example/x'
+    const b = 'https://ub:pb@rpc-b.example/y'
+    const sb = redactConfigSecrets({ dbConfig: { url: b } }).dbConfig.url
+    const out: any = restoreRedactedConfigValues(
+      { supportedNetworks: { '137': { fallbackRPCs: [sb] } } }, // first (a) removed
+      { supportedNetworks: { '137': { fallbackRPCs: [a, b] } } }
+    )
+    expect(out.supportedNetworks['137'].fallbackRPCs).to.deep.equal([b])
+  })
+
+  it('marks an AMBIGUOUS stripped fallbackRPC so the push is rejected, not silently stripped', () => {
+    // two different credentialed endpoints strip to the same value: we cannot pick the right
+    // credentials, so the element is marked redacted and the safety-net check will refuse the push
+    const stripped = 'https://rpc.example/x'
+    const out: any = restoreRedactedConfigValues(
+      { supportedNetworks: { '137': { fallbackRPCs: [stripped] } } },
+      {
+        supportedNetworks: {
+          '137': {
+            fallbackRPCs: ['https://u1:p1@rpc.example/x', 'https://u2:p2@rpc.example/x']
+          }
+        }
+      }
+    )
+    expect(configContainsRedactedPlaceholder(out)).to.equal(true)
   })
 
   // Reviewer point 1: fetchConfig force-surfaces keys.privateKey as redacted even when the file

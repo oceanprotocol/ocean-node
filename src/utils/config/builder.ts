@@ -331,6 +331,29 @@ function stripUrlUserinfo(value: string): string {
   }
 }
 
+// Decodes the JSON-string encodings the config schemas accept for fields like persistentStorage
+// and dockerRegistrysAuth (schemas.ts: plain JSON, single-quoted JSON with ' -> ", and
+// double-encoded JSON - a JSON string wrapping JSON). Returns the decoded object/array, or the
+// input unchanged when it is not one of those forms. Redaction and restoration decode with this
+// so they see the same structure the loader will, and a secret hidden by an accepted encoding is
+// never leaked verbatim nor left unmatched.
+function decodeConfigJsonString(value: unknown): unknown {
+  if (typeof value !== 'string') return value
+  const tryParse = (s: string): unknown => {
+    try {
+      return JSON.parse(s)
+    } catch {
+      return undefined
+    }
+  }
+  let parsed = tryParse(value) ?? tryParse(value.replace(/'/g, '"'))
+  // double-encoded: the first decode yields another JSON string; decode once more.
+  if (typeof parsed === 'string') {
+    parsed = tryParse(parsed) ?? tryParse(parsed.replace(/'/g, '"'))
+  }
+  return parsed && typeof parsed === 'object' ? parsed : value
+}
+
 /**
  * True if `config` carries the redaction placeholder anywhere (any depth, incl. arrays and
  * inside JSON-string fields). A client that fetched a config (secrets redacted) and pushed it
@@ -384,15 +407,15 @@ export function redactConfigSecrets<T>(config: T): T {
   // Redacts a value that may be a JSON-string wrapping an object/array of secrets: parse,
   // redact in place, re-serialize. A non-JSON string is returned unchanged.
   const redactJsonStringField = (value: string): string => {
-    try {
-      const parsed = JSON.parse(value)
-      if (parsed && typeof parsed === 'object') {
-        walk(parsed)
-        return JSON.stringify(parsed)
-      }
-    } catch {
-      // not JSON: leave as-is
+    // Decode every encoding the loader accepts (plain, single-quoted, double-encoded JSON) before
+    // redacting: a single JSON.parse would pass single-quoted or double-encoded credentials
+    // through unmasked, leaking accessKeyId/secretAccessKey in the fetchConfig response.
+    const decoded = decodeConfigJsonString(value)
+    if (decoded && typeof decoded === 'object') {
+      walk(decoded)
+      return JSON.stringify(decoded)
     }
+    // not one of the accepted JSON-string encodings: no structured secret to mask, leave as-is
     return value
   }
   const walk = (node: any): void => {
@@ -458,22 +481,11 @@ export function restoreRedactedConfigValues<T>(incoming: T, reference: unknown):
   const clone = structuredClone(incoming) as any
 
   const restoreJsonStringField = (value: string, ref: unknown): string => {
-    let parsedValue: unknown
-    try {
-      parsedValue = JSON.parse(value)
-    } catch {
-      return value
-    }
+    const parsedValue = decodeConfigJsonString(value)
     if (!parsedValue || typeof parsedValue !== 'object') return value
-    let parsedRef: unknown = ref
-    if (typeof ref === 'string') {
-      try {
-        parsedRef = JSON.parse(ref)
-      } catch {
-        parsedRef = undefined
-      }
-    }
-    walk(parsedValue, parsedRef)
+    // Decode the reference independently of how it is stored (object or JSON string, any accepted
+    // encoding), so the real secrets match whichever representation each side uses.
+    walk(parsedValue, decodeConfigJsonString(ref))
     return JSON.stringify(parsedValue)
   }
 
@@ -510,16 +522,34 @@ export function restoreRedactedConfigValues<T>(incoming: T, reference: unknown):
           node[key] = refVal
         }
       } else if (CONFIG_URL_ARRAY_KEYS.has(key) && Array.isArray(node[key])) {
-        node[key] = node[key].map((v: unknown, i: number) => {
-          const r = Array.isArray(refVal) ? refVal[i] : undefined
-          return typeof v === 'string' &&
-            typeof r === 'string' &&
-            v === stripUrlUserinfo(r)
-            ? r
-            : v
+        // Match each pushed URL to a reference endpoint by VALUE, not array position: a client may
+        // reorder or drop entries, which would make a positional lookup compare against the wrong
+        // reference and silently save a credential-free URL.
+        const refUrls = Array.isArray(refVal)
+          ? (refVal.filter((r) => typeof r === 'string') as string[])
+          : []
+        node[key] = node[key].map((v: unknown) => {
+          if (typeof v !== 'string') return v
+          // reference endpoints whose credential-stripped form equals this pushed value
+          const matches = Array.from(
+            new Set(refUrls.filter((r) => stripUrlUserinfo(r) === v))
+          )
+          if (matches.length === 1) return matches[0] // unambiguous: restore the credentialed URL
+          // 0 matches: a genuinely new or already-clean URL - keep as pushed. >1 distinct matches:
+          // the stripped form maps to several different credentialed endpoints, so we cannot tell
+          // which credentials belong here - mark it redacted so the safety-net check rejects the
+          // push rather than silently persist a credential-free URL.
+          return matches.length === 0 ? v : REDACTED_PLACEHOLDER
         })
-      } else if (CONFIG_JSON_STRING_KEYS.has(key) && typeof node[key] === 'string') {
-        node[key] = restoreJsonStringField(node[key], refVal)
+      } else if (CONFIG_JSON_STRING_KEYS.has(key)) {
+        if (typeof node[key] === 'string') {
+          node[key] = restoreJsonStringField(node[key], refVal)
+        } else if (node[key] && typeof node[key] === 'object') {
+          // Incoming is the normalized object form (e.g. a prior pushConfig response echoed back),
+          // while the file may store this field as a JSON string. Decode the reference so its real
+          // secrets match regardless of which representation each side uses.
+          walk(node[key], decodeConfigJsonString(refVal))
+        }
       } else {
         walk(node[key], refVal)
       }
