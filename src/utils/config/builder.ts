@@ -309,7 +309,13 @@ const CONFIG_URL_ARRAY_KEYS = new Set(['fallbackRPCs'])
 const CONFIG_JSON_STRING_KEYS = new Set([
   'dockerRegistrysAuth',
   'persistentStorage',
-  'dockerComputeEnvironments'
+  'dockerComputeEnvironments',
+  // network maps the schema also accepts as a JSON string (jsonFromString(RPCSSchema) in
+  // schemas.ts). Each network carries an `rpc` (and `fallbackRPCs`) that may embed user:pass@.
+  // In object form the walk already recurses and strips those via CONFIG_URL(_ARRAY)_KEYS; the
+  // string form is opaque to a key walk, so parse/redact/re-serialize it here too.
+  'supportedNetworks',
+  'indexingNetworks'
 ])
 export const REDACTED_PLACEHOLDER = '[*** HIDDEN CONTENT ***]'
 

@@ -250,6 +250,29 @@ describe('redactConfigSecrets - URLs and JSON-string fields', () => {
     expect(parsed[0].registry).to.equal('ghcr.io')
   })
 
+  it('strips rpc userinfo inside a JSON-string supportedNetworks', () => {
+    // schemas.ts accepts supportedNetworks as a JSON string too; a key walk cannot see the
+    // credentials inside, so the string form must be parsed/redacted/re-serialized.
+    const out: any = redactConfigSecrets({
+      supportedNetworks:
+        '{"137":{"chainId":137,"rpc":"https://user:secret@polygon.example/v1"}}'
+    })
+    expect(out.supportedNetworks).to.not.include('secret')
+    const parsed = JSON.parse(out.supportedNetworks)
+    expect(parsed['137'].rpc).to.not.include('secret')
+    expect(parsed['137'].rpc).to.include('polygon.example')
+  })
+
+  it('strips rpc userinfo inside a JSON-string indexingNetworks', () => {
+    const out: any = redactConfigSecrets({
+      indexingNetworks: '{"137":{"chainId":137,"rpc":"https://u:p@idx.example/v1"}}'
+    })
+    expect(out.indexingNetworks).to.not.include('u:p@')
+    const parsed = JSON.parse(out.indexingNetworks)
+    expect(parsed['137'].rpc).to.not.include('u:p@')
+    expect(parsed['137'].rpc).to.include('idx.example')
+  })
+
   it('redacts secrets inside a JSON-string persistentStorage', () => {
     const out: any = redactConfigSecrets({
       persistentStorage: JSON.stringify({
@@ -402,6 +425,19 @@ describe('restoreRedactedConfigValues', () => {
       { dockerRegistrysAuth: JSON.stringify(real) }
     )
     expect(JSON.parse(out.dockerRegistrysAuth)[0].auth).to.equal('dXNlcjpwYXNz')
+  })
+
+  it('restores rpc userinfo inside a JSON-string supportedNetworks', () => {
+    const real = '{"137":{"chainId":137,"rpc":"https://u:p@polygon.example/v1"}}'
+    const stripped = redactConfigSecrets({ supportedNetworks: real }).supportedNetworks
+    expect(stripped).to.not.include('u:p@') // guard: the pushed string was credential-stripped
+    const out: any = restoreRedactedConfigValues(
+      { supportedNetworks: stripped },
+      { supportedNetworks: real }
+    )
+    expect(JSON.parse(out.supportedNetworks)['137'].rpc).to.equal(
+      'https://u:p@polygon.example/v1'
+    )
   })
 
   // The pushConfig response returns JSON-string fields in their normalized OBJECT form, while the
