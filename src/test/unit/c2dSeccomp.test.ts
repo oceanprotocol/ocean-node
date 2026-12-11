@@ -15,10 +15,11 @@ import {
 describe('c2d bucket-quota seccomp guard', () => {
   beforeEach(() => _resetBucketQuotaSeccompCache())
 
+  // The denied request lives in `valueTwo` (the masked-equality datum); `value` is the mask.
   function denyValues(profile: any): number[] {
     return (profile.syscalls as any[])
       .filter((r) => r.names?.includes('ioctl') && r.action === 'SCMP_ACT_ERRNO')
-      .flatMap((r) => (r.args ?? []).map((a: any) => a.value))
+      .flatMap((r) => (r.args ?? []).map((a: any) => a.valueTwo))
   }
 
   it('denies the project-id / inode-flag ioctls on a fallback (no base) profile', () => {
@@ -30,12 +31,15 @@ describe('c2d bucket-quota seccomp guard', () => {
       FS_IOC_SETFLAGS,
       FS_IOC32_SETFLAGS
     ])
-    // every deny rule returns EPERM and matches ioctl arg index 1 (the request number)
+    // every deny rule returns EPERM and matches ioctl arg index 1 (the request number) with a
+    // MASKED low-32-bit compare, so a high-bit-aliased request (request | 0x100000000, which the
+    // kernel truncates back to the same cmd) is denied too — a plain SCMP_CMP_EQ would miss it.
     for (const rule of profile.syscalls as any[]) {
       expect(rule.action).to.equal('SCMP_ACT_ERRNO')
       expect(rule.errnoRet).to.equal(1)
       expect(rule.args[0].index).to.equal(1)
-      expect(rule.args[0].op).to.equal('SCMP_CMP_EQ')
+      expect(rule.args[0].op).to.equal('SCMP_CMP_MASKED_EQ')
+      expect(rule.args[0].value).to.equal(0xffffffff)
     }
   })
 

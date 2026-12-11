@@ -15,7 +15,16 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
  * The only per-container lever that stops this regardless of filesystem is a seccomp filter on the
  * ioctl(2) requests that carry the project id / inode flags. We layer those deny rules on top of a
  * base profile (ideally Docker's default, via C2D_SECCOMP_BASE_PROFILE_PATH) and pass the result
- * as a `seccomp=<json>` SecurityOpt on compute and service containers.
+ * as a `seccomp=<json>` SecurityOpt on compute and service containers. Layering a conditional
+ * `ioctl` deny over a base that also allows `ioctl` unconditionally is exactly how Docker's own
+ * default profile denies TIOCSTI/TIOCLINUX, so the conditional deny takes effect on that base too.
+ *
+ * The comparison is a MASKED equality on the low 32 bits (SCMP_CMP_MASKED_EQ, mask 0xffffffff), not
+ * a plain SCMP_CMP_EQ: seccomp inspects the raw 64-bit syscall register, but the kernel truncates
+ * `ioctl`'s `cmd` to `unsigned int` AFTER the filter runs, so a plain exact match on the full
+ * register is bypassable by setting any high bit (e.g. request | 0x100000000) — the kernel still
+ * performs the dangerous request while the exact-match rule misses it. Masking to the low 32 bits
+ * denies every such alias.
  */
 
 // ioctl request numbers (x86_64 / arm64 share these values).
@@ -24,6 +33,9 @@ export const FS_IOC_SETFLAGS = 0x40086602 //   1074310146 — sets inode flags (
 export const FS_IOC32_SETFLAGS = 0x40046602 // 1074048514 — 32-bit variant of FS_IOC_SETFLAGS
 
 const DENY_IOCTL_REQUESTS = [FS_IOC_FSSETXATTR, FS_IOC_SETFLAGS, FS_IOC32_SETFLAGS]
+
+// Compare only the low 32 bits of the ioctl request: the kernel ignores the high bits of `cmd`.
+const IOCTL_REQUEST_MASK = 0xffffffff
 
 export interface SeccompProfile {
   defaultAction: string
@@ -35,7 +47,7 @@ interface SeccompSyscallRule {
   names: string[]
   action: string
   errnoRet?: number
-  args?: { index: number; value: number; op: string }[]
+  args?: { index: number; value: number; valueTwo?: number; op: string }[]
   [key: string]: unknown
 }
 
@@ -54,7 +66,16 @@ export function buildBucketQuotaSeccompProfile(base?: SeccompProfile): SeccompPr
     names: ['ioctl'],
     action: 'SCMP_ACT_ERRNO',
     errnoRet: 1, // EPERM
-    args: [{ index: 1, value: request, op: 'SCMP_CMP_EQ' }]
+    // SCMP_CMP_MASKED_EQ: deny when (arg1 & value) === valueTwo, i.e. the low 32 bits of the
+    // request equal `request` — catches high-bit aliases the kernel truncates back to the same cmd.
+    args: [
+      {
+        index: 1,
+        value: IOCTL_REQUEST_MASK,
+        valueTwo: request,
+        op: 'SCMP_CMP_MASKED_EQ'
+      }
+    ]
   }))
   return { ...src, syscalls: [...denies, ...existing] }
 }

@@ -533,16 +533,36 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   }
 
   // Opens a bucket file for reading with O_NOFOLLOW so a pre-planted symlink is refused
-  // (ELOOP ⇒ "File not found") instead of streaming an arbitrary host file.
+  // (ELOOP ⇒ "File not found") instead of streaming an arbitrary host file. O_NONBLOCK is added so
+  // opening a FIFO returns immediately instead of blocking for a writer: O_NOFOLLOW refuses a
+  // symlink but NOT a named pipe, and a workload with an rw mount can swap the leaf for a FIFO
+  // AFTER ensureFileExists' lstat passed (a TOCTOU the lstat cannot win), where a blocking open
+  // would hang the node's read path indefinitely (DoS). We then fstat the fd we actually hold and
+  // refuse anything that is not a regular file (no second TOCTOU window — the check is on the open
+  // descriptor). O_NONBLOCK has no effect on read semantics for a regular file.
   private async openNoFollowRead(targetPath: string): Promise<FileHandle> {
+    let handle: FileHandle
     try {
-      return await fsp.open(targetPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+      handle = await fsp.open(
+        targetPath,
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
+      )
     } catch (e: any) {
       if (e?.code === 'ELOOP') {
         throw new Error('File not found')
       }
       throw e
     }
+    const st = await handle.stat().catch(async (e) => {
+      await handle.close().catch(() => {})
+      throw e
+    })
+    if (!st.isFile()) {
+      // a FIFO/socket/device swapped in at the leaf ⇒ not a regular file ⇒ "File not found"
+      await handle.close().catch(() => {})
+      throw new Error('File not found')
+    }
+    return handle
   }
 
   // ---- quotas -------------------------------------------------------------------------
