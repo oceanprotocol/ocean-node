@@ -2,6 +2,7 @@ import { expect } from 'chai'
 import {
   redactConfigSecrets,
   configContainsRedactedPlaceholder,
+  restoreRedactedConfigValues,
   REDACTED_PLACEHOLDER
 } from '../../utils/config/builder.js'
 
@@ -288,5 +289,125 @@ describe('redactConfigSecrets - URLs and JSON-string fields', () => {
     expect(out.dbConfig.url).to.not.include('hunter2')
     expect(out.dbConfig.url).to.include('db.example:5432')
     expect(out.dbConfig.dbType).to.equal('postgresql')
+  })
+})
+
+// The fetch -> edit -> push round-trip: restoreRedactedConfigValues is the inverse of
+// redactConfigSecrets. It must restore every still-redacted field (placeholder secrets AND
+// credential-stripped URLs) from the live config, while letting genuine edits through, so a
+// pushed-back fetchConfig response never blanks a real secret.
+describe('restoreRedactedConfigValues', () => {
+  it('restores a placeholder secret from the reference, keeping genuine edits', () => {
+    const reference = { jwtSecret: 'real-secret', rateLimit: 30 }
+    const pushed = { jwtSecret: REDACTED_PLACEHOLDER, rateLimit: 42 }
+    const out: any = restoreRedactedConfigValues(pushed, reference)
+    expect(out.jwtSecret).to.equal('real-secret')
+    expect(out.rateLimit).to.equal(42)
+  })
+
+  it('keeps a genuinely changed secret (not equal to the placeholder)', () => {
+    const out: any = restoreRedactedConfigValues(
+      { jwtSecret: 'brand-new-secret' },
+      { jwtSecret: 'real-secret' }
+    )
+    expect(out.jwtSecret).to.equal('brand-new-secret')
+  })
+
+  it('restores nested DB credentials from the reference', () => {
+    const reference = {
+      dbConfig: { dbType: 'postgresql', username: 'dbuser', password: 'dbpass' }
+    }
+    const pushed = {
+      dbConfig: {
+        dbType: 'postgresql',
+        username: REDACTED_PLACEHOLDER,
+        password: REDACTED_PLACEHOLDER
+      }
+    }
+    const out: any = restoreRedactedConfigValues(pushed, reference)
+    expect(out.dbConfig.username).to.equal('dbuser')
+    expect(out.dbConfig.password).to.equal('dbpass')
+    expect(out.dbConfig.dbType).to.equal('postgresql')
+  })
+
+  // Reviewer point 2: a credential-stripped URL carries NO placeholder, so it would otherwise
+  // sail through unnoticed and overwrite the real credentialed URL on push.
+  it('restores a credential-stripped dbConfig.url from the reference', () => {
+    const realUrl = 'postgres://dbuser:dbpass@host:5432/ocean'
+    const stripped = redactConfigSecrets({ dbConfig: { url: realUrl } }).dbConfig.url
+    expect(stripped).to.not.include('dbpass') // guard: the pushed value really was stripped
+    const out: any = restoreRedactedConfigValues(
+      { dbConfig: { url: stripped } },
+      { dbConfig: { url: realUrl } }
+    )
+    expect(out.dbConfig.url).to.equal(realUrl)
+  })
+
+  it('keeps a genuinely changed URL (different host) rather than restoring', () => {
+    const out: any = restoreRedactedConfigValues(
+      { dbConfig: { url: 'postgres://newhost:5432/ocean' } },
+      { dbConfig: { url: 'postgres://dbuser:dbpass@host:5432/ocean' } }
+    )
+    expect(out.dbConfig.url).to.equal('postgres://newhost:5432/ocean')
+  })
+
+  it('restores stripped fallbackRPCs elements from the reference, element-wise', () => {
+    const real = ['https://u:p@rpc1.example/x', 'https://clean.example/y']
+    const stripped = redactConfigSecrets({
+      supportedNetworks: { '137': { fallbackRPCs: real } }
+    }).supportedNetworks['137'].fallbackRPCs
+    const out: any = restoreRedactedConfigValues(
+      { supportedNetworks: { '137': { fallbackRPCs: stripped } } },
+      { supportedNetworks: { '137': { fallbackRPCs: real } } }
+    )
+    expect(out.supportedNetworks['137'].fallbackRPCs).to.deep.equal(real)
+  })
+
+  it('restores secrets inside a JSON-string field (dockerRegistrysAuth)', () => {
+    const real = [{ registry: 'ghcr.io', auth: 'dXNlcjpwYXNz' }]
+    const redacted = redactConfigSecrets({
+      dockerRegistrysAuth: JSON.stringify(real)
+    }).dockerRegistrysAuth
+    expect(redacted).to.include(HIDDEN) // guard: the pushed JSON string really carried a placeholder
+    const out: any = restoreRedactedConfigValues(
+      { dockerRegistrysAuth: redacted },
+      { dockerRegistrysAuth: JSON.stringify(real) }
+    )
+    expect(JSON.parse(out.dockerRegistrysAuth)[0].auth).to.equal('dXNlcjpwYXNz')
+  })
+
+  // Reviewer point 1: fetchConfig force-surfaces keys.privateKey as redacted even when the file
+  // has none (key comes from env). Pushing that back must neither be rejected nor saved as the
+  // literal — the field is simply dropped so the live key stands.
+  it('drops an unmappable keys.privateKey placeholder so it is never persisted', () => {
+    const out: any = restoreRedactedConfigValues(
+      { keys: { privateKey: REDACTED_PLACEHOLDER } },
+      { keys: {} }
+    )
+    expect(out.keys).to.not.have.property('privateKey')
+    expect(configContainsRedactedPlaceholder(out)).to.equal(false)
+  })
+
+  it('leaves an unmappable non-key secret placeholder in place (so the push is rejected)', () => {
+    // auth under a registry the live config does not hold maps to no real value: it stays, and
+    // the caller's safety-net check will refuse the push rather than guess a credential.
+    const out: any = restoreRedactedConfigValues(
+      { dockerRegistrysAuth: [{ registry: 'ghcr.io', auth: REDACTED_PLACEHOLDER }] },
+      {}
+    )
+    expect(configContainsRedactedPlaceholder(out)).to.equal(true)
+  })
+
+  it('does not mutate the pushed input or the reference', () => {
+    const pushed = { jwtSecret: REDACTED_PLACEHOLDER }
+    const reference = { jwtSecret: 'real-secret' }
+    restoreRedactedConfigValues(pushed, reference)
+    expect(pushed.jwtSecret).to.equal(REDACTED_PLACEHOLDER)
+    expect(reference.jwtSecret).to.equal('real-secret')
+  })
+
+  it('is a no-op on null / primitive input', () => {
+    expect(restoreRedactedConfigValues(null as any, {})).to.equal(null)
+    expect(restoreRedactedConfigValues(42 as any, {})).to.equal(42)
   })
 })

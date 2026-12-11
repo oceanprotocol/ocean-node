@@ -429,6 +429,106 @@ export function redactConfigSecrets<T>(config: T): T {
   return clone as T
 }
 
+/**
+ * Inverse of {@link redactConfigSecrets}, used by pushConfig to make the fetch -> edit -> push
+ * round-trip safe. A client (e.g. the dashboard) cannot know the node's real secrets, so the
+ * config it pushes carries the redaction markers of its fetchConfig response: secret fields hold
+ * the {@link REDACTED_PLACEHOLDER} literal, and credentialed URLs come back with their
+ * `user:pass@` userinfo stripped (and NO placeholder marker at all). Shallow-merging either over
+ * the live config would blank a real secret - the stripped URL silently so, because it looks like
+ * an ordinary value.
+ *
+ * This walks `incoming` against `reference` (the live/on-disk config the markers came from) and,
+ * wherever a leaf is still in its redacted form, restores the reference's real value:
+ *  - a secret field equal to the placeholder -> the reference's value, or, when the reference has
+ *    none (e.g. keys.privateKey, which fetchConfig surfaces as redacted even when the key lives in
+ *    env/KMS, not the file), the field is dropped so the placeholder is never persisted;
+ *  - a URL/URL-array field whose value equals the credential-stripped reference URL -> the
+ *    reference's credentialed URL;
+ *  - JSON-string fields (dockerRegistrysAuth, persistentStorage, dockerComputeEnvironments) are
+ *    parsed, restored inside against the reference's parsed value, and re-serialized.
+ *
+ * A genuinely changed value (a new secret, a different URL) does not match the redacted form and
+ * is kept as pushed. Returns a deep clone of `incoming`; `reference` is not mutated. Callers
+ * should still run {@link configContainsRedactedPlaceholder} on the result as a safety net: a
+ * placeholder that survives came from a path this cannot map and must not be written.
+ */
+export function restoreRedactedConfigValues<T>(incoming: T, reference: unknown): T {
+  if (!incoming || typeof incoming !== 'object') return incoming
+  const clone = structuredClone(incoming) as any
+
+  const restoreJsonStringField = (value: string, ref: unknown): string => {
+    let parsedValue: unknown
+    try {
+      parsedValue = JSON.parse(value)
+    } catch {
+      return value
+    }
+    if (!parsedValue || typeof parsedValue !== 'object') return value
+    let parsedRef: unknown = ref
+    if (typeof ref === 'string') {
+      try {
+        parsedRef = JSON.parse(ref)
+      } catch {
+        parsedRef = undefined
+      }
+    }
+    walk(parsedValue, parsedRef)
+    return JSON.stringify(parsedValue)
+  }
+
+  const walk = (node: any, ref: unknown): void => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        walk(node[i], Array.isArray(ref) ? ref[i] : undefined)
+      }
+      return
+    }
+    const refObj =
+      ref && typeof ref === 'object' && !Array.isArray(ref)
+        ? (ref as Record<string, unknown>)
+        : undefined
+    for (const key of Object.keys(node)) {
+      const refVal = refObj ? refObj[key] : undefined
+      if (CONFIG_SECRET_KEYS.has(key)) {
+        if (typeof node[key] === 'string' && node[key].includes(REDACTED_PLACEHOLDER)) {
+          if (refVal !== undefined) {
+            node[key] = refVal
+          } else if (key === 'privateKey') {
+            // keys.privateKey is the one secret fetchConfig surfaces as redacted even when it is
+            // absent from the file (the key comes from env/KMS). It maps to no file value, so drop
+            // it: the live config's key stands and the placeholder is never persisted.
+            delete node[key]
+          }
+          // Any other secret placeholder with no reference value is left in place on purpose: it
+          // came from a key the live config does not hold, so the caller's safety-net check
+          // (configContainsRedactedPlaceholder) rejects the push rather than guess a secret.
+        }
+      } else if (CONFIG_URL_KEYS.has(key) && typeof node[key] === 'string') {
+        if (typeof refVal === 'string' && node[key] === stripUrlUserinfo(refVal)) {
+          node[key] = refVal
+        }
+      } else if (CONFIG_URL_ARRAY_KEYS.has(key) && Array.isArray(node[key])) {
+        node[key] = node[key].map((v: unknown, i: number) => {
+          const r = Array.isArray(refVal) ? refVal[i] : undefined
+          return typeof v === 'string' &&
+            typeof r === 'string' &&
+            v === stripUrlUserinfo(r)
+            ? r
+            : v
+        })
+      } else if (CONFIG_JSON_STRING_KEYS.has(key) && typeof node[key] === 'string') {
+        node[key] = restoreJsonStringField(node[key], refVal)
+      } else {
+        walk(node[key], refVal)
+      }
+    }
+  }
+  walk(clone, reference)
+  return clone as T
+}
+
 export function buildMergedConfig(): OceanNodeConfig {
   const baseConfig = loadConfigFromFile()
   const privateKey = process.env.PRIVATE_KEY
