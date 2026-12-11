@@ -49,7 +49,10 @@ import { PolicyServer } from '../../policyServer/index.js'
 import { checkCredentials } from '../../../utils/credentials.js'
 import { checkAddressOnAccessList } from '../../../utils/accessList.js'
 import { ensureConsumerAllowedForPersistentStorageLocalfsFileObject } from '../../persistentStorage/PersistentStorageFactory.js'
-import { resolveComputeFileObject } from '../../c2d/compute_engine_docker.js'
+import {
+  resolveComputeFileObject,
+  isSpecifiedAlgorithmUnresolvable
+} from '../../c2d/compute_engine_docker.js'
 import { cJobsStarted } from '../../../telemetry/metrics.js'
 import {
   filterSubsidyByAllowedImages,
@@ -261,6 +264,27 @@ export class CommonComputeHandler extends CommandHandler {
       if (psAccess) {
         return psAccess
       }
+    }
+    return null
+  }
+
+  // Rejects a specified-but-unresolvable algorithm before any escrow lock. Provisioning (inside
+  // startComputeJob) already fails such a job, but that runs AFTER escrow.createLock, so the
+  // consumer's funds would be locked for a job that can never run the requested algorithm. The
+  // ddo+service binding that resolveComputeFileObject applies also catches a files blob that
+  // decrypts but belongs to another asset - which the paid checksum gate does not. rawcode and
+  // image-only algorithms resolve to nothing legitimately and are left untouched. Mirrors the
+  // provisioning-time guard and the initialize preflight (isSpecifiedAlgorithmUnresolvable).
+  protected async checkAlgorithmResolvable(
+    task: FreeComputeStartCommand,
+    node: OceanNode
+  ): Promise<P2PCommandResponse | null> {
+    const resolved = await resolveComputeFileObject(task.algorithm)
+    if (isSpecifiedAlgorithmUnresolvable(task.algorithm, resolved)) {
+      return buildComputeError(
+        400,
+        'The specified compute algorithm files object could not be resolved; the job cannot run'
+      )
     }
     return null
   }
@@ -771,6 +795,12 @@ export class PaidComputeStartHandler extends CommonComputeHandler {
       const outputResponse = await this.validateOutputs(task, node)
       if (outputResponse) {
         return outputResponse
+      }
+
+      // Reject a specified-but-unresolvable algorithm BEFORE locking funds (see the method).
+      const algoResolvableResponse = await this.checkAlgorithmResolvable(task, node)
+      if (algoResolvableResponse) {
+        return algoResolvableResponse
       }
 
       // let's lock the amount

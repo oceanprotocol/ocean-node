@@ -7601,8 +7601,7 @@ export class C2DEngineDocker extends C2DEngine {
         // ACL for persistent storage).
         const resolved = await resolveComputeFileObject(job.algorithm)
         if (!resolved) {
-          const hasSource = !!(job.algorithm.fileObject || job.algorithm.documentId)
-          if (hasSource) {
+          if (isSpecifiedAlgorithmUnresolvable(job.algorithm, resolved)) {
             // A file source WAS specified (inline fileObject, or documentId+serviceId) but could
             // not be resolved/decrypted/bound. Letting the container start without the requested
             // algorithm file would run the wrong code (or none), so fail provisioning instead of
@@ -8245,6 +8244,23 @@ export async function resolveComputeFileObject(
     CORE_LOGGER.error(`Unable to resolve compute file object: ${errorSummary(e)}`)
     return null
   }
+}
+
+/**
+ * True when an algorithm names a code source (an inline `fileObject` or a `documentId`) that
+ * `resolveComputeFileObject` could not resolve/decrypt/bind. Such a job can never run the
+ * requested algorithm, so it must be rejected - at provisioning, and (to avoid locking escrow
+ * for a job that cannot start) during initialize and the paid start pre-checks. Returns false
+ * for rawcode algorithms (the code is inline) and image-only jobs (no source), which legitimately
+ * have nothing to resolve.
+ */
+export function isSpecifiedAlgorithmUnresolvable(
+  algorithm: ComputeAlgorithm,
+  resolved: BaseFileObject | null
+): boolean {
+  if (algorithm?.meta?.rawcode && algorithm.meta.rawcode.length > 0) return false
+  const hasSource = !!(algorithm?.fileObject || algorithm?.documentId)
+  return hasSource && !resolved
 }
 
 export function getAlgorithmImage(algorithm: ComputeAlgorithm, jobId: string): string {

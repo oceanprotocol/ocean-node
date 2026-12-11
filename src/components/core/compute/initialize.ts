@@ -32,7 +32,8 @@ import { isOrderingAllowedForAsset } from '../handler/downloadHandler.js'
 import { getNonceAsNumber } from '../utils/nonceHandler.js'
 import {
   getAlgorithmImage,
-  resolveComputeFileObject
+  resolveComputeFileObject,
+  isSpecifiedAlgorithmUnresolvable
 } from '../../c2d/compute_engine_docker.js'
 
 import { Credentials, DDOManager, Service, isComputeService } from '@oceanprotocol/ddo-js'
@@ -280,8 +281,24 @@ export class ComputeInitializeHandler extends CommandHandler {
       for (const elem of [task.algorithm, ...task.datasets]) {
         // resolve encrypted / documentId+serviceId references so persistent-storage ACL
         // is validated here too (not only plaintext file objects)
-        const resolvedFileObject =
-          (await resolveComputeFileObject(elem)) ?? elem.fileObject
+        const resolved = await resolveComputeFileObject(elem)
+        // Reject here, before the consumer pays/orders, when the algorithm names a source that
+        // cannot be resolved: initialize is the price/order preflight, so failing now spares the
+        // consumer from locking escrow for a job that could never run the requested algorithm.
+        if (
+          elem === task.algorithm &&
+          isSpecifiedAlgorithmUnresolvable(task.algorithm, resolved)
+        ) {
+          return {
+            stream: null,
+            status: {
+              httpStatus: 400,
+              error:
+                'The specified compute algorithm files object could not be resolved; the job cannot run'
+            }
+          }
+        }
+        const resolvedFileObject = resolved ?? elem.fileObject
         const psAccess = await ensureConsumerAllowedForPersistentStorageLocalfsFileObject(
           node,
           task.consumerAddress,

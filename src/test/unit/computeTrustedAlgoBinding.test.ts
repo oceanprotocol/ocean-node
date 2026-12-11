@@ -530,6 +530,9 @@ describe('Start handlers bind the DDO container end-to-end (handler-level regres
     sinon.stub(handler, 'checkPersistentStorageAcl').resolves(null)
     sinon.stub(handler, 'validateOutputs').resolves(null)
     sinon.stub(handler, 'validateAssets').resolves(null)
+    // checkAlgorithmResolvable would 400 on the intentionally undecryptable test algorithm
+    // (makeNodeAndEngine disables decrypt); stub it to null so this suite can focus on the bind.
+    sinon.stub(handler, 'checkAlgorithmResolvable').resolves(null)
     // bindAndChecksumAlgorithm is intentionally NOT stubbed - it performs the bind.
   }
 
@@ -585,6 +588,30 @@ describe('Start handlers bind the DDO container end-to-end (handler-level regres
 
     expect(response.status.httpStatus).to.equal(200)
     assertBoundContainer(engine)
+  })
+
+  it('PaidComputeStartHandler rejects an unresolvable algorithm BEFORE locking funds', async () => {
+    const { node, engine } = makeNodeAndEngine()
+    const handler: any = new PaidComputeStartHandler(node)
+    const env: any = {
+      id: 'enginehash-env0',
+      maxJobDuration: 3600,
+      consumerAddress: '0xenv',
+      access: undefined
+    }
+    stubCommonHandlerSteps(handler, env)
+    sinon.stub(handler, 'enforceAlgoChecksums').returns(null)
+    // Exercise the REAL guard: makeNodeAndEngine disables decrypt, so the documentId-based
+    // algorithm cannot be resolved/bound and the job must be rejected before any escrow lock.
+    ;(handler.checkAlgorithmResolvable as sinon.SinonStub).restore()
+
+    const task = attackTask({ payment: { chainId: 8996, token: '0xtoken' } })
+    const response = await handler.handle(task)
+
+    expect(response.status.httpStatus).to.equal(400)
+    // crucially, no funds were locked and no job was started
+    expect(engine.escrow.createLock.called).to.equal(false)
+    expect(engine.startComputeJob.called).to.equal(false)
   })
 
   it('FreeComputeStartHandler runs the DDO container, not the client meta.container', async () => {
