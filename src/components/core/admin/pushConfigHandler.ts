@@ -108,8 +108,43 @@ export class PushConfigHandler extends AdminCommandHandler {
       delete mergedConfig.over
       await this.saveConfigToFile(mergedConfig)
 
+      const previousConfig = this.getOceanNode().getConfig()
       const newConfig = await getConfiguration(true, false)
       this.getOceanNode().setConfig(newConfig)
+
+      // Reload the persistent-storage backend when its config changed, so new S3 credentials/endpoint
+      // take effect immediately. The running backend captured the old options at construction (and
+      // caches its S3 client), so without this the handler would return 200 while bucket ops and new
+      // compute jobs keep using the OLD credentials until a restart. Validate eagerly: if the new
+      // backend cannot authenticate / reach its bucket, roll the push back (on-disk file + live
+      // config) and reject, rather than go live with a broken storage backend. addC2DEngines runs
+      // AFTER this so a failed reload has nothing else to undo.
+      const persistentStorageChanged =
+        JSON.stringify(previousConfig?.persistentStorage ?? null) !==
+        JSON.stringify(newConfig?.persistentStorage ?? null)
+      if (persistentStorageChanged) {
+        try {
+          await this.getOceanNode().reloadPersistentStorage()
+        } catch (error) {
+          CORE_LOGGER.error(
+            `Admin pushConfig: persistent storage reload failed, rolling back: ${error.message}`
+          )
+          await this.saveConfigToFile(currentConfig)
+          this.getOceanNode().setConfig(previousConfig)
+          return new Promise<P2PCommandResponse>((resolve) => {
+            resolve({
+              status: {
+                httpStatus: 400,
+                error:
+                  'persistentStorage configuration was rejected: the storage backend could not be ' +
+                  `initialized with the new settings (${error.message}). No changes were applied.`
+              },
+              stream: null
+            })
+          })
+        }
+      }
+
       await this.getOceanNode().addC2DEngines()
 
       const responseConfig = structuredClone(newConfig)

@@ -3611,7 +3611,12 @@ export class C2DEngineDocker extends C2DEngine {
     } catch (e) {
       CORE_LOGGER.error(`Job ${job.jobId}: container volume not found: ${e.message}`)
     }
-    // remove any S3 persistent-storage (volume-plugin) volumes created for this job
+    // remove any S3 persistent-storage (volume-plugin) volumes created for this job. Ordering is
+    // load-bearing: the algorithm container was stopped (PublishingResults) and removed above, and
+    // removing the last container referencing an rclone volume makes Docker unmount it, which flushes
+    // the plugin's VFS cache to S3. Combined with vfs-write-back=0s on the writable output mount (see
+    // PersistentStorageS3.buildVolumeMount), that drains any cached output writes BEFORE the volume is
+    // torn down here, so we never remove the volume with uploads still pending.
     await this.removePersistentStorageVolumes(job.jobId)
     try {
       // remove folders

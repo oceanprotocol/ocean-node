@@ -402,8 +402,13 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       // disk with never-uploaded data. Only a file opened read+write falls back to the on-disk
       // cache — the C2D engine caps that per job via `vfs-cache-max-size` (from the disk quota).
       'vfs-cache-mode': 'minimal',
-      // flush a closed file to S3 promptly (shrinks the window of not-yet-uploaded output)
-      'vfs-write-back': '5s',
+      // Write-back delay for the read+write files that fall back to the VFS cache (write-only files
+      // already stream straight through in 'minimal' mode). For a WRITABLE output mount use 0s —
+      // synchronous flush on close — so a just-closed file is never still buffered in the plugin's
+      // VFS cache when the job/service ends and removePersistentStorageVolumes tears the volume down,
+      // which would silently drop those not-yet-uploaded bytes. Read-only input mounts never write
+      // back, so the value is immaterial there; keep the small coalescing delay.
+      'vfs-write-back': readOnly ? '5s' : '0s',
       // evict a cached object this long after last use, to release disk
       'vfs-cache-max-age': '1h'
     }
