@@ -6,9 +6,12 @@ import {
   FS_IOC_FSSETXATTR,
   FS_IOC_SETFLAGS,
   FS_IOC32_SETFLAGS,
+  DANGEROUS_SYSCALL_DENYLIST,
   buildBucketQuotaSeccompProfile,
   bucketQuotaSeccompSecurityOpt,
   hasWritableBucketMount,
+  isBucketQuotaSeccompEnabled,
+  isExplicitlyFalse,
   _resetBucketQuotaSeccompCache
 } from '../../components/c2d/seccomp.js'
 
@@ -16,26 +19,41 @@ describe('c2d bucket-quota seccomp guard', () => {
   beforeEach(() => _resetBucketQuotaSeccompCache())
 
   // The denied request lives in `valueTwo` (the masked-equality datum); `value` is the mask.
-  function denyValues(profile: any): number[] {
+  function ioctlDenyValues(profile: any): number[] {
     return (profile.syscalls as any[])
       .filter((r) => r.names?.includes('ioctl') && r.action === 'SCMP_ACT_ERRNO')
       .flatMap((r) => (r.args ?? []).map((a: any) => a.valueTwo))
   }
 
-  it('denies the project-id / inode-flag ioctls on a fallback (no base) profile', () => {
+  // Does any rule UNCONDITIONALLY allow this syscall? Such a rule would shadow our conditional
+  // ioctl deny (libseccomp keeps one rule, the unconditional allow wins) and must never survive.
+  function unconditionallyAllows(profile: any, name: string): boolean {
+    return (profile.syscalls as any[]).some(
+      (r) =>
+        r.action === 'SCMP_ACT_ALLOW' &&
+        (!r.args || r.args.length === 0) &&
+        (r.names ?? []).includes(name)
+    )
+  }
+
+  it('builds an allow-default profile that denies the project-id / inode-flag ioctls', () => {
     const profile = buildBucketQuotaSeccompProfile()
+    // MUST be allow-default: a conditional ioctl deny only binds when nothing in the filter allows
+    // ioctl unconditionally (see components/c2d/seccomp.ts).
     expect(profile.defaultAction).to.equal('SCMP_ACT_ALLOW')
-    const values = denyValues(profile)
-    expect(values).to.include.members([
+    expect(unconditionallyAllows(profile, 'ioctl')).to.equal(false)
+    expect(ioctlDenyValues(profile)).to.include.members([
       FS_IOC_FSSETXATTR,
       FS_IOC_SETFLAGS,
       FS_IOC32_SETFLAGS
     ])
-    // every deny rule returns EPERM and matches ioctl arg index 1 (the request number) with a
-    // MASKED low-32-bit compare, so a high-bit-aliased request (request | 0x100000000, which the
-    // kernel truncates back to the same cmd) is denied too — a plain SCMP_CMP_EQ would miss it.
-    for (const rule of profile.syscalls as any[]) {
-      expect(rule.action).to.equal('SCMP_ACT_ERRNO')
+    // every ioctl deny returns EPERM and matches arg index 1 (the request number) with a MASKED
+    // low-32-bit compare, so a high-bit-aliased request (request | 0x100000000, which the kernel
+    // truncates back to the same cmd) is denied too — a plain SCMP_CMP_EQ would miss it.
+    const ioctlRules = (profile.syscalls as any[]).filter(
+      (r) => r.names?.includes('ioctl') && r.action === 'SCMP_ACT_ERRNO'
+    )
+    for (const rule of ioctlRules) {
       expect(rule.errnoRet).to.equal(1)
       expect(rule.args[0].index).to.equal(1)
       expect(rule.args[0].op).to.equal('SCMP_CMP_MASKED_EQ')
@@ -43,54 +61,132 @@ describe('c2d bucket-quota seccomp guard', () => {
     }
   })
 
-  it('prepends deny rules to a base profile, preserving its defaultAction and syscalls', () => {
-    const base = {
-      defaultAction: 'SCMP_ACT_ERRNO',
-      syscalls: [{ names: ['read', 'write'], action: 'SCMP_ACT_ALLOW' }]
+  it('ERRNO-denies the dangerous-syscall denylist (restores hardening lost by allow-default)', () => {
+    const profile = buildBucketQuotaSeccompProfile()
+    const denied = new Set<string>()
+    for (const r of profile.syscalls as any[]) {
+      if (r.action === 'SCMP_ACT_ERRNO' && (!r.args || r.args.length === 0)) {
+        for (const n of r.names ?? []) denied.add(n)
+      }
     }
-    const profile = buildBucketQuotaSeccompProfile(base as any)
-    expect(profile.defaultAction).to.equal('SCMP_ACT_ERRNO')
-    // 3 deny rules first, then the base's own rule(s)
-    expect(profile.syscalls).to.have.length(4)
-    expect(denyValues(profile)).to.include.members([FS_IOC_FSSETXATTR])
-    const last = (profile.syscalls as any[])[3]
-    expect(last.names).to.deep.equal(['read', 'write'])
-    // input is not mutated
-    expect((base.syscalls as any[]).length).to.equal(1)
+    for (const name of [
+      'keyctl',
+      'bpf',
+      'ptrace',
+      'mount',
+      'init_module',
+      'userfaultfd'
+    ]) {
+      expect(denied.has(name), `expected ${name} denied`).to.equal(true)
+    }
+    // the denylist must never contain a syscall legit runtimes need (threads/fork)
+    for (const name of ['clone', 'clone3', 'fork', 'read', 'write'])
+      expect(DANGEROUS_SYSCALL_DENYLIST).to.not.include(name)
   })
 
-  it('returns null when the guard is disabled, a seccomp= opt when enabled', () => {
-    expect(bucketQuotaSeccompSecurityOpt(undefined)).to.equal(null)
-    expect(bucketQuotaSeccompSecurityOpt('false')).to.equal(null)
+  it('ignores a DENY-default base profile (it cannot be layered) and uses the built-in one', () => {
+    const base = {
+      defaultAction: 'SCMP_ACT_ERRNO',
+      syscalls: [{ names: ['ioctl', 'read', 'write'], action: 'SCMP_ACT_ALLOW' }]
+    }
+    const profile = buildBucketQuotaSeccompProfile(base as any)
+    expect(profile.defaultAction).to.equal('SCMP_ACT_ALLOW')
+    // the base's unconditional ioctl allow must NOT have been carried over
+    expect(unconditionallyAllows(profile, 'ioctl')).to.equal(false)
+    // and the ioctl denies are present
+    expect(ioctlDenyValues(profile)).to.include(FS_IOC_FSSETXATTR)
+  })
+
+  it('merges an ALLOW-default base but strips unconditional allows of the denied syscalls', () => {
+    const base = {
+      defaultAction: 'SCMP_ACT_ALLOW',
+      syscalls: [
+        // unconditional ioctl allow + a denied syscall: both must be stripped so our denies bind
+        { names: ['ioctl', 'read', 'keyctl'], action: 'SCMP_ACT_ALLOW' },
+        // an operator's own extra deny is preserved
+        { names: ['extra_syscall_name'], action: 'SCMP_ACT_ERRNO', errnoRet: 1 }
+      ]
+    }
+    const profile = buildBucketQuotaSeccompProfile(base as any)
+    expect(profile.defaultAction).to.equal('SCMP_ACT_ALLOW')
+    expect(unconditionallyAllows(profile, 'ioctl')).to.equal(false)
+    expect(unconditionallyAllows(profile, 'keyctl')).to.equal(false)
+    // the harmless `read` name survived the sanitized allow rule
+    expect(unconditionallyAllows(profile, 'read')).to.equal(true)
+    // operator's extra deny preserved
+    expect(
+      (profile.syscalls as any[]).some((r) => r.names?.includes('extra_syscall_name'))
+    ).to.equal(true)
+    // ioctl denies still bind
+    expect(ioctlDenyValues(profile)).to.include(FS_IOC_FSSETXATTR)
+    // input not mutated
+    expect((base.syscalls as any[])[0].names).to.deep.equal(['ioctl', 'read', 'keyctl'])
+  })
+
+  it('bucketQuotaSeccompSecurityOpt: null when disabled, a seccomp= opt when enabled', () => {
+    expect(bucketQuotaSeccompSecurityOpt(false)).to.equal(null)
     _resetBucketQuotaSeccompCache()
-    const opt = bucketQuotaSeccompSecurityOpt('true')
+    const opt = bucketQuotaSeccompSecurityOpt(true)
     expect(opt).to.be.a('string')
     expect(opt!.startsWith('seccomp=')).to.equal(true)
     const parsed = JSON.parse(opt!.slice('seccomp='.length))
-    expect(denyValues(parsed)).to.include(FS_IOC_FSSETXATTR)
+    expect(parsed.defaultAction).to.equal('SCMP_ACT_ALLOW')
+    expect(ioctlDenyValues(parsed)).to.include(FS_IOC_FSSETXATTR)
   })
 
-  it('layers the deny rules onto a configured base profile file', () => {
+  it('loads a configured ALLOW-default base profile file and strips its unconditional ioctl allow', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seccomp-'))
     const file = path.join(dir, 'base.json')
     fs.writeFileSync(
       file,
       JSON.stringify({
-        defaultAction: 'SCMP_ACT_ERRNO',
+        defaultAction: 'SCMP_ACT_ALLOW',
         syscalls: [{ names: ['ioctl'], action: 'SCMP_ACT_ALLOW' }]
       })
     )
     try {
       _resetBucketQuotaSeccompCache()
-      const opt = bucketQuotaSeccompSecurityOpt('true', file)
+      const opt = bucketQuotaSeccompSecurityOpt(true, file)
       const parsed = JSON.parse(opt!.slice('seccomp='.length))
-      expect(parsed.defaultAction).to.equal('SCMP_ACT_ERRNO')
-      // deny rules come before the base's allow-all ioctl, so they win
-      expect((parsed.syscalls as any[])[0].action).to.equal('SCMP_ACT_ERRNO')
-      expect(denyValues(parsed)).to.include.members([FS_IOC_FSSETXATTR, FS_IOC_SETFLAGS])
+      expect(parsed.defaultAction).to.equal('SCMP_ACT_ALLOW')
+      expect(unconditionallyAllows(parsed, 'ioctl')).to.equal(false)
+      expect(ioctlDenyValues(parsed)).to.include.members([
+        FS_IOC_FSSETXATTR,
+        FS_IOC_SETFLAGS
+      ])
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('falls back to the built-in profile when the configured base file is unreadable', () => {
+    _resetBucketQuotaSeccompCache()
+    const opt = bucketQuotaSeccompSecurityOpt(true, '/nonexistent/seccomp-base.json')
+    const parsed = JSON.parse(opt!.slice('seccomp='.length))
+    expect(parsed.defaultAction).to.equal('SCMP_ACT_ALLOW')
+    expect(ioctlDenyValues(parsed)).to.include(FS_IOC_FSSETXATTR)
+  })
+
+  it('isBucketQuotaSeccompEnabled: explicit true, or default-on under quota enforcement', () => {
+    // explicitly enabled regardless of enforcement
+    expect(isBucketQuotaSeccompEnabled('true', false)).to.equal(true)
+    expect(isBucketQuotaSeccompEnabled(true, false)).to.equal(true)
+    // unset: off without enforcement, ON with enforcement
+    expect(isBucketQuotaSeccompEnabled(undefined, false)).to.equal(false)
+    expect(isBucketQuotaSeccompEnabled(undefined, true)).to.equal(true)
+    // explicit opt-out wins even under enforcement
+    expect(isBucketQuotaSeccompEnabled('false', true)).to.equal(false)
+    expect(isBucketQuotaSeccompEnabled(false, true)).to.equal(false)
+  })
+
+  it('isExplicitlyFalse: only an explicit falsey value, not an unset one', () => {
+    expect(isExplicitlyFalse(undefined)).to.equal(false)
+    expect(isExplicitlyFalse('false')).to.equal(true)
+    expect(isExplicitlyFalse('0')).to.equal(true)
+    expect(isExplicitlyFalse('no')).to.equal(true)
+    expect(isExplicitlyFalse(false)).to.equal(true)
+    expect(isExplicitlyFalse('true')).to.equal(false)
+    expect(isExplicitlyFalse(true)).to.equal(false)
   })
 
   it('hasWritableBucketMount: only an rw buckets[] entry or an outputBucketId counts', () => {
@@ -105,13 +201,5 @@ describe('c2d bucket-quota seccomp guard', () => {
     ).to.equal(true)
     // an output bucket is always mounted rw
     expect(hasWritableBucketMount({ outputBucketId: 'b1' })).to.equal(true)
-  })
-
-  it('falls back to the minimal base when the configured base file is unreadable', () => {
-    _resetBucketQuotaSeccompCache()
-    const opt = bucketQuotaSeccompSecurityOpt('true', '/nonexistent/seccomp-base.json')
-    const parsed = JSON.parse(opt!.slice('seccomp='.length))
-    expect(parsed.defaultAction).to.equal('SCMP_ACT_ALLOW')
-    expect(denyValues(parsed)).to.include(FS_IOC_FSSETXATTR)
   })
 })

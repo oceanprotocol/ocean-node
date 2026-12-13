@@ -35,7 +35,11 @@ import {
 import { ValidateParams } from '../httpRoutes/validateCommands.js'
 import { EncryptMethod } from '../../@types/fileObject.js'
 import { CORE_LOGGER } from '../../utils/logging/common.js'
-import { bucketQuotaSeccompSecurityOpt, hasWritableBucketMount } from './seccomp.js'
+import {
+  bucketQuotaSeccompSecurityOpt,
+  hasWritableBucketMount,
+  isBucketQuotaSeccompEnabled
+} from './seccomp.js'
 import { DockerRegistryAuthSchema } from '../../utils/config/schemas.js'
 
 /**
@@ -1139,14 +1143,17 @@ export abstract class C2DEngine {
   // applied. Added to compute and service containers so an rw-bucket workload cannot re-tag files'
   // project ids to escape/forge their kernel disk quota (see components/c2d/seccomp.ts). It is
   // ONLY useful — and only applied — when the container has a writable bucket mount; applying it
-  // otherwise is pointless overhead and needlessly replaces Docker's default seccomp profile.
+  // otherwise is pointless overhead. The guard defaults ON when kernel disk quotas are enforced
+  // (an enforced quota a workload can trivially escape is a false guarantee); operators opt out
+  // with C2D_BUCKET_SECCOMP_GUARD=false.
   protected bucketQuotaSeccompOpt(hasRwBucketMount: boolean): string | null {
     if (!hasRwBucketMount) return null
     const cfg = this.getConfig()
-    return bucketQuotaSeccompSecurityOpt(
+    const enabled = isBucketQuotaSeccompEnabled(
       cfg?.c2dBucketSeccompGuard,
-      cfg?.c2dSeccompBaseProfilePath
+      cfg?.persistentStorage?.quotaEnforced === true
     )
+    return bucketQuotaSeccompSecurityOpt(enabled, cfg?.c2dSeccompBaseProfilePath)
   }
 
   public async checkEncryptedDockerRegistryAuth(

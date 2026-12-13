@@ -12,19 +12,37 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
  * sequential id (PROJECT_ID_BASE=100000, predictable → fills another tenant's quota). It can also
  * set the immutable flag (+i) so the node's later `chattr -p` fails (a startup DoS).
  *
- * The only per-container lever that stops this regardless of filesystem is a seccomp filter on the
- * ioctl(2) requests that carry the project id / inode flags. We layer those deny rules on top of a
- * base profile (ideally Docker's default, via C2D_SECCOMP_BASE_PROFILE_PATH) and pass the result
- * as a `seccomp=<json>` SecurityOpt on compute and service containers. Layering a conditional
- * `ioctl` deny over a base that also allows `ioctl` unconditionally is exactly how Docker's own
- * default profile denies TIOCSTI/TIOCLINUX, so the conditional deny takes effect on that base too.
+ * The only per-container lever that stops this regardless of filesystem is a seccomp filter that
+ * ERRNO-denies the ioctl(2) requests carrying the project id / inode flags. We attach the result
+ * as a `seccomp=<json>` SecurityOpt on compute and service containers.
  *
- * The comparison is a MASKED equality on the low 32 bits (SCMP_CMP_MASKED_EQ, mask 0xffffffff), not
- * a plain SCMP_CMP_EQ: seccomp inspects the raw 64-bit syscall register, but the kernel truncates
- * `ioctl`'s `cmd` to `unsigned int` AFTER the filter runs, so a plain exact match on the full
- * register is bypassable by setting any high bit (e.g. request | 0x100000000) — the kernel still
- * performs the dangerous request while the exact-match rule misses it. Masking to the low 32 bits
- * denies every such alias.
+ * WHY THE PROFILE IS defaultAction=ALLOW (and why we do NOT "layer" onto Docker's default).
+ * -----------------------------------------------------------------------------------------
+ * A conditional `ioctl` deny only takes effect when NOTHING in the same filter allows `ioctl`
+ * unconditionally. libseccomp (and therefore runc/containerd) collapses a syscall that has both an
+ * unconditional rule and a conditional rule of a *different* action down to ONE rule, and the
+ * unconditional one WINS — in BOTH insertion orders (see libseccomp issue #499; the kernel's
+ * "most-restrictive-wins" precedence applies only ACROSS stacked filters, never within the single
+ * filter Docker installs). Docker's own default profile allows `ioctl` unconditionally (it does NOT
+ * arg-filter it — TIOCSTI is handled by the kernel's CONFIG_LEGACY_TIOCSTI, not by this profile),
+ * so prepending/appending our conditional deny onto Docker's default is silently dropped and the
+ * quota escape succeeds. The guard therefore builds its OWN allow-default profile in which `ioctl`
+ * is never unconditionally allowed, so the conditional denies bind; benign `ioctl` requests fall
+ * through to the ALLOW default and keep working.
+ *
+ * Because a bare allow-default profile would drop the syscall hardening Docker's deny-default
+ * profile gives for free, we restore a focused slice of it: an explicit ERRNO denylist of dangerous
+ * syscalls no data-processing algorithm needs (DANGEROUS_SYSCALL_DENYLIST). These are unconditional
+ * ERRNO rules on distinct syscalls, so they coexist with the allow default and with the ioctl
+ * denies without the collision above. The containers also already run with CapDrop:['ALL'] +
+ * no-new-privileges, which blocks most of what Docker's default seccomp profile would.
+ *
+ * The ioctl comparison is a MASKED equality on the low 32 bits (SCMP_CMP_MASKED_EQ, mask
+ * 0xffffffff), not a plain SCMP_CMP_EQ: seccomp inspects the raw 64-bit syscall register, but the
+ * kernel truncates `ioctl`'s `cmd` to `unsigned int` AFTER the filter runs, so a plain exact match
+ * on the full register is bypassable by setting any high bit (e.g. request | 0x100000000) — the
+ * kernel still performs the dangerous request while the exact-match rule misses it. Masking to the
+ * low 32 bits denies every such alias.
  */
 
 // ioctl request numbers (x86_64 / arm64 share these values).
@@ -36,6 +54,51 @@ const DENY_IOCTL_REQUESTS = [FS_IOC_FSSETXATTR, FS_IOC_SETFLAGS, FS_IOC32_SETFLA
 
 // Compare only the low 32 bits of the ioctl request: the kernel ignores the high bits of `cmd`.
 const IOCTL_REQUEST_MASK = 0xffffffff
+
+// Dangerous syscalls ERRNO-denied unconditionally to restore a focused slice of Docker's default
+// hardening that a plain allow-default profile would drop. Every entry is privilege-escalation /
+// container-escape / kernel attack surface that a data-processing algorithm never issues, and most
+// are already cap-gated (so denying them is defense-in-depth, not new breakage). Deliberately does
+// NOT touch `clone`/`clone3`/`fork` (threads) or anything a normal runtime needs. Kept as an
+// exported constant so it is reviewable and testable.
+export const DANGEROUS_SYSCALL_DENYLIST = [
+  // kernel keyring (no capability required — a real in-container attack surface)
+  'add_key',
+  'keyctl',
+  'request_key',
+  // eBPF / perf / kernel instrumentation
+  'bpf',
+  'perf_event_open',
+  // cross-process inspection & injection within the container's pid namespace
+  'ptrace',
+  'process_vm_readv',
+  'process_vm_writev',
+  // userfaultfd — a classic exploitation primitive, unused by compute
+  'userfaultfd',
+  // mount / namespace manipulation (cap-gated, but defense-in-depth against userns escapes)
+  'mount',
+  'umount2',
+  'pivot_root',
+  'move_mount',
+  'open_tree',
+  'fsopen',
+  'fsconfig',
+  'fsmount',
+  'fspick',
+  'unshare',
+  'setns',
+  // kernel modules / kexec / reboot / swap / accounting (all cap-gated)
+  'init_module',
+  'finit_module',
+  'delete_module',
+  'kexec_load',
+  'kexec_file_load',
+  'reboot',
+  'swapon',
+  'swapoff',
+  'acct',
+  'quotactl'
+]
 
 export interface SeccompProfile {
   defaultAction: string
@@ -51,18 +114,17 @@ interface SeccompSyscallRule {
   [key: string]: unknown
 }
 
-// Minimal fallback base used only when no base profile is configured. defaultAction ALLOW keeps
-// the container working but does NOT carry Docker's default syscall hardening — operators who want
-// that should point C2D_SECCOMP_BASE_PROFILE_PATH at Docker's default profile and the guard layers
-// the deny rules on top. These containers already run with CapDrop: ['ALL'] + no-new-privileges.
-const FALLBACK_BASE: SeccompProfile = { defaultAction: 'SCMP_ACT_ALLOW', syscalls: [] }
+// Actions that ALLOW a syscall through. A base profile's unconditional rule with one of these
+// actions, for a syscall we deny, would shadow our deny (libseccomp keeps one rule, the
+// unconditional allow wins — see the header comment), so we strip such entries when merging a base.
+const ALLOW_ACTIONS = new Set(['SCMP_ACT_ALLOW', 'SCMP_ACT_LOG', 'SCMP_ACT_NOTIFY'])
 
-// Returns `base` with the ioctl deny rules PREPENDED to its syscalls, so they take precedence over
-// any later allow-all `ioctl` entry in the base profile. Does not mutate the input.
-export function buildBucketQuotaSeccompProfile(base?: SeccompProfile): SeccompProfile {
-  const src = base ?? FALLBACK_BASE
-  const existing = Array.isArray(src.syscalls) ? src.syscalls : []
-  const denies: SeccompSyscallRule[] = DENY_IOCTL_REQUESTS.map((request) => ({
+// The syscalls our profile denies and therefore must never be left unconditionally allowed by a
+// merged base profile.
+const DENIED_SYSCALL_NAMES = new Set(['ioctl', ...DANGEROUS_SYSCALL_DENYLIST])
+
+function ioctlDenyRules(): SeccompSyscallRule[] {
+  return DENY_IOCTL_REQUESTS.map((request) => ({
     names: ['ioctl'],
     action: 'SCMP_ACT_ERRNO',
     errnoRet: 1, // EPERM
@@ -77,7 +139,73 @@ export function buildBucketQuotaSeccompProfile(base?: SeccompProfile): SeccompPr
       }
     ]
   }))
-  return { ...src, syscalls: [...denies, ...existing] }
+}
+
+function dangerousSyscallDenyRules(): SeccompSyscallRule[] {
+  return [
+    {
+      names: [...DANGEROUS_SYSCALL_DENYLIST],
+      action: 'SCMP_ACT_ERRNO',
+      errnoRet: 1 // EPERM
+    }
+  ]
+}
+
+// Returns a copy of `base`'s syscall rules with every entry that would unconditionally ALLOW one of
+// the syscalls we deny removed (an unconditional `ioctl`/denylist allow would shadow our deny — see
+// the header comment). A rule naming only denied syscalls is dropped; a rule naming a mix keeps its
+// other names. Conditional (args) rules and non-allow rules are preserved untouched.
+function sanitizeBaseRules(rules: SeccompSyscallRule[]): SeccompSyscallRule[] {
+  const out: SeccompSyscallRule[] = []
+  for (const rule of rules) {
+    const isUnconditionalAllow =
+      ALLOW_ACTIONS.has(rule.action) && (!rule.args || rule.args.length === 0)
+    if (!isUnconditionalAllow) {
+      out.push(rule)
+      continue
+    }
+    const kept = (rule.names ?? []).filter((n) => !DENIED_SYSCALL_NAMES.has(n))
+    if (kept.length === 0) continue // the whole rule was denied syscalls — drop it
+    out.push({ ...rule, names: kept })
+  }
+  return out
+}
+
+/**
+ * Builds the bucket-quota guard profile: an allow-default profile whose syscalls are the ioctl
+ * project-id denies, the dangerous-syscall denylist, and (optionally) the sanitized rules of a
+ * supplied base profile. Always `defaultAction: SCMP_ACT_ALLOW` so the conditional ioctl denies
+ * bind (see the header comment). Does not mutate the input.
+ *
+ * A supplied `base` is only useful as EXTRA allow/deny rules on top of the allow default — e.g. an
+ * operator's own curated allow-default profile. A deny-default base (such as Docker's own default
+ * profile) CANNOT be honored here: its implicit hardening lives in its default action, which we
+ * must override to ALLOW for the ioctl denies to work, and keeping its default would ERRNO every
+ * un-listed syscall and break the container. Such a base is ignored with a warning; use
+ * DANGEROUS_SYSCALL_DENYLIST (built in) for hardening instead.
+ */
+export function buildBucketQuotaSeccompProfile(base?: SeccompProfile): SeccompProfile {
+  let baseRules: SeccompSyscallRule[] = []
+  if (base) {
+    if (
+      typeof base.defaultAction === 'string' &&
+      base.defaultAction !== 'SCMP_ACT_ALLOW'
+    ) {
+      CORE_LOGGER.warn(
+        `bucket-quota seccomp guard: base profile has defaultAction="${base.defaultAction}" ` +
+          `(not SCMP_ACT_ALLOW); a deny-default base cannot be layered (the ioctl denies would be ` +
+          `shadowed, see components/c2d/seccomp.ts) — ignoring it and using the built-in ` +
+          `allow-default profile with the dangerous-syscall denylist.`
+      )
+    } else {
+      const existing = Array.isArray(base.syscalls) ? base.syscalls : []
+      baseRules = sanitizeBaseRules(existing)
+    }
+  }
+  return {
+    defaultAction: 'SCMP_ACT_ALLOW',
+    syscalls: [...ioctlDenyRules(), ...dangerousSyscallDenyRules(), ...baseRules]
+  }
 }
 
 function loadBaseProfile(profilePath?: string): SeccompProfile | undefined {
@@ -91,34 +219,43 @@ function loadBaseProfile(profilePath?: string): SeccompProfile | undefined {
     }
     return parsed as SeccompProfile
   } catch (e: any) {
-    // Fall back to the minimal base (logged): a broken base path must not silently drop the guard,
-    // and must not crash container creation either.
+    // Fall back to the built-in profile (logged): a broken base path must not silently drop the
+    // guard, and must not crash container creation either.
     CORE_LOGGER.error(
       `C2D_SECCOMP_BASE_PROFILE_PATH="${profilePath}" could not be loaded (${
         e?.message ?? e
-      }); using the minimal fallback base for the bucket-quota seccomp guard`
+      }); using the built-in allow-default profile for the bucket-quota seccomp guard`
     )
     return undefined
   }
 }
 
-function isTruthy(v: unknown): boolean {
+export function isTruthy(v: unknown): boolean {
   if (typeof v === 'boolean') return v
   if (typeof v === 'string') return ['true', '1', 'yes'].includes(v.trim().toLowerCase())
   return false
 }
 
-// A compute/service job has a WRITABLE bucket mount when it declares an rw `buckets[]` entry or an
-// `outputBucketId` (always mounted rw at /data/outputs). Only such a mount gives the workload a
-// file it owns on a project-quota tree — the sole case the bucket-quota seccomp guard protects —
-// so the guard is applied only then (otherwise it is useless overhead that drops Docker's default
-// profile for nothing).
-export function hasWritableBucketMount(
-  job: { buckets?: { mode?: string }[]; outputBucketId?: string } | null | undefined
+// Whether a config value explicitly disables the guard (as opposed to being merely unset).
+export function isExplicitlyFalse(v: unknown): boolean {
+  if (typeof v === 'boolean') return v === false
+  if (typeof v === 'string') return ['false', '0', 'no'].includes(v.trim().toLowerCase())
+  return false // undefined / unset is NOT an explicit opt-out
+}
+
+/**
+ * Resolves whether the bucket-quota seccomp guard is active. It is ON when explicitly enabled, OR
+ * when kernel disk quotas are enforced and it has not been explicitly disabled — an enforced quota
+ * that any rw-bucket workload can trivially escape is a false guarantee, so the guard defaults ON
+ * under enforcement (operators opt out with C2D_BUCKET_SECCOMP_GUARD=false).
+ */
+export function isBucketQuotaSeccompEnabled(
+  guard: boolean | string | undefined,
+  quotaEnforced: boolean
 ): boolean {
-  if (!job) return false
-  if (job.outputBucketId) return true
-  return (job.buckets ?? []).some((b) => (b?.mode ?? 'ro') === 'rw')
+  if (isTruthy(guard)) return true
+  if (quotaEnforced && !isExplicitlyFalse(guard)) return true
+  return false
 }
 
 let cached: { key: string; opt: string } | undefined
@@ -129,10 +266,10 @@ let cached: { key: string; opt: string } | undefined
  * (keyed by base path) so the profile JSON is built once.
  */
 export function bucketQuotaSeccompSecurityOpt(
-  enabled: boolean | string | undefined,
+  enabled: boolean,
   basePath?: string
 ): string | null {
-  if (!isTruthy(enabled)) return null
+  if (!enabled) return null
   const key = basePath ?? ''
   if (cached && cached.key === key) return cached.opt
   const profile = buildBucketQuotaSeccompProfile(loadBaseProfile(basePath))
@@ -144,4 +281,16 @@ export function bucketQuotaSeccompSecurityOpt(
 // Test-only: drop the memoized profile so a test can exercise a different base path.
 export function _resetBucketQuotaSeccompCache(): void {
   cached = undefined
+}
+
+// A compute/service job has a WRITABLE bucket mount when it declares an rw `buckets[]` entry or an
+// `outputBucketId` (always mounted rw at /data/outputs). Only such a mount gives the workload a
+// file it owns on a project-quota tree — the sole case the bucket-quota seccomp guard protects —
+// so the guard is applied only then (otherwise it is useless overhead).
+export function hasWritableBucketMount(
+  job: { buckets?: { mode?: string }[]; outputBucketId?: string } | null | undefined
+): boolean {
+  if (!job) return false
+  if (job.outputBucketId) return true
+  return (job.buckets ?? []).some((b) => (b?.mode ?? 'ro') === 'rw')
 }

@@ -215,14 +215,17 @@ export interface OceanNodeConfig {
   // ON-18: extra token-realm hosts trusted to receive registry credentials, kept separate from
   // allowedDockerRegistries. Built-in realms (Docker Hub, GitLab) are always trusted.
   allowedDockerRegistryRealms?: string[]
-  // Bucket-quota seccomp guard (see components/c2d/seccomp.ts). When truthy, a compute/service
-  // container THAT MOUNTS A WRITABLE BUCKET (rw buckets[] entry or an outputBucketId) gets a
-  // seccomp profile denying the ioctls a workload could use to re-tag a file's project id (escape
-  // / forge a per-bucket kernel disk quota). Not applied to containers without an rw bucket mount.
-  // Env arrives as a string.
+  // Bucket-quota seccomp guard (see components/c2d/seccomp.ts). When truthy — or by default when
+  // kernel disk quotas are enforced (quotaEnforced) and this is not explicitly false — a
+  // compute/service container THAT MOUNTS A WRITABLE BUCKET (rw buckets[] entry or an
+  // outputBucketId) gets a seccomp profile denying the ioctls a workload could use to re-tag a
+  // file's project id (escape / forge a per-bucket kernel disk quota). Not applied to containers
+  // without an rw bucket mount. Env arrives as a string.
   c2dBucketSeccompGuard?: boolean | string
-  // Optional path to a base seccomp profile (ideally Docker's default) the guard layers its deny
-  // rules on top of. Omitted ⇒ a minimal allow-all base (no Docker default hardening; logged).
+  // Optional path to an operator's own ALLOW-default seccomp profile whose rules are merged into
+  // the guard profile (unconditional allows for the denied syscalls are stripped so they still
+  // bind). A DENY-default base (e.g. Docker's own default profile) cannot be layered and is ignored
+  // with a warning — see the header comment in components/c2d/seccomp.ts.
   c2dSeccompBaseProfilePath?: string
   // ON-07: operator-supplied extra request headers allowed through to the upstream when a
   // caller provides `file.headers`. EXTENDS the built-in default allow-list

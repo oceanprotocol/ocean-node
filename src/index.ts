@@ -33,6 +33,7 @@ import {
   type QuotaSupport
 } from './components/persistentStorage/quotaSupport.js'
 import { PersistentStorageLocalFS } from './components/persistentStorage/PersistentStorageLocalFS.js'
+import { isExplicitlyFalse } from './components/c2d/seccomp.js'
 import type { OceanNodeDBConfig } from './@types/OceanNode.js'
 // Telemetry gauge registration. These modules depend on `@opentelemetry/api` only (no SDK), so
 // importing them here does not pull the OTel SDK into the graph ahead of the `--import` bootstrap
@@ -197,6 +198,18 @@ async function checkAndApplyPersistentStorageQuota(
         process.exit(1)
       }
       OCEAN_NODE_LOGGER.error(`Quota reconcile failed: ${detail}`)
+    }
+    // Hard quotas are in place, but an rw-bucket workload can re-tag its files' project id to
+    // escape/forge them unless the bucket-quota seccomp guard is attached (see components/c2d/
+    // seccomp.ts). The guard defaults ON under enforcement, so warn only when it has been explicitly
+    // disabled: the enforced quota is then a false guarantee for rw bucket mounts.
+    if (enforced && isExplicitlyFalse(cfg.c2dBucketSeccompGuard)) {
+      OCEAN_NODE_LOGGER.warn(
+        `PERSISTENT_STORAGE_QUOTA_ENFORCED is on but C2D_BUCKET_SECCOMP_GUARD is disabled: an ` +
+          `rw-bucket compute/service workload can re-tag its files' project id (ioctl ` +
+          `FS_IOC_FSSETXATTR) to ESCAPE its own quota or FORGE another bucket's — CapDrop:[ALL] ` +
+          `does not stop this. Remove C2D_BUCKET_SECCOMP_GUARD=false to restore the guard.`
+      )
     }
     return
   }

@@ -669,12 +669,15 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
   C2D_BUCKET_SECCOMP_GUARD: {
     // When true, compute/service containers get a seccomp profile denying the project-id/flag
     // ioctls, so an rw-bucket workload cannot escape or forge its per-bucket kernel disk quota.
+    // Defaults ON when PERSISTENT_STORAGE_QUOTA_ENFORCED is set; set to false to opt out.
     name: 'C2D_BUCKET_SECCOMP_GUARD',
     value: process.env.C2D_BUCKET_SECCOMP_GUARD,
     required: false
   },
   C2D_SECCOMP_BASE_PROFILE_PATH: {
-    // Optional base seccomp profile (ideally Docker's default) the guard layers deny rules onto.
+    // Optional operator-supplied ALLOW-default seccomp profile whose rules are merged into the
+    // guard profile. A deny-default base (e.g. Docker's default profile) cannot be layered and is
+    // ignored with a warning — see components/c2d/seccomp.ts.
     name: 'C2D_SECCOMP_BASE_PROFILE_PATH',
     value: process.env.C2D_SECCOMP_BASE_PROFILE_PATH,
     required: false
