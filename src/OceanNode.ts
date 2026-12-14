@@ -321,16 +321,29 @@ export class OceanNode {
     // them after this); with none it falls back to a socket probe. A failure throws, so the caller
     // keeps the previous backend and config in place.
     if (this.config.persistentStorage.type === 's3') {
+      // Validate against the daemons of the PROPOSED config, not the outgoing engines. this.config is
+      // already the reloaded config, so its c2dClusters are the proposed daemons and each cluster
+      // hash encodes the connection (socket path / host+port / TLS cert paths). Reuse a still-running
+      // engine's live client only when its hash is in the proposed set — so an unchanged daemon is
+      // checked with the exact client it mounts through, while a daemon being removed or migrated
+      // away is NOT checked (its missing plugin must not block an otherwise valid migration). A
+      // newly-added daemon has no existing client to reuse and no live engine yet (addC2DEngines
+      // rebuilds after this), so it is gated at the next startup rather than reconstructed here.
+      const proposedHashes = new Set(
+        (this.config.c2dClusters ?? []).map((c: any) => c?.hash).filter(Boolean)
+      )
       const daemons = (this.getC2DEngines()?.getAllEngines() ?? [])
+        .filter(
+          (engine: any) =>
+            engine?.docker && proposedHashes.has(engine.getC2DConfig?.()?.hash)
+        )
         .map((engine: any) => {
-          if (!engine?.docker) return null
           const endpoint = dockerDaemonEndpoint(engine.getC2DConfig?.()?.connection)
           return {
             docker: engine.docker,
             label: endpoint ? `docker engine ${endpoint}` : undefined
           }
         })
-        .filter((d: any): d is { docker: any; label?: string } => d !== null)
       await checkVolumePluginForConfig(this.config, daemons)
     }
     this.persistentStorage = next

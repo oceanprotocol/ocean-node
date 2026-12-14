@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'crypto'
+import { IncomingMessage } from 'http'
 import { PassThrough, Readable } from 'stream'
 import { pipeline } from 'stream/promises'
 import { uniqueNamesGenerator, adjectives, animals } from 'unique-names-generator'
@@ -311,9 +312,12 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       await upload.done()
     } catch (e: any) {
       // The upload failed, possibly before it finished reading `content`. `.pipe` does not destroy
-      // the source stream on a downstream failure, so destroy it explicitly here to release its
-      // underlying resource (e.g. the request socket) instead of leaking a half-read stream.
-      if (!(content as Readable).destroyed) {
+      // the source on a downstream failure. For a raw HTTP request stream, destroying it here would
+      // tear down the socket before the route can send the mapped error response (the client would
+      // see a connection reset instead of the 4xx/5xx), so leave that to the HTTP layer, which
+      // reclaims the request once the route returns. Any other input stream is destroyed
+      // deterministically to release its resource instead of leaking a half-read stream.
+      if (!(content instanceof IncomingMessage) && !(content as Readable).destroyed) {
         ;(content as Readable).destroy()
       }
       throw PersistentStorageS3.mapS3Error(e, fileName)
