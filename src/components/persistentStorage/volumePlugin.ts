@@ -1,5 +1,6 @@
 import Dockerode from 'dockerode'
 import type { OceanNodeConfig } from '../../@types/OceanNode.js'
+import type { C2DDockerConfig } from '../../@types/C2D/C2D.js'
 import type { PersistentStorageS3Options } from '../../@types/PersistentStorage.js'
 import { CORE_LOGGER } from '../../utils/logging/common.js'
 
@@ -157,6 +158,43 @@ function resolveDockerSocketPath(config: OceanNodeConfig): string {
 export interface VolumePluginDaemon {
   docker: DockerLikePluginClient
   label?: string
+}
+
+/**
+ * Build one plugin-check client per Docker daemon described by a config's `dockerComputeEnvironments`.
+ * Mirrors the client `C2DEngineDocker` constructs — a TCP `protocol+host+port` client when all three
+ * are set (which the engine uses in preference to a socket), else the `socketPath` client — so the
+ * gate checks the SAME daemon the engine will later mount through. Used to validate the PROPOSED
+ * daemons of a pushConfig before it is committed, without waiting for the engines to be rebuilt (so a
+ * newly added or migrated daemon is covered). Entries with neither a usable TCP triple nor a socket
+ * path are skipped.
+ */
+export function buildVolumePluginDaemonsFromConfig(
+  dockerComputeEnvironments?: C2DDockerConfig[]
+): VolumePluginDaemon[] {
+  const daemons: VolumePluginDaemon[] = []
+  for (const env of dockerComputeEnvironments ?? []) {
+    if (!env) continue
+    let docker: DockerLikePluginClient | undefined
+    if (env.protocol && env.host && env.port) {
+      docker = new Dockerode({
+        protocol: env.protocol as 'https' | 'http' | 'ssh',
+        host: env.host,
+        port: env.port
+      }) as unknown as DockerLikePluginClient
+    } else if (env.socketPath) {
+      docker = new Dockerode({
+        socketPath: env.socketPath
+      }) as unknown as DockerLikePluginClient
+    }
+    if (!docker) continue
+    const endpoint = dockerDaemonEndpoint(env)
+    daemons.push({
+      docker,
+      label: endpoint ? `docker engine ${endpoint}` : undefined
+    })
+  }
+  return daemons
 }
 
 /**

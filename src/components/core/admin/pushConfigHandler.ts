@@ -17,6 +17,10 @@ import {
 } from '../../../utils/config/index.js'
 import { OceanNodeConfigSchema } from '../../../utils/config/schemas.js'
 import { assertNoOverlappingServiceHostPortRanges } from '../../../utils/config/builder.js'
+import {
+  buildVolumePluginDaemonsFromConfig,
+  checkVolumePluginForConfig
+} from '../../persistentStorage/volumePlugin.js'
 import fs from 'fs'
 
 export class PushConfigHandler extends AdminCommandHandler {
@@ -122,6 +126,51 @@ export class PushConfigHandler extends AdminCommandHandler {
       // a client that echoed an older pushConfig response back may have saved `over` - a
       // copy of the raw private key - into the file; this write drops it
       delete mergedConfig.over
+
+      // Gate the Docker volume plugin that S3 persistent storage needs to mount buckets into compute,
+      // exactly as the startup path does (src/index.ts) — the later reload's init()/HeadBucket proves
+      // only that S3 is reachable, not that the plugin is present. Validate the PROPOSED daemons
+      // (built from the merged config's dockerComputeEnvironments, NOT the outgoing engines), so a
+      // newly added or migrated daemon is covered, and run it whenever S3 is enabled in the proposed
+      // config and either the storage settings or the compute daemons changed — so a
+      // dockerComputeEnvironments-only push (S3 already on) cannot slip past. This runs BEFORE any
+      // write, so a failure leaves the on-disk file, live config, backend and engines untouched.
+      const proposedPS = (mergedConfig as any).persistentStorage
+      const proposedS3Enabled =
+        proposedPS &&
+        typeof proposedPS === 'object' &&
+        proposedPS.enabled === true &&
+        proposedPS.type === 's3'
+      const storageChanged =
+        JSON.stringify(currentConfig?.persistentStorage ?? null) !==
+        JSON.stringify((mergedConfig as any).persistentStorage ?? null)
+      const dockerEnvsChanged =
+        JSON.stringify(currentConfig?.dockerComputeEnvironments ?? null) !==
+        JSON.stringify((mergedConfig as any).dockerComputeEnvironments ?? null)
+      if (proposedS3Enabled && (storageChanged || dockerEnvsChanged)) {
+        try {
+          await checkVolumePluginForConfig(
+            mergedConfig as any,
+            buildVolumePluginDaemonsFromConfig(
+              (mergedConfig as any).dockerComputeEnvironments
+            )
+          )
+        } catch (error) {
+          return new Promise<P2PCommandResponse>((resolve) => {
+            resolve({
+              status: {
+                httpStatus: 400,
+                error:
+                  'persistentStorage configuration was rejected: the Docker volume plugin required ' +
+                  `to mount S3 buckets into compute is not available (${error.message}). No changes ` +
+                  'were applied.'
+              },
+              stream: null
+            })
+          })
+        }
+      }
+
       await this.saveConfigToFile(mergedConfig)
 
       const previousConfig = this.getOceanNode().getConfig()

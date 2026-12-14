@@ -22,10 +22,6 @@ import { BlockchainRegistry } from './components/BlockchainRegistry/index.js'
 import { Blockchain } from './utils/blockchain.js'
 import { createPersistentStorage } from './components/persistentStorage/createPersistentStorage.js'
 import { PersistentStorageFactory } from './components/persistentStorage/PersistentStorageFactory.js'
-import {
-  checkVolumePluginForConfig,
-  dockerDaemonEndpoint
-} from './components/persistentStorage/volumePlugin.js'
 import { isAddress, FallbackProvider, ethers } from 'ethers'
 import { create256Hash } from './utils/crypt.js'
 import { isPolicyServerConfigured } from './utils/config.js'
@@ -313,39 +309,6 @@ export class OceanNode {
     }
     const next = createPersistentStorage(this, this.db?.buckets)
     await next.init()
-    // Parity with the startup gate (src/index.ts): an S3 backend also needs its Docker volume plugin
-    // installed and enabled on each daemon that mounts buckets. init() only proves S3 is reachable,
-    // so verify the plugin here too before committing — otherwise a pushConfig that changes the
-    // volume plugin (or newly enables S3) would go live and only fail later when a compute job tries
-    // to mount. Checked against the currently-built engines' live clients (addC2DEngines rebuilds
-    // them after this); with none it falls back to a socket probe. A failure throws, so the caller
-    // keeps the previous backend and config in place.
-    if (this.config.persistentStorage.type === 's3') {
-      // Validate against the daemons of the PROPOSED config, not the outgoing engines. this.config is
-      // already the reloaded config, so its c2dClusters are the proposed daemons and each cluster
-      // hash encodes the connection (socket path / host+port / TLS cert paths). Reuse a still-running
-      // engine's live client only when its hash is in the proposed set — so an unchanged daemon is
-      // checked with the exact client it mounts through, while a daemon being removed or migrated
-      // away is NOT checked (its missing plugin must not block an otherwise valid migration). A
-      // newly-added daemon has no existing client to reuse and no live engine yet (addC2DEngines
-      // rebuilds after this), so it is gated at the next startup rather than reconstructed here.
-      const proposedHashes = new Set(
-        (this.config.c2dClusters ?? []).map((c: any) => c?.hash).filter(Boolean)
-      )
-      const daemons = (this.getC2DEngines()?.getAllEngines() ?? [])
-        .filter(
-          (engine: any) =>
-            engine?.docker && proposedHashes.has(engine.getC2DConfig?.()?.hash)
-        )
-        .map((engine: any) => {
-          const endpoint = dockerDaemonEndpoint(engine.getC2DConfig?.()?.connection)
-          return {
-            docker: engine.docker,
-            label: endpoint ? `docker engine ${endpoint}` : undefined
-          }
-        })
-      await checkVolumePluginForConfig(this.config, daemons)
-    }
     this.persistentStorage = next
   }
 
