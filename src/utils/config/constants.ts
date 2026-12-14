@@ -25,6 +25,7 @@ export const ENV_TO_CONFIG_MAPPING = {
   C2D_BUCKET_SECCOMP_GUARD: 'c2dBucketSeccompGuard',
   C2D_SECCOMP_BASE_PROFILE_PATH: 'c2dSeccompBaseProfilePath',
   C2D_SECCOMP_FILE_SETATTR_SUPPORTED: 'c2dSeccompFileSetattrSupported',
+  C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET: 'c2dAllowOperatorSeccompRwBucket',
   FILEINFO_ALLOWED_HEADERS: 'fileInfoAllowedHeaders',
   FILEINFO_MAX_REQ_PER_MINUTE: 'fileInfoRateLimit',
   IS_BOOTSTRAP: 'isBootstrap',

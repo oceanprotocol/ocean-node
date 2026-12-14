@@ -1,4 +1,5 @@
 import fsp from 'fs/promises'
+import type { FileHandle } from 'fs/promises'
 import path from 'path'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'crypto'
@@ -35,6 +36,7 @@ export type QuotaProbeReason =
   | 'ok'
   | 'fs-unsupported' // not XFS/ext4, or not mounted with project quota
   | 'not-mounted'
+  | 'not-enforcing' // tags + limits are accepted but writes past the limit are NOT rejected
   | 'no-permission' // no CAP_SYS_ADMIN (or userns-remapped root)
   | 'tooling-missing' // xfs_quota / setquota / chattr absent
   | 'unknown'
@@ -59,6 +61,21 @@ const EXEC_TIMEOUT_MS = 10_000
 export const PROJECT_ID_BASE = 100_000
 // Reserved id used only by the startup capability probe; never allocated to a bucket.
 export const PROBE_PROJECT_ID = 0xffff_fff0
+
+// Inode (file-count) hard limit derived from the block limit. A block quota alone does NOT bound
+// the number of inodes a tenant can create: on ext4 a 0-byte file consumes an inode but no blocks,
+// and on XFS inodes are not charged to the project block quota at all, so an rw mount could create
+// millions of empty files and exhaust the filesystem's shared inode table (ENOSPC for every bucket
+// on the fs) or, on XFS, push real disk use past the cap. We therefore set an inode hard limit
+// alongside every block limit. One inode per 4 KiB of quota is generous for real data files (most
+// are far larger) while still capping the empty-file attack to roughly what the block limit would
+// allow anyway. A floor keeps tiny buckets usable. limitBytes<=0 (clearing) ⇒ 0 = unlimited inodes.
+export const QUOTA_BYTES_PER_INODE = 4096
+export const QUOTA_MIN_INODE_LIMIT = 1024
+export function deriveInodeHardLimit(limitBytes: number): number {
+  if (limitBytes <= 0) return 0
+  return Math.max(QUOTA_MIN_INODE_LIMIT, Math.ceil(limitBytes / QUOTA_BYTES_PER_INODE))
+}
 
 function run(cmd: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
@@ -213,20 +230,33 @@ export async function applyProjectQuota(
   projectId: number,
   limitBytes: number,
   fsType: QuotaFsType,
-  mountPoint: string
+  mountPoint: string,
+  assumeTagged = false
 ): Promise<void> {
   const absolute = path.resolve(folder)
-  // Skip the recursive re-tag when the subtree ROOT already carries this project id. The recursive
-  // step (`chattr -R` on ext4, `xfs_quota project -s` on XFS) walks the WHOLE bucket — O(files) — and
-  // runs under the node's single global quota lock, so re-walking on every rw/output mount lets one
-  // tenant with a large bucket stall bucket creation, uploads and rw mounts for everyone. It is only
-  // needed the FIRST time a (possibly populated) bucket is tagged: once the root carries the id +
-  // inherit behaviour, every file created afterwards inherits the id from the kernel, so a re-walk
-  // changes nothing. The hard limit is still (re)applied below unconditionally (cheap, no walk), and
-  // the read-back still verifies the live kernel tag, so the hard-cap guarantee is unchanged — only
-  // the redundant walk is skipped. A storage move / fs reset that drops the tag fails the root check
-  // (→ false), so the full apply runs again.
-  const alreadyTagged = await isRootProjectTagged(absolute, projectId, fsType)
+  // Skip the recursive re-tag when the subtree was ALREADY fully tagged for this project id. The
+  // recursive step (`chattr -R` on ext4, `xfs_quota project -s` on XFS) walks the WHOLE bucket —
+  // O(files) — and runs under the node's single global quota lock, so re-walking on every rw/output
+  // mount lets one tenant with a large bucket stall bucket creation, uploads and rw mounts for
+  // everyone. It is only needed the FIRST time a (possibly populated) bucket is tagged: once every
+  // inode carries the id + inherit behaviour, files created afterwards inherit the id from the
+  // kernel, so a re-walk changes nothing.
+  //
+  // The skip requires TWO independent signals, because neither alone is sound:
+  //   - `assumeTagged`: the caller's DURABLE proof that an EARLIER apply ran the walk to completion
+  //     (the bucket row records a size only after applyProjectQuota returned without throwing, i.e.
+  //     after the walk finished). The live root inode tag is NOT such proof: a `chattr -R` that
+  //     timed out AFTER tagging the root but BEFORE finishing descendants leaves the root tagged yet
+  //     descendants uncounted — relying on the root tag alone would then skip the walk forever and
+  //     leave those descendants outside the quota (silent uncapped writes).
+  //   - the live root tag (`isRootProjectTagged`): a storage move / fs reset can drop the kernel tag
+  //     while the durable marker survives, so even with `assumeTagged` we re-walk when the root is no
+  //     longer tagged.
+  // The hard limit is still (re)applied below unconditionally (cheap, no walk) and the read-back
+  // still verifies the live kernel tag, so the hard-cap guarantee is unchanged — only the redundant
+  // walk is skipped.
+  const alreadyTagged =
+    assumeTagged && (await isRootProjectTagged(absolute, projectId, fsType))
   if (fsType === 'xfs') {
     // xfs_quota parses the `-c` command string and splits it on whitespace, so a path containing
     // a space (e.g. "/srv/ocean storage") is truncated at the first space: the subtree is tagged
@@ -241,17 +271,39 @@ export async function applyProjectQuota(
     // tag the subtree with the project id (skipped when the root is already tagged), then set the
     // hard block limit
     if (!alreadyTagged) {
-      await run('xfs_quota', [
+      const { stdout, stderr } = await run('xfs_quota', [
         '-x',
         '-c',
         `project -s -p ${absolute} ${projectId}`,
         mountPoint
       ])
+      // A6: unlike ext4's `chattr -R` (which ERRORS on a symlink/special file, so run() rejects and
+      // the apply fails closed), `xfs_quota project -s` SKIPS a symlink/special file it meets during
+      // the recursive walk and still exits 0, printing "skipping special file <path>". A workload
+      // with an rw mount can swap a populated subdirectory for a symlink mid-walk so those
+      // pre-existing files are left OUTSIDE the project id — silently escaping the bucket's OWN quota
+      // while this command reports success, and the root-only read-back below would not notice.
+      // (It does NOT redirect tagging onto another tenant: xfs_quota uses AT_SYMLINK_NOFOLLOW and the
+      // symlink target keeps its own project id — verified empirically — so this only prevents the
+      // attacker UNDER-tagging their own tree.) Fail closed on any skip so the caller quarantines the
+      // bucket (writes refused until it can be cleanly tagged), matching the ext4 behaviour. A bucket
+      // should contain only regular files (the upload API creates nothing else); a symlink/FIFO/device
+      // there is either the swap attack or operator tampering, and refusing to treat the bucket as
+      // capped until it is removed is the safe outcome either way.
+      if (/skipping/i.test(`${stdout} ${stderr}`)) {
+        throw new Error(
+          `XFS project tag incomplete on ${absolute}: xfs_quota skipped a symlink or special file ` +
+            `during the recursive tag, so part of the subtree is left untagged (uncapped). ` +
+            `Output: ${(stderr || stdout).trim().slice(0, 200)}`
+        )
+      }
     }
     await run('xfs_quota', [
       '-x',
       '-c',
-      `limit -p bhard=${Math.max(0, limitBytes)} ${projectId}`,
+      `limit -p bhard=${Math.max(0, limitBytes)} ihard=${deriveInodeHardLimit(
+        limitBytes
+      )} ${projectId}`,
       mountPoint
     ])
     // Read the project id back on the subtree ROOT (cheap, single inode — not a `project -c` re-walk
@@ -275,15 +327,17 @@ export async function applyProjectQuota(
       await run('chattr', ['-R', '-p', String(projectId), '+P', absolute])
     }
     // setquota -P <projid> <blockSoft> <blockHard> <inodeSoft> <inodeHard> <filesystem>
-    // block units are 1K blocks
+    // block units are 1K blocks. The inode hard limit (derived from the block limit) caps the
+    // number of files so an rw mount cannot exhaust the fs inode table with empty files.
     const hardKB = Math.ceil(Math.max(0, limitBytes) / 1024)
+    const inodeHard = deriveInodeHardLimit(limitBytes)
     await run('setquota', [
       '-P',
       String(projectId),
       '0',
       String(hardKB),
       '0',
-      '0',
+      String(inodeHard),
       mountPoint
     ])
     // Read the tag back and fail closed on a mismatch, so a chattr/setquota that reported success
@@ -294,10 +348,43 @@ export async function applyProjectQuota(
   throw new Error(`Project quota not supported for filesystem type: ${fsType}`)
 }
 
+// Write past `limitBytes` into `dir` and report whether the kernel REJECTED the over-limit write
+// (quota enforced) or ACCEPTED it (accounting-only / not enforced). The file lives under the
+// project-tagged probe dir, so with enforcement the write hits EDQUOT; ENOSPC (a genuinely full
+// host disk during the probe) is also treated as "write stopped" rather than a false negative.
+// Any other error propagates so the caller's classifier can report it. Always removes its fill file.
+async function probeQuotaEnforced(dir: string, limitBytes: number): Promise<boolean> {
+  const fillPath = path.join(dir, 'enforcement-probe.bin')
+  const chunk = Buffer.alloc(64 * 1024)
+  const total = limitBytes + 512 * 1024 // write comfortably past the cap
+  let handle: FileHandle | undefined
+  try {
+    handle = await fsp.open(fillPath, 'w')
+    let written = 0
+    while (written < total) {
+      // Each write() is a separate syscall, so the hard limit surfaces as EDQUOT mid-fill. Advance
+      // by the bytes the kernel ACTUALLY accepted (not the chunk length): a short write that
+      // resolves without error must not let the loop exit early and misreport enforcement as off.
+      const { bytesWritten } = await handle.write(chunk)
+      if (bytesWritten <= 0) break // no progress and no error — stop rather than spin
+      written += bytesWritten
+    }
+    // The entire over-limit write was accepted ⇒ the limit is not enforced.
+    return false
+  } catch (e: any) {
+    if (e?.code === 'EDQUOT' || e?.code === 'ENOSPC') return true
+    throw e
+  } finally {
+    await handle?.close().catch(() => {})
+    await fsp.rm(fillPath, { force: true }).catch(() => {})
+  }
+}
+
 /**
- * Probe whether per-bucket project quotas can be applied under `baseFolder`. Creates a temp
- * subdir, tries to assign a project id + a tiny hard limit, classifies the error and always
- * cleans up. Returns a structured reason (never throws) so the startup log is actionable.
+ * Probe whether per-bucket project quotas can be applied AND enforced under `baseFolder`. Creates a
+ * temp subdir, assigns a project id + a tiny hard limit, then writes past that limit and requires
+ * EDQUOT; classifies any error and always cleans up. Returns a structured reason (never throws) so
+ * the startup log is actionable.
  */
 export async function checkPersistentStorageQuotaSupport(
   baseFolder: string
@@ -325,11 +412,34 @@ export async function checkPersistentStorageQuotaSupport(
   const probeDir = path.join(baseFolder, `.quota-probe-${randomUUID()}`)
   // A reserved high project id, never allocated to a real bucket.
   const probeProjId = PROBE_PROJECT_ID
+  // Small enough that a single probe write crosses it, but comfortably above the XFS 512-byte
+  // block-quota granularity and the ext4 1K block rounding (so it is not itself an "unlimited" cap).
+  const PROBE_LIMIT_BYTES = 256 * 1024
   try {
     await fsp.mkdir(probeDir, { recursive: true })
-    await applyProjectQuota(probeDir, probeProjId, 1024 * 1024, fsType, mountPoint)
+    await applyProjectQuota(probeDir, probeProjId, PROBE_LIMIT_BYTES, fsType, mountPoint)
+    // A filesystem can ACCEPT the project tag + limit yet never ENFORCE them: XFS mounted
+    // `pqnoenforce`, or ext4 with the `project` feature but quotas not actually turned on, does
+    // accounting only. The tag/limit commands above then all succeed while writes past the cap are
+    // allowed — the node would admit uncapped rw mounts believing they are hard-capped. Prove real
+    // enforcement by writing past the probe limit and REQUIRING EDQUOT (fail closed if it does not).
+    const enforced = await probeQuotaEnforced(probeDir, PROBE_LIMIT_BYTES)
     // clear the probe limit again so the id is left unused
-    await applyProjectQuota(probeDir, probeProjId, 0, fsType, mountPoint).catch(() => {})
+    await applyProjectQuota(probeDir, probeProjId, 0, fsType, mountPoint, true).catch(
+      () => {}
+    )
+    if (!enforced) {
+      return {
+        ok: false,
+        reason: 'not-enforcing',
+        fsType,
+        mountPoint,
+        detail:
+          `project quotas can be set under ${baseFolder} but are NOT enforced (a write past the ` +
+          `limit was accepted) — mount with enforcement (XFS: pquota/prjquota, not pqnoenforce; ` +
+          `ext4: quotas turned on), not accounting-only`
+      }
+    }
     return { ok: true, reason: 'ok', fsType, mountPoint }
   } catch (e: any) {
     return {

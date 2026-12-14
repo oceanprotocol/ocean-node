@@ -233,6 +233,12 @@ export interface OceanNodeConfig {
   // skips that deny, so without this assertion the node refuses read-write bucket mounts (they could
   // otherwise escape their quota). Moot on kernels < 6.17. Env arrives as a string.
   c2dSeccompFileSetattrSupported?: boolean | string
+  // Operator assertion that an environment's OWN seccomp= SecurityOpt itself denies the project-id
+  // ioctls and file_setattr(2). When an environment supplies its own seccomp= the node cannot layer
+  // its bucket-quota guard on top, so by default it REFUSES a job/service mounting a writable bucket
+  // on that environment; set true to allow it (asserting the operator profile protects the quota).
+  // Only relevant when hard per-bucket quotas are in effect. Env arrives as a string.
+  c2dAllowOperatorSeccompRwBucket?: boolean | string
   // ON-07: operator-supplied extra request headers allowed through to the upstream when a
   // caller provides `file.headers`. EXTENDS the built-in default allow-list
   // (accept, accept-encoding, range, content-type). Everything else is dropped.

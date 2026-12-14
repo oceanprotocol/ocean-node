@@ -30,6 +30,13 @@ import {
 } from '../../components/P2P/timeouts.js'
 import { MAX_SUBSIDY_PROVIDERS_PER_LOCK } from '../../components/core/utils/subsidyProviders.js'
 
+// Smallest positive per-bucket disk quota the node will accept (bytes). A positive but tiny limit
+// is dangerous: on XFS a block hard limit below the 512-byte basic block unit rounds down to 0,
+// which XFS treats as UNLIMITED — an operator who typed a small number would silently get no cap at
+// all. 1 MiB is comfortably above that granularity on both XFS and ext4 and is a sane floor for a
+// real bucket. 0 stays valid (quota deliberately disabled).
+export const PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES = 1024 * 1024
+
 function isValidUrl(urlString: string): boolean {
   try {
     // eslint-disable-next-line no-new
@@ -294,6 +301,23 @@ export const PersistentStorageConfigSchema = z
   })
   .superRefine((data, ctx) => {
     if (!data.enabled) return
+
+    // Reject a positive-but-tiny per-bucket quota: on XFS a block hard limit below 512 bytes
+    // becomes "unlimited", so an operator who meant to cap buckets would silently get no cap.
+    if (
+      typeof data.maxBucketSizeBytes === 'number' &&
+      data.maxBucketSizeBytes > 0 &&
+      data.maxBucketSizeBytes < PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          `persistentStorage.maxBucketSizeBytes must be 0 (no quota) or at least ` +
+          `${PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES} bytes (1 MiB); a smaller positive value ` +
+          `can round down to an unlimited quota on XFS`,
+        path: ['maxBucketSizeBytes']
+      })
+    }
 
     if (data.type === 'localfs') {
       if (!data.options || typeof data.options !== 'object') {

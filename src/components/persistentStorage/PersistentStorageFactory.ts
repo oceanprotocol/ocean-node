@@ -203,6 +203,35 @@ export abstract class PersistentStorageFactory {
     offset?: number
   ): Promise<NodeJS.ReadableStream>
 
+  /**
+   * Returns a readable stream of a bucket file TOGETHER WITH the size and lastModified read from the
+   * SAME open handle, so the download handler's Content-Length / Content-Range / Last-Modified
+   * headers describe exactly the bytes streamed. Calling getFileInfo (a path stat) and
+   * getReadableStream (an open fd) separately is a TOCTOU on a writable bucket: a concurrent
+   * rw-mount writer can swap the file between the two, so the headers would describe a different
+   * file than the body (C9). ACL is enforced when consumerAddress is provided; `offset` behaves as
+   * in getReadableStream.
+   *
+   * Default implementation composes getFileInfo + getReadableStream — adequate for a backend with no
+   * local descriptor to pin (e.g. S3). LocalFS overrides it to read size/mtime from the open fd so
+   * the guarantee actually holds for the swap-prone localfs path.
+   */
+  async getReadableStreamWithInfo(
+    bucketId: string,
+    fileName: string,
+    consumerAddress?: string,
+    offset: number = 0
+  ): Promise<{ stream: NodeJS.ReadableStream; size: number; lastModified: number }> {
+    const info = await this.getFileInfo(bucketId, fileName, consumerAddress)
+    const stream = await this.getReadableStream(
+      bucketId,
+      fileName,
+      consumerAddress,
+      offset
+    )
+    return { stream, size: info.size, lastModified: info.lastModified }
+  }
+
   // common functions
   async getBucketAccessList(bucketId: string): Promise<AccessList[]> {
     try {
@@ -342,6 +371,16 @@ export abstract class PersistentStorageFactory {
     const cfg = this.node.getConfig().persistentStorage as
       { quotaEnforced?: boolean } | undefined
     return cfg?.quotaEnforced === true
+  }
+
+  /**
+   * bucketIds the node could not bring under their kernel disk cap (quarantined): writes are
+   * refused until they can be capped. Read by the compute engine's tick (C10) so it can stop a
+   * RUNNING container still holding an rw mount of a now-quarantined bucket. Backends that do not
+   * hard-cap (S3 stub) have none. Overridden by the localfs backend.
+   */
+  public getQuarantinedBuckets(): string[] {
+    return []
   }
 
   dbUpdateBucketLabel(

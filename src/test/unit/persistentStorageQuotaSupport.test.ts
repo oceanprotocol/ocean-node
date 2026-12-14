@@ -4,8 +4,32 @@ import os from 'os'
 import path from 'path'
 import {
   applyProjectQuota,
-  assertProjectTagMatches
+  assertProjectTagMatches,
+  deriveInodeHardLimit,
+  QUOTA_BYTES_PER_INODE,
+  QUOTA_MIN_INODE_LIMIT
 } from '../../components/persistentStorage/quotaSupport.js'
+
+// A1: every block limit must also set an inode (file-count) hard limit, or a tenant with an rw mount
+// could exhaust the filesystem's inode table with empty files. deriveInodeHardLimit is the pure
+// derivation applied on both ext4 (setquota 4th field) and XFS (ihard=).
+describe('quotaSupport.deriveInodeHardLimit — inode cap derivation (A1)', () => {
+  it('returns 0 (unlimited) when clearing the limit (<= 0)', () => {
+    expect(deriveInodeHardLimit(0)).to.equal(0)
+    expect(deriveInodeHardLimit(-1)).to.equal(0)
+  })
+
+  it('floors a tiny positive limit at the minimum so small buckets stay usable', () => {
+    expect(deriveInodeHardLimit(1)).to.equal(QUOTA_MIN_INODE_LIMIT)
+    expect(deriveInodeHardLimit(1024 * 1024)).to.equal(QUOTA_MIN_INODE_LIMIT)
+  })
+
+  it('scales as one inode per QUOTA_BYTES_PER_INODE above the floor', () => {
+    const bytes = 1024 * 1024 * 1024 // 1 GiB
+    expect(deriveInodeHardLimit(bytes)).to.equal(Math.ceil(bytes / QUOTA_BYTES_PER_INODE))
+    expect(deriveInodeHardLimit(bytes)).to.be.greaterThan(QUOTA_MIN_INODE_LIMIT)
+  })
+})
 
 describe('quotaSupport.applyProjectQuota — XFS path guard', () => {
   it('rejects an XFS project path containing whitespace before invoking xfs_quota', async () => {
@@ -135,5 +159,28 @@ describe('quotaSupport.applyProjectQuota — XFS tag verification is fail-closed
   it('succeeds when the read-back shows the applied id (with or without P)', async () => {
     await fakeBin('lsattr', 'echo "100001 -------------------P /x"')
     await applyXfs() // must resolve without throwing
+  })
+
+  // A6: xfs_quota `project -s` SKIPS a symlink/special file met during the recursive walk and still
+  // exits 0 ("skipping special file ..."). A tenant swapping a populated subdir for a symlink mid-walk
+  // would leave those files untagged (escaping their own quota) while xfs_quota reports success.
+  // applyProjectQuota must fail closed on the skip so the caller quarantines the bucket.
+  it('fails closed when xfs_quota reports skipping a symlink/special file (A6)', async () => {
+    // emit the skip line only for the recursive `project -s`; the `limit` call still succeeds
+    await fakeBin(
+      'xfs_quota',
+      'case "$*" in *"project -s"*) echo "xfs_quota: skipping special file /x/sub" >&2; exit 0;; *) exit 0;; esac'
+    )
+    await fakeBin('lsattr', 'echo "100001 -------------------- /x"') // would pass verify if reached
+    let threw: Error | undefined
+    try {
+      await applyXfs()
+    } catch (e: any) {
+      threw = e
+    }
+    expect(threw, 'expected a fail-closed rejection on skipped file').to.be.instanceOf(
+      Error
+    )
+    expect(threw!.message.toLowerCase()).to.match(/skip|untagged/)
   })
 })

@@ -521,15 +521,18 @@ export class PersistentStorageDownloadFileHandler extends CommandHandler {
       }
 
       if (offset > 0) {
-        // Partial read: the total size is required to validate the range and emit a correct
-        // Content-Range. getFileInfo also enforces the ACL and file existence.
-        const info = await storage.getFileInfo(
+        // Partial read. getReadableStreamWithInfo returns the body AND its size/mtime from the SAME
+        // open descriptor (enforcing the ACL + file existence), so the Content-Range we emit
+        // describes exactly the bytes streamed — a writer cannot swap the file between a size read
+        // and the body open (C9).
+        const { stream, size } = await storage.getReadableStreamWithInfo(
           task.bucketId,
           task.fileName,
-          ownerNormalized
+          ownerNormalized,
+          offset
         )
-        const size = info?.size
         if (typeof size !== 'number') {
+          ;(stream as any)?.destroy?.()
           return {
             stream: null,
             status: {
@@ -539,7 +542,8 @@ export class PersistentStorageDownloadFileHandler extends CommandHandler {
           }
         }
         if (offset >= size) {
-          // RFC 7233: a first-byte-pos at or past the end is unsatisfiable.
+          // RFC 7233: a first-byte-pos at or past the end is unsatisfiable. Discard the fd we opened.
+          ;(stream as any)?.destroy?.()
           return {
             stream: null,
             status: {
@@ -549,13 +553,6 @@ export class PersistentStorageDownloadFileHandler extends CommandHandler {
             }
           }
         }
-        // getReadableStream enforces the bucket ACL (throws PersistentStorageAccessDeniedError).
-        const stream = await storage.getReadableStream(
-          task.bucketId,
-          task.fileName,
-          ownerNormalized,
-          offset
-        )
         headers['Content-Range'] = `bytes ${offset}-${size - 1}/${size}`
         headers['Content-Length'] = String(size - offset)
         return {
@@ -564,25 +561,16 @@ export class PersistentStorageDownloadFileHandler extends CommandHandler {
         }
       }
 
-      // Full download (offset 0 / no Range).
-      // getReadableStream enforces the bucket ACL (throws PersistentStorageAccessDeniedError).
-      const stream = await storage.getReadableStream(
+      // Full download (offset 0 / no Range). getReadableStreamWithInfo enforces the bucket ACL
+      // (throws PersistentStorageAccessDeniedError) and returns size from the SAME fd as the body,
+      // so Content-Length matches the streamed bytes exactly (C9).
+      const { stream, size } = await storage.getReadableStreamWithInfo(
         task.bucketId,
         task.fileName,
         ownerNormalized
       )
-      // Best-effort Content-Length; skip if stat is unavailable.
-      try {
-        const info = await storage.getFileInfo(
-          task.bucketId,
-          task.fileName,
-          ownerNormalized
-        )
-        if (typeof info?.size === 'number') {
-          headers['Content-Length'] = String(info.size)
-        }
-      } catch {
-        // no-op: streaming without Content-Length is fine
+      if (typeof size === 'number') {
+        headers['Content-Length'] = String(size)
       }
 
       return {

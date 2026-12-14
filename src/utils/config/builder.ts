@@ -20,7 +20,10 @@ import { create256Hash } from '../crypt.js'
 import { dbConfigurationProblem } from '../database.js'
 import { CONFIG_LOGGER } from '../logging/common.js'
 import { redactUrls, safeStringify } from '../logging/redact.js'
-import { OceanNodeConfigSchema } from './schemas.js'
+import {
+  OceanNodeConfigSchema,
+  PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES
+} from './schemas.js'
 import { booleanFromString } from './transforms.js'
 import { ENV_TO_CONFIG_MAPPING } from './constants.js'
 import { isPolicyServerConfigured } from '../config.js'
@@ -351,12 +354,19 @@ export function buildMergedConfig(): OceanNodeConfig {
         // Require a nonnegative safe integer (bytes). Do NOT floor: this runs after schema
         // validation, so flooring a fractional value like 0.5 would silently become 0 (no quota)
         // and reconcile would then clear existing kernel caps. Reject it and keep the config value.
-        if (Number.isSafeInteger(parsed) && parsed >= 0) {
+        // A positive value must also clear the minimum (see PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES):
+        // this override bypasses the schema refine, and a sub-512-byte limit rounds down to
+        // "unlimited" on XFS — reject it rather than silently leave buckets uncapped.
+        if (
+          Number.isSafeInteger(parsed) &&
+          parsed >= 0 &&
+          (parsed === 0 || parsed >= PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES)
+        ) {
           config.persistentStorage.maxBucketSizeBytes = parsed
         } else {
           CONFIG_LOGGER.error(
-            `PERSISTENT_STORAGE_MAX_BUCKET_SIZE="${raw}" is not a nonnegative integer (bytes); ` +
-              `keeping the configured value`
+            `PERSISTENT_STORAGE_MAX_BUCKET_SIZE="${raw}" is not 0 or a byte count >= ` +
+              `${PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES} (1 MiB); keeping the configured value`
           )
         }
       }

@@ -30,6 +30,13 @@ import {
   PROJECT_ID_BASE
 } from './quotaSupport.js'
 
+// Upper bound on the number of files a single listFiles call will return. An rw bucket mount lets a
+// workload create a very large number of entries; without a cap any reader could then call the list
+// command repeatedly, with one lstat per entry, stalling the event loop and exhausting memory. The
+// per-bucket inode quota (quotaSupport) bounds the worst case, but a listing is still capped and the
+// directory is streamed (opendir) rather than loaded whole into memory (readdir).
+const MAX_LIST_ENTRIES = 10_000
+
 export class PersistentStorageLocalFS extends PersistentStorageFactory {
   /* eslint-disable security/detect-non-literal-fs-filename -- localfs backend operates on filesystem paths */
   private baseFolder: string
@@ -52,7 +59,16 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
           `Persistent storage folder is not a directory: ${this.baseFolder}`
         )
       }
-      fs.mkdirSync(path.join(this.baseFolder, 'buckets'), { recursive: true })
+      // Create the buckets/ parent 0700 (owner-only). The daemon resolves Docker bind sources as
+      // root, so containers are unaffected, but a world-readable/traversable parent would let any
+      // local host user reach a root-owned (possibly setuid) file a root service/compute container
+      // left inside a bucket dir — no-new-privileges protects other containers, not host users.
+      // Enforce the mode explicitly (umask can mask the mkdir mode, and an older release created
+      // this dir 0755). The storage filesystem should also be mounted nosuid,nodev — see
+      // docs/persistentStorage.md.
+      const bucketsFolder = path.join(this.baseFolder, 'buckets')
+      fs.mkdirSync(bucketsFolder, { recursive: true, mode: 0o700 })
+      fs.chmodSync(bucketsFolder, 0o700)
     } catch (e: any) {
       if (e?.code === 'EACCES') {
         throw new Error(
@@ -102,10 +118,24 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   // /etc/shadow); following it from the node's host-side code would read/write arbitrary host
   // files. lstat here (plus O_NOFOLLOW on every open below) refuses to treat a symlink as a
   // regular file, closing that hole race-free (the final component is the only variable).
-  private async ensureFileExists(bucketId: string, fileName: string): Promise<void> {
-    if (!fileName || fileName.includes('/') || fileName.includes('\\')) {
+  // Reject names that are empty, contain a path separator, or collide with our internal upload
+  // staging prefix. `.upload-<uuid>` files are live, partially-written objects published by an
+  // atomic rename; a caller must never be able to address one by name (read it, delete it, or
+  // overwrite the stream mid-upload) nor upload a file under that reserved prefix. listFiles already
+  // hides them; this closes the by-name path.
+  private validateFileName(fileName: string): void {
+    if (
+      !fileName ||
+      fileName.includes('/') ||
+      fileName.includes('\\') ||
+      fileName.startsWith('.upload-')
+    ) {
       throw new Error('Invalid fileName')
     }
+  }
+
+  private async ensureFileExists(bucketId: string, fileName: string): Promise<void> {
+    this.validateFileName(fileName)
     const targetPath = path.join(this.bucketPath(bucketId), fileName)
     try {
       const st = await fsp.lstat(targetPath)
@@ -232,26 +262,42 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
 
     const dir = this.bucketPath(bucketId)
-    const entries = await fsp.readdir(dir, { withFileTypes: true })
     const out: PersistentStorageFileInfo[] = []
 
-    for (const ent of entries) {
-      // readdir withFileTypes uses lstat semantics: a planted symlink is isSymbolicLink()
-      // (not isFile()) and is skipped here, so it is never listed and never lstat'd further.
-      if (!ent.isFile()) continue
-      // Skip our own in-progress upload staging files (.upload-<uuid>): they are regular files in
-      // the bucket dir until the atomic rename publishes them, and must not surface as a partial
-      // object under a name the caller never uploaded.
-      if (ent.name.startsWith('.upload-')) continue
-      const filePath = path.join(dir, ent.name)
-      const st = await fsp.lstat(filePath)
-      if (!st.isFile()) continue
-      out.push({
-        bucketId,
-        name: ent.name,
-        size: st.size,
-        lastModified: Math.floor(st.mtimeMs)
-      })
+    // Stream the directory (opendir) instead of readdir'ing it whole into memory, and stop once
+    // MAX_LIST_ENTRIES files have been collected, so a bucket a workload stuffed with a huge number
+    // of files cannot stall the event loop or exhaust memory on a repeated list call.
+    const handle = await fsp.opendir(dir)
+    try {
+      for await (const ent of handle) {
+        // opendir Dirent uses lstat semantics: a planted symlink is isSymbolicLink() (not isFile())
+        // and is skipped here, so it is never listed and never lstat'd further.
+        if (!ent.isFile()) continue
+        // Skip our own in-progress upload staging files (.upload-<uuid>): they are regular files in
+        // the bucket dir until the atomic rename publishes them, and must not surface as a partial
+        // object under a name the caller never uploaded.
+        if (ent.name.startsWith('.upload-')) continue
+        const filePath = path.join(dir, ent.name)
+        const st = await fsp.lstat(filePath)
+        if (!st.isFile()) continue
+        out.push({
+          bucketId,
+          name: ent.name,
+          size: st.size,
+          lastModified: Math.floor(st.mtimeMs)
+        })
+        if (out.length >= MAX_LIST_ENTRIES) {
+          CORE_LOGGER.warn(
+            `listFiles: bucket ${bucketId} has more than ${MAX_LIST_ENTRIES} files; ` +
+              `returning the first ${MAX_LIST_ENTRIES} only`
+          )
+          break
+        }
+      }
+    } finally {
+      // Closing after an early break releases the directory stream (the for-await auto-closes only
+      // when the iterator is exhausted).
+      await handle.close().catch(() => {})
     }
 
     return out
@@ -266,9 +312,7 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     await this.ensureBucketExists(bucketId)
     await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, 'rw')
 
-    if (!fileName || fileName.includes('/') || fileName.includes('\\')) {
-      throw new Error('Invalid fileName')
-    }
+    this.validateFileName(fileName)
 
     const targetDir = this.bucketPath(bucketId)
     if (this.isQuotaEnforced()) {
@@ -563,6 +607,40 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     return handle.createReadStream(offset > 0 ? { start: offset } : {})
   }
 
+  // C9: read size/mtime from the SAME open descriptor the body streams from, so the download
+  // handler's Content-Length / Content-Range / Last-Modified headers describe exactly the bytes
+  // sent. A separate getFileInfo (path lstat) + getReadableStream (open fd) is a TOCTOU: a writer
+  // with an rw mount can swap the leaf between the two, so the headers would describe a different
+  // file than the body. openNoFollowRead refuses a symlink/FIFO and returns an fd on a regular
+  // file; the fstat below is on that fd, after which the swap cannot change what we report or send.
+  async getReadableStreamWithInfo(
+    bucketId: string,
+    fileName: string,
+    consumerAddress?: string,
+    offset: number = 0
+  ): Promise<{ stream: NodeJS.ReadableStream; size: number; lastModified: number }> {
+    await this.ensureBucketExists(bucketId)
+    if (!consumerAddress) {
+      throw new Error(
+        'Access denied: consumerAddress is required to access persistent storage'
+      )
+    }
+    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
+    await this.ensureFileExists(bucketId, fileName)
+
+    const targetPath = path.join(this.bucketPath(bucketId), fileName)
+    const handle = await this.openNoFollowRead(targetPath)
+    try {
+      const st = await handle.stat()
+      // The stream owns the fd (autoClose by default); a 0 start means the full stream.
+      const stream = handle.createReadStream(offset > 0 ? { start: offset } : {})
+      return { stream, size: st.size, lastModified: Math.floor(st.mtimeMs) }
+    } catch (e) {
+      await handle.close().catch(() => {})
+      throw e
+    }
+  }
+
   // Opens a bucket file for reading with O_NOFOLLOW so a pre-planted symlink is refused
   // (ELOOP ⇒ "File not found") instead of streaming an arbitrary host file. O_NONBLOCK is added so
   // opening a FIFO returns immediately instead of blocking for a writer: O_NOFOLLOW refuses a
@@ -648,7 +726,11 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   private async applyBucketQuota(
     dir: string,
     projectId: number,
-    limitBytes: number
+    limitBytes: number,
+    // Durable proof (from the bucket row) that an EARLIER apply already ran the O(files) recursive
+    // tag of this subtree to completion, so the walk can be skipped when the kernel still carries
+    // the root tag. NEVER pass true from the live kernel tag alone — see applyProjectQuota (C1).
+    walkComplete = false
   ): Promise<boolean> {
     const support = getQuotaRuntimeSupport()
     if (!support?.ok || !support.mountPoint) {
@@ -664,7 +746,8 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         projectId,
         limitBytes,
         support.fsType,
-        support.mountPoint
+        support.mountPoint,
+        walkComplete
       )
       CORE_LOGGER.debug(
         `Applied project quota ${projectId} = ${limitBytes} bytes on ${dir}`
@@ -709,7 +792,12 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       const reserved = await this.dbUpdateBucketQuota(bucketId, null, null, projectId)
       if (!reserved) return false
     }
-    const applied = await this.applyBucketQuota(dir, projectId, quotaBytes)
+    // Skip the recursive walk only when this exact project id already has a completed apply on
+    // record (a positive recorded size is written only after the walk finished). A freshly reserved
+    // id has no recorded size yet ⇒ full walk.
+    const walkComplete =
+      existingId !== null && typeof row?.maxSizeBytes === 'number' && row.maxSizeBytes > 0
+    const applied = await this.applyBucketQuota(dir, projectId, quotaBytes, walkComplete)
     if (applied) {
       await this.dbUpdateBucketQuota(bucketId, null, quotaBytes, projectId)
       // Successfully (re)capped — lift any quarantine from a prior failed reconcile.
@@ -809,7 +897,14 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
           continue
         }
       }
-      const ok = await this.applyBucketQuota(dir, projectId, quotaBytes)
+      // Skip the recursive walk only when this row already recorded a completed apply for the same
+      // project id (positive recorded size). A moved/reset filesystem that dropped the kernel tag
+      // still re-walks: applyProjectQuota re-verifies the live root tag before trusting this.
+      const walkComplete =
+        row.projectId === projectId &&
+        typeof row.maxSizeBytes === 'number' &&
+        row.maxSizeBytes > 0
+      const ok = await this.applyBucketQuota(dir, projectId, quotaBytes, walkComplete)
       if (!ok) {
         failed++
         this.quotaReconcileFailed.add(row.bucketId)
@@ -884,7 +979,9 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         }
         continue
       }
-      const ok = await this.applyBucketQuota(dir, row.projectId, 0)
+      // Clearing only sets the limit to 0 (unlimited); the inode tags can stay. The bucket already
+      // has a recorded project id, so the subtree was fully tagged before — skip the walk.
+      const ok = await this.applyBucketQuota(dir, row.projectId, 0, true)
       if (!ok) {
         CORE_LOGGER.error(
           `Quota clear: could not lift the disk limit on bucket ${row.bucketId}`

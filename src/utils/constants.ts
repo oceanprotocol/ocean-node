@@ -694,6 +694,18 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
     value: process.env.C2D_SECCOMP_FILE_SETATTR_SUPPORTED,
     required: false
   },
+  C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET: {
+    // Operator assertion that an environment's OWN seccomp= SecurityOpt (C2D advanced config)
+    // itself denies the project-id ioctls and file_setattr(2). When an environment supplies its own
+    // seccomp=, the node cannot layer its bucket-quota guard on top (two profiles conflict), so by
+    // default it REFUSES a job/service that mounts a writable bucket on that environment — an
+    // unguarded rw mount could escape its per-bucket kernel quota. Set true to assert the operator's
+    // profile already provides that protection and allow such mounts. Only relevant when hard
+    // per-bucket quotas are in effect. See components/c2d/seccomp.ts and docs/persistentStorage.md.
+    name: 'C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET',
+    value: process.env.C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET,
+    required: false
+  },
   ALLOWED_DOCKER_REGISTRY_REALMS: {
     // ON-18: opt-in extra token-realm hosts trusted to receive registry credentials (JSON
     // array). Separate from ALLOWED_DOCKER_REGISTRIES so trusting a realm never enables the

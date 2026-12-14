@@ -58,26 +58,49 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
  * such a host that vector stays open even with the guard installed. A per-container allow-default
  * profile cannot verify the deny bound, and the node cannot introspect the (possibly remote) runtime
  * to confirm it. So this is ENFORCED at the mount gate, not just documented: on a kernel with
- * file_setattr (>= 6.17) a writable bucket mount is REFUSED unless the operator asserts a capable
- * runtime (C2D_SECCOMP_FILE_SETATTR_SUPPORTED, checked with `runc --version` >= libseccomp 2.6.1) —
- * see fileSetattrGuardEffective() and components/core/compute/utils.ts. The denylist stays name-based
+ * file_setattr (>= 6.17) a writable bucket mount is REFUSED unless the operator ASSERTS a capable
+ * runtime (C2D_SECCOMP_FILE_SETATTR_SUPPORTED). The node does NOT itself verify the runtime's
+ * libseccomp — it trusts this flag; the operator is expected to confirm `runc --version` reports
+ * libseccomp >= 2.6.1 before setting it — see fileSetattrGuardEffective() and
+ * components/core/compute/utils.ts. The denylist stays name-based
  * (not a raw syscall number) because the OCI seccomp schema is name-based and syscall numbers are not
  * portable across architectures.
  *
- * NOT additionally denied: namespace creation via clone(CLONE_NEWUSER|…) / clone3, and io_uring_*.
- * This guard's job is quota INTEGRITY, and neither reaches the quota-escape vectors here. seccomp
- * filters are INHERITED across clone/fork and are NOT reset by entering a new (user) namespace, and
- * the containers run with no-new-privileges — so a child in a freshly created userns still carries
- * this exact filter and still gets ERRNO on the project-id ioctls, file_setattr, mount/pivot_root,
- * quotactl, etc. A new userns therefore buys no path to re-tag a project id or alter a limit.
- * io_uring likewise has no opcode for ioctl / file_setattr / project-id changes, so it cannot be
- * used to issue the denied operations; it is also allowed by Docker's own default profile, and
- * denying it by default would break legitimate async-I/O runtimes. Arg-filtering clone's namespace
- * flags cannot be made complete anyway (clone3 passes its flags by struct pointer, which seccomp
- * cannot inspect), and broad container-escape hardening is the job of CapDrop:['ALL'] +
- * no-new-privileges, not of this quota filter. A full deny-by-default profile would subsume all of
- * this (and file_setattr's libseccomp caveat above) but cannot be used here — the conditional ioctl
- * denies require the allow-default this profile is built on (see below).
+ * WHY WE ALSO HARDEN THE WIDER KERNEL SURFACE THE ALLOW-DEFAULT GIVES UP.
+ * ----------------------------------------------------------------------
+ * Switching from Docker's deny-default profile to this allow-default one does more than open the
+ * quota-escape vectors: it hands the workload every syscall Docker's default would have blocked.
+ * Treating only the quota vectors as in-scope understates that, so the denylist below also ERRNOs
+ * the highest-value classes of kernel attack surface an allow-default would otherwise re-expose and
+ * that no data-processing algorithm needs:
+ *   - io_uring (io_uring_setup / io_uring_enter / io_uring_register): a large, repeatedly
+ *     CVE-bearing async-I/O subsystem. Docker's DEFAULT profile has BLOCKED it since Docker 25.0
+ *     (moby/moby #46762) — the earlier claim here that the default allows it was out of date. We do
+ *     not allow it either.
+ *   - socket(AF_VSOCK): host<->guest virtio transport, a known escape/attack surface with no use in
+ *     a data-processing container. Denied by a conditional rule on socket's domain arg (see
+ *     socketDenyRules), analogous to the masked ioctl denies.
+ *
+ * NOT additionally denied: namespace creation via clone(CLONE_NEWUSER|…) / clone3, and `personality`.
+ * seccomp filters are INHERITED across clone/fork and are NOT reset by entering a new (user)
+ * namespace, and the containers run with no-new-privileges — so a child in a freshly created userns
+ * still carries this exact filter and still gets ERRNO on the project-id ioctls, file_setattr,
+ * mount/pivot_root, quotactl, etc. A new userns therefore buys no path to re-tag a project id or
+ * alter a limit. Arg-filtering clone's namespace flags cannot be made complete anyway (clone3 passes
+ * its flags by struct pointer, which seccomp cannot inspect), and broad container-escape hardening is
+ * the job of CapDrop:['ALL'] + no-new-privileges, not of this quota filter. A full deny-by-default
+ * profile (or user-namespace remapping, which makes the project-id change impossible from a non-init
+ * userns and removes the need for this filter altogether) would subsume all of this — and close the
+ * libseccomp-name gap below — but cannot be layered here: the conditional ioctl/socket denies require
+ * the allow-default this profile is built on (see below). Operators who can run with userns remapping
+ * should prefer it over this guard.
+ *
+ * LIBSECCOMP NAME GAP (general, not only file_setattr). Every name-based deny here (file_setattr, the
+ * mount-API names move_mount/open_tree/fsopen/fsconfig/fsmount/fspick, io_uring_*, …) is silently
+ * SKIPPED by a libseccomp too old to know that name, so on an old runtime those specific denies may
+ * not bind. file_setattr is the one with a quota-escape consequence, so it is additionally gated at
+ * the mount (see fileSetattrGuardEffective); the rest are cap-gated or defense-in-depth. Only a
+ * deny-default profile or userns remapping closes the gap for all of them.
  */
 
 // ioctl request numbers (x86_64 / arm64 share these values).
@@ -89,6 +112,13 @@ const DENY_IOCTL_REQUESTS = [FS_IOC_FSSETXATTR, FS_IOC_SETFLAGS, FS_IOC32_SETFLA
 
 // Compare only the low 32 bits of the ioctl request: the kernel ignores the high bits of `cmd`.
 const IOCTL_REQUEST_MASK = 0xffffffff
+
+// socket(2) address family we deny: AF_VSOCK (host<->guest virtio transport, an escape surface with
+// no use in a data-processing container). The value is the same on x86_64 and arm64. socket's domain
+// arg is an `int` the kernel truncates after the filter runs, so — exactly as for ioctl — we match
+// the low 32 bits with SCMP_CMP_MASKED_EQ to also catch high-bit aliases.
+export const AF_VSOCK = 40
+const SOCKET_DOMAIN_MASK = 0xffffffff
 
 // Dangerous syscalls ERRNO-denied unconditionally to restore a focused slice of hardening a plain
 // allow-default profile would drop. Every entry is privilege-escalation / container-escape / kernel
@@ -107,6 +137,12 @@ export const DANGEROUS_SYSCALL_DENYLIST = [
   // Resolving the name needs libseccomp 2.6.1+; an older libseccomp skips it silently (residual gap
   // that only a deny-default profile or userns remapping can close).
   'file_setattr',
+  // io_uring: a large, repeatedly CVE-bearing async-I/O subsystem that Docker's DEFAULT profile has
+  // blocked since Docker 25.0 (moby/moby #46762). An allow-default profile would re-expose it, so we
+  // deny it here too. No data-processing algorithm needs the io_uring interface.
+  'io_uring_setup',
+  'io_uring_enter',
+  'io_uring_register',
   // kernel keyring (no capability required — a real in-container attack surface)
   'add_key',
   'keyctl',
@@ -161,8 +197,11 @@ interface SeccompSyscallRule {
 const ALLOW_ACTIONS = new Set(['SCMP_ACT_ALLOW', 'SCMP_ACT_LOG', 'SCMP_ACT_NOTIFY'])
 
 // The syscalls our profile denies and therefore must never be left unconditionally allowed by a
-// merged base profile.
-const DENIED_SYSCALL_NAMES = new Set(['ioctl', ...DANGEROUS_SYSCALL_DENYLIST])
+// merged base profile. `ioctl` and `socket` are here because we deny them CONDITIONALLY (specific
+// ioctl requests / the AF_VSOCK domain): a base profile's UNCONDITIONAL allow of either would shadow
+// our conditional deny (libseccomp keeps one rule per syscall, the unconditional allow wins — see the
+// header comment), so sanitizeBaseRules strips it and the allow-default lets benign calls through.
+const DENIED_SYSCALL_NAMES = new Set(['ioctl', 'socket', ...DANGEROUS_SYSCALL_DENYLIST])
 
 // Sub-architecture map for the host's native ABI family, so the SINGLE installed filter also covers
 // the 32-bit (and x32) ABIs. Without it a workload running a 32-bit binary issues ioctl/file_setattr
@@ -203,6 +242,27 @@ function ioctlDenyRules(): SeccompSyscallRule[] {
       }
     ]
   }))
+}
+
+function socketDenyRules(): SeccompSyscallRule[] {
+  return [
+    {
+      names: ['socket'],
+      action: 'SCMP_ACT_ERRNO',
+      errnoRet: 1, // EPERM
+      // Deny when (domain & 0xffffffff) === AF_VSOCK; masked like ioctl so a high-bit alias of the
+      // domain arg cannot slip past (the kernel truncates it back to AF_VSOCK). Other families fall
+      // through to the ALLOW default and keep working.
+      args: [
+        {
+          index: 0,
+          value: SOCKET_DOMAIN_MASK,
+          valueTwo: AF_VSOCK,
+          op: 'SCMP_CMP_MASKED_EQ'
+        }
+      ]
+    }
+  ]
 }
 
 function dangerousSyscallDenyRules(): SeccompSyscallRule[] {
@@ -291,7 +351,12 @@ export function buildBucketQuotaSeccompProfile(base?: SeccompProfile): SeccompPr
     const archMap = nativeArchMap()
     if (archMap) profile.archMap = archMap
   }
-  profile.syscalls = [...ioctlDenyRules(), ...dangerousSyscallDenyRules(), ...baseRules]
+  profile.syscalls = [
+    ...ioctlDenyRules(),
+    ...socketDenyRules(),
+    ...dangerousSyscallDenyRules(),
+    ...baseRules
+  ]
   return profile
 }
 
@@ -394,9 +459,11 @@ export function kernelHasFileSetattr(release: string = os.release()): boolean {
  * (>= 2.6.1); an older libseccomp makes runc silently skip the rule, so an admitted rw mount could
  * escape its quota through file_setattr. The node cannot introspect the (possibly remote) runtime's
  * libseccomp, so protection is considered confirmed only when EITHER the kernel is too old to have
- * the syscall (no vector) OR the operator asserts a capable runtime via
- * C2D_SECCOMP_FILE_SETATTR_SUPPORTED (checked once against `runc --version`). Otherwise rw mounts are
- * refused (see components/core/compute/utils.ts) rather than silently admitted unprotected.
+ * the syscall (no vector) OR the operator ASSERTS a capable runtime via
+ * C2D_SECCOMP_FILE_SETATTR_SUPPORTED. This flag is TRUSTED, not verified: the node cannot introspect
+ * the (possibly remote) runtime, so it takes the operator's word (who should first confirm `runc
+ * --version` reports libseccomp >= 2.6.1). Otherwise rw mounts are refused (see
+ * components/core/compute/utils.ts) rather than silently admitted unprotected.
  */
 export function fileSetattrGuardEffective(
   operatorAssertsRuntimeSupport: boolean | string | undefined,

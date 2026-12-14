@@ -71,6 +71,12 @@ import {
 } from '../../utils/constants.js'
 import { FindDdoHandler } from '../core/handler/ddoHandler.js'
 import { getQuotaRuntimeSupport } from '../persistentStorage/quotaSupport.js'
+import {
+  fileSetattrGuardEffective,
+  isBucketQuotaSeccompEnabled,
+  isTruthy as isSeccompTruthy
+} from './seccomp.js'
+import { bucketPolicyStopReason, jobBucketMounts } from './bucketPolicy.js'
 import { OceanNode } from '../../OceanNode.js'
 import { KeyManager } from '../KeyManager/index.js'
 import {
@@ -256,7 +262,22 @@ export class C2DEngineDocker extends C2DEngine {
   private jobImageSizes: Map<string, number> = new Map()
   // Jobs for which whole-bucket disk subtraction is disabled because the buckets could not be
   // measured at baseline: baseline and runtime must agree, so neither subtracts for these jobs.
+  // These jobs are STILL enforced — against the raw (bucket-inclusive) total — rather than skipped,
+  // so a tenant cannot disable disk enforcement by making the bucket `du` time out (see A3 /
+  // monitorDiskUsage). A read-only bucket's bytes then cancel between baseline and tick, leaving the
+  // ephemeral disk correctly bounded; only a growing rw bucket is (conservatively) charged, and the
+  // bucket's own kernel quota bounds that.
   private bucketAccountingDisabled: Set<string> = new Set()
+  // Last successfully-measured total bytes under a job's whole-bucket mounts, keyed by jobId. Used
+  // to fail CLOSED when a later tick cannot measure the buckets (a `du` timeout a tenant can force
+  // with a bucket full of files): we subtract this last-known figure instead of SKIPPING
+  // enforcement, so the algorithm's ephemeral disk stays bounded. Seeded at baseline.
+  private jobBucketBytes: Map<string, number> = new Map()
+  // C10: last time (ms) we re-checked bucket ACLs for a running job/service, keyed by jobId/serviceId.
+  // Admission-time ACL/quarantine checks do not stop a container that is ALREADY running, so the tick
+  // re-checks. The ACL check is an on-chain read, so it is throttled to this interval (the cheap,
+  // local quarantine check runs every tick). Entries are cleared with the other per-job/service maps.
+  private bucketPolicyAclCheckedAt: Map<string, number> = new Map()
   // Engine-wide resource aggregate, refreshed each time logMetricsSummary() runs (throttled
   // to C2D_METRICS_INTERVAL_SECONDS). Read by the OTel compute gauge callback
   // (`telemetry/computeGauges.ts`) — never populated from there, only observed.
@@ -2459,6 +2480,19 @@ export class C2DEngineDocker extends C2DEngine {
       const runningServices = await this.checkRunningServices()
       for (const svc of runningServices ?? []) this.launchServiceDiskCheck(svc)
 
+      // C10: stop running services whose bucket was quarantined or whose owner's on-chain ACL was
+      // revoked after start. Fire-and-forget + tracked (like the disk check / expiry sweep) so a
+      // slow on-chain ACL read never stalls the tick; the ACL read is throttled per service.
+      {
+        const policyPass = this.enforceRunningServiceBucketPolicies(
+          runningServices ?? []
+        ).finally(() => this.serviceOpPromises.delete(policyPass))
+        this.serviceOpPromises.add(policyPass)
+        policyPass.catch((e) =>
+          CORE_LOGGER.error(`C10 service bucket-policy pass failed: ${e?.message ?? e}`)
+        )
+      }
+
       // Roll this tick's snapshots into one engine-wide line (+ pressure lines) so an admin
       // sees the whole live picture without correlating per-container samples by hand.
       this.logMetricsSummary(jobs, runningServices)
@@ -2650,6 +2684,28 @@ export class C2DEngineDocker extends C2DEngine {
       await this.db.updateJob(job)
       await this.cleanupJob(job)
       return
+    }
+
+    // C10: a RUNNING compute job holding a writable bucket mount that has since been QUARANTINED is
+    // an unbounded, uncapped writer still attached — stop it (admission-time checks don't cover an
+    // already-running container). Quarantine-only here (local, instant): the ACL re-check is left to
+    // the services pass, since the InternalLoop AWAITS every processJob and a slow on-chain read
+    // would stall the whole tick, and compute jobs are short-lived (bounded by maxJobDuration).
+    // Reuse stopRequested so the existing running-branch tears down + settles escrow as usual.
+    if (job.isStarted === true && !job.stopRequested) {
+      const reason = await bucketPolicyStopReason(
+        OceanNode.getInstance().getPersistentStorage(),
+        this.bucketPolicyAclCheckedAt,
+        job.jobId,
+        job.owner,
+        jobBucketMounts(job),
+        false
+      )
+      if (reason) {
+        CORE_LOGGER.warn(`Job ${job.jobId}: stopping — ${reason} (C10)`)
+        job.stopRequested = true
+        await this.db.updateJob(job)
+      }
     }
 
     // has to :
@@ -2885,14 +2941,32 @@ export class C2DEngineDocker extends C2DEngine {
         o.startsWith('seccomp=')
       )
       if (computeSeccompOpt && operatorSuppliedSeccomp) {
-        // The guard is wanted (this job has a writable bucket mount) but is dropped in favour of the
-        // environment's own seccomp=. Log it: a silently unguarded rw bucket mount can escape its
-        // kernel quota, and the operator's profile must itself deny the project-id ioctls +
-        // file_setattr (see docs/persistentStorage.md).
+        // The guard is wanted (this job has a writable bucket mount AND hard quotas are in effect)
+        // but cannot be layered onto the environment's own seccomp= (two profiles conflict). Fail
+        // CLOSED (C8): a silently unguarded rw bucket mount can escape its kernel quota. Refuse the
+        // job unless the operator explicitly asserts their own profile already denies the project-id
+        // ioctls + file_setattr(2).
+        if (!isSeccompTruthy(this.getConfig()?.c2dAllowOperatorSeccompRwBucket)) {
+          CORE_LOGGER.error(
+            `C2D: refusing job ${job.jobId} — it mounts a writable bucket on a compute environment ` +
+              `that supplies its own seccomp= SecurityOpt, so the bucket-quota guard cannot be ` +
+              `applied and the rw bucket quota could be escaped. Set ` +
+              `C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET=true to assert the operator profile denies the ` +
+              `project-id ioctls and file_setattr(2), or remove the environment's seccomp=.`
+          )
+          await this.failJobDataProvisioning(
+            job,
+            'writable bucket mount not allowed: the compute environment supplies its own seccomp= ' +
+              'and the bucket-quota guard cannot be applied (set ' +
+              'C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET=true to override)'
+          )
+          return
+        }
         CORE_LOGGER.warn(
           `C2D: bucket-quota seccomp guard SUPPRESSED for job ${job.jobId} — the compute ` +
-            `environment supplies its own seccomp= SecurityOpt; that profile must deny the ` +
-            `project-id ioctls and file_setattr itself or the rw bucket quota can be escaped.`
+            `environment supplies its own seccomp= SecurityOpt (allowed by ` +
+            `C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET); that profile must deny the project-id ioctls ` +
+            `and file_setattr itself or the rw bucket quota can be escaped.`
         )
       } else if (computeSeccompOpt) {
         CORE_LOGGER.debug(
@@ -2954,19 +3028,15 @@ export class C2DEngineDocker extends C2DEngine {
       // job.buckets on restart / node-restart resume, bypassing validateBucketMounts' request-time
       // rw gate. If the node resumed without enforceable quotas (probe down — e.g. no CAP_SYS_ADMIN
       // or a filesystem without project quotas — or the per-bucket quota set to 0) an rw mount
-      // would be writable with no hard cap AND excluded from the job disk quota. Refuse to recreate
-      // it. (ensureRwBucketQuota only verifies a specific bucket WHEN the node can hard-cap.)
-      if (ps && (job.buckets ?? []).some((b) => (b.mode ?? 'ro') === 'rw')) {
-        const quotaSupport = getQuotaRuntimeSupport()
-        if (!quotaSupport?.ok || ps.getPerBucketQuotaBytes() <= 0) {
-          CORE_LOGGER.error(
-            `Job ${job.jobId}: read-write bucket mounts require a kernel-enforced per-bucket ` +
-              `disk quota, which is not available on this node; refusing to recreate the writable mount`
-          )
-          await this.failJobDataProvisioning(
-            job,
-            'read-write bucket mount requires a kernel-enforced per-bucket disk quota, unavailable on this node'
-          )
+      // would be writable with no hard cap AND excluded from the job disk quota; and on Linux >=
+      // 6.17 the file_setattr(2) gate must also hold or the cap is escapable. rwBucketMountRestartError
+      // mirrors validateBucketMounts (C2). (ensureRwBucketQuota only verifies a specific bucket WHEN
+      // the node can hard-cap.)
+      {
+        const rwRestartError = this.rwBucketMountRestartError(job)
+        if (rwRestartError) {
+          CORE_LOGGER.error(`Job ${job.jobId}: ${rwRestartError}`)
+          await this.failJobDataProvisioning(job, rwRestartError)
           return
         }
       }
@@ -3586,6 +3656,7 @@ export class C2DEngineDocker extends C2DEngine {
 
     this.jobImageSizes.delete(job.jobId)
     this.bucketAccountingDisabled.delete(job.jobId)
+    this.jobBucketBytes.delete(job.jobId)
     this.releaseCpus(job.jobId)
 
     try {
@@ -3704,10 +3775,17 @@ export class C2DEngineDocker extends C2DEngine {
       // exclude the bucket bytes from the baseline.
       let actualBaseSize: number
       if (bucketBaseBytes === null) {
+        // Buckets unmeasurable at baseline: baseline keeps the bucket bytes, and runtime will also
+        // count the raw (bucket-inclusive) total so the two stay consistent and the job is still
+        // ENFORCED (not skipped). A ro bucket's bytes cancel; a growing rw bucket is conservatively
+        // charged and bounded by its own quota.
         this.bucketAccountingDisabled.add(job.jobId)
         actualBaseSize = Math.max(0, rawBaseSize)
       } else {
         actualBaseSize = Math.max(0, rawBaseSize - bucketBaseBytes)
+        // Seed the last-known bucket size so a tick that cannot re-measure the buckets can fail
+        // closed by subtracting this figure rather than skipping enforcement.
+        this.jobBucketBytes.set(job.jobId, bucketBaseBytes)
       }
       this.jobImageSizes.set(job.jobId, actualBaseSize)
 
@@ -3805,8 +3883,9 @@ export class C2DEngineDocker extends C2DEngine {
   // mark it DiskQuotaExceeded. A measured 0 is a real value and stays valid. Each scan is bounded
   // by a timeout so one stalled bucket cannot hang the engine loop; the scans run in parallel
   // (after the root scan), so N buckets cost ~one timeout, not N * timeout — a serial loop would
-  // stall this tick for up to MAX_BUCKET_MOUNTS * MANIFEST_DU_TIMEOUT_MS. The bucket's own hard
-  // quota remains the real bound, so skipping enforcement on an unknown sample is safe.
+  // stall this tick for up to MAX_BUCKET_MOUNTS * MANIFEST_DU_TIMEOUT_MS. On an unknown sample the
+  // caller does NOT skip enforcement (that was A3): it falls back to the last-known bucket size, so
+  // a tenant cannot switch off the job's disk limit by forcing this scan to time out.
   private async getBucketMountsDiskUsage(
     job: DBComputeJob,
     containerName: string,
@@ -3858,27 +3937,30 @@ export class C2DEngineDocker extends C2DEngine {
     if (!job.buckets?.length) {
       totalUsage = rawTotalUsage // no bucket mounts to separate out
     } else if (this.bucketAccountingDisabled.has(job.jobId)) {
-      // Buckets exist but could not be measured at baseline, so their bytes cannot be separated
-      // from the algorithm's ephemeral disk. Counting the raw total would charge bucket GROWTH —
-      // an rw bucket the algorithm (or another authorized writer) fills — to the job and could
-      // stop a job that wrote nothing to its ephemeral disk. Skip enforcement for this job: the
-      // bucket's OWN kernel quota still bounds the bucket, and ephemeral disk is only unbounded
-      // when the baseline bucket scan failed (rare). (See measureContainerBaseSize.)
-      CORE_LOGGER.debug(
-        `[metrics] job ${job.jobId}: bucket mounts unmeasurable at baseline — skipping disk-quota ` +
-          `enforcement so bucket growth is not charged to the job`
-      )
-      return { canContinue: true }
+      // Buckets exist but could not be measured at baseline, so their bytes cannot be separated out.
+      // We FAIL CLOSED by enforcing against the raw (bucket-inclusive) total rather than skipping —
+      // the baseline also included the bucket bytes, so for a read-only bucket they cancel and only
+      // the algorithm's ephemeral disk is charged. (Skipping here was A3: a tenant mounting a ro
+      // bucket pre-filled with enough files to make `du` time out could switch off enforcement and
+      // leave the writable layer unbounded.) A growing rw bucket is conservatively charged and is
+      // itself bounded by its own kernel quota.
+      totalUsage = rawTotalUsage
     } else {
-      const bucketBytes = await this.getBucketMountsDiskUsage(job, containerName)
+      let bucketBytes = await this.getBucketMountsDiskUsage(job, containerName)
       if (bucketBytes === null) {
-        // Unknown this tick: the root total still includes the bucket bytes, so enforcing now
-        // could falsely stop a good job. Skip enforcement for this sample (the bucket's own hard
-        // quota still bounds it) and keep the last known figure, like the root-null case above.
+        // Unknown this tick (e.g. a `du` timeout a tenant can force with a bucket full of files).
+        // Do NOT skip enforcement — that was the A3 hole. Fail closed: subtract the LAST-KNOWN
+        // bucket size (seeded at baseline, refreshed on every measured tick) so the ephemeral disk
+        // stays bounded. For a ro bucket the last-known figure is exact; for a growing rw bucket it
+        // slightly under-counts growth, which the bucket's own quota bounds anyway.
+        bucketBytes = this.jobBucketBytes.get(job.jobId) ?? 0
         CORE_LOGGER.debug(
-          `[metrics] job ${job.jobId}: bucket disk usage unmeasurable this tick — skipping disk enforcement`
+          `[metrics] job ${job.jobId}: bucket disk usage unmeasurable this tick — enforcing with ` +
+            `the last-known bucket size (${bucketBytes} bytes) instead of skipping`
         )
-        return { canContinue: true }
+      } else {
+        // Remember this measurement for a future tick that cannot measure (fail-closed fallback).
+        this.jobBucketBytes.set(job.jobId, bucketBytes)
       }
       totalUsage = Math.max(0, rawTotalUsage - bucketBytes)
     }
@@ -4902,6 +4984,91 @@ export class C2DEngineDocker extends C2DEngine {
   // mounts are appended after the output mount; services have no per-file PS mounts today, so
   // no dedup is needed (see plan §3.5). Carried over unchanged on restart (both call sites
   // read the persisted job).
+  // Re-gate for WRITABLE bucket mounts rebuilt from a PERSISTED job on restart / node-restart
+  // resume, where validateBucketMounts' request-time checks no longer run. Returns an error string
+  // to fail the (re)start with, or null when the rw mounts may be recreated. Mirrors
+  // compute/utils.ts validateBucketMounts so a restart cannot admit an rw mount the request path
+  // would have refused:
+  //   (1) buckets[] rw mounts are EXCLUDED from the job's disk accounting, so they require a
+  //       kernel-enforced per-bucket quota (the output bucket is counted against the job disk and so
+  //       does not); and
+  //   (2) ANY rw mount (a buckets[] rw entry OR the output bucket, always rw) needs the
+  //       file_setattr(2) re-tag to be blockable on Linux >= 6.17 when per-bucket quotas are in
+  //       effect and the guard is relied upon — otherwise its quota is not a real hard cap. This is
+  //       the C2 gap: the restart paths used to check only (1) and silently recreated an rw mount
+  //       that the request-time gate (which also checks C2D_SECCOMP_FILE_SETATTR_SUPPORTED) refuses.
+  private rwBucketMountRestartError(job: {
+    buckets?: { mode?: string }[]
+    outputBucketId?: string
+  }): string | null {
+    const ps = OceanNode.getInstance().getPersistentStorage()
+    const bucketsWantRw = (job.buckets ?? []).some((b) => (b?.mode ?? 'ro') === 'rw')
+    const hasOutputBucket = !!job.outputBucketId
+    if (!bucketsWantRw && !hasOutputBucket) return null
+    if (!ps) return 'persistent storage is not configured on this node'
+    if (bucketsWantRw) {
+      if (!getQuotaRuntimeSupport()?.ok || ps.getPerBucketQuotaBytes() <= 0) {
+        return (
+          'read-write bucket mounts require a kernel-enforced per-bucket disk quota, which is ' +
+          'not available on this node; refusing to recreate the writable mount'
+        )
+      }
+    }
+    const cfg = this.getConfig()
+    const quotaInEffect =
+      !!getQuotaRuntimeSupport()?.ok && (ps.getPerBucketQuotaBytes?.() ?? 0) > 0
+    if (quotaInEffect) {
+      const guardRelied = isBucketQuotaSeccompEnabled(cfg?.c2dBucketSeccompGuard, true)
+      if (
+        guardRelied &&
+        !fileSetattrGuardEffective(cfg?.c2dSeccompFileSetattrSupported)
+      ) {
+        return (
+          'read-write bucket mounts are refused on this Linux >= 6.17 host: the per-bucket quota ' +
+          'guard cannot confirm the container runtime blocks file_setattr(2) (needs libseccomp ' +
+          '>= 2.6.1); set C2D_SECCOMP_FILE_SETATTR_SUPPORTED=true after confirming `runc --version`'
+        )
+      }
+    }
+    return null
+  }
+
+  // C10 services pass: fire-and-forget (so a slow on-chain ACL read never stalls the tick). Stops a
+  // running service whose bucket was quarantined or whose owner's ACL was revoked, reusing
+  // doStopService so escrow settles via the normal stop path. release=true frees ports (terminal).
+  // The decision itself is the pure bucketPolicyStopReason (see components/c2d/bucketPolicy.ts).
+  private async enforceRunningServiceBucketPolicies(
+    services: ServiceJob[]
+  ): Promise<void> {
+    for (const svc of services) {
+      const mounts = jobBucketMounts(svc)
+      if (mounts.length === 0) continue
+      let reason: string | null = null
+      try {
+        reason = await bucketPolicyStopReason(
+          OceanNode.getInstance().getPersistentStorage(),
+          this.bucketPolicyAclCheckedAt,
+          svc.serviceId,
+          svc.owner,
+          mounts,
+          true
+        )
+      } catch {
+        continue // never let one service's check abort the pass
+      }
+      if (!reason) continue
+      if (!(await this.tryAcquireServiceLifecycleLock(svc.serviceId))) continue
+      try {
+        CORE_LOGGER.warn(`Service ${svc.serviceId}: stopping — ${reason} (C10)`)
+        await this.doStopService(svc.serviceId, svc.owner, false, true)
+      } catch (e: any) {
+        CORE_LOGGER.error(`C10 stop ${svc.serviceId} failed: ${e?.message ?? e}`)
+      } finally {
+        await this.releaseServiceLifecycleLock(svc.serviceId)
+      }
+    }
+  }
+
   private async serviceBucketMounts(job: ServiceJob): Promise<DockerMountObject[]> {
     const mounts: DockerMountObject[] = []
     if (!job.outputBucketId && !(job.buckets && job.buckets.length > 0)) return mounts
@@ -4914,16 +5081,11 @@ export class C2DEngineDocker extends C2DEngine {
     // bypassing the request-time rw gate in validateBucketMounts. If the node restarted on
     // quota-incapable storage (kernel quotas unavailable, or the per-bucket quota turned off)
     // an rw mount would be writable with no hard cap — exactly the host-disk-exhaustion DoS the
-    // start-time gate prevents. Re-check here and refuse to recreate an unbounded rw mount.
-    const wantsRw = (job.buckets ?? []).some((b) => (b.mode ?? 'ro') === 'rw')
-    if (wantsRw) {
-      const quotaSupport = getQuotaRuntimeSupport()
-      if (!quotaSupport?.ok || ps.getPerBucketQuotaBytes() <= 0) {
-        throw new Error(
-          'Read-write bucket mounts require a kernel-enforced per-bucket disk quota, which is ' +
-            'not available on this node; refusing to recreate the writable mount'
-        )
-      }
+    // start-time gate prevents — and on Linux >= 6.17 the file_setattr(2) gate must also hold.
+    // rwBucketMountRestartError mirrors validateBucketMounts (C2); refuse to recreate otherwise.
+    const rwRestartError = this.rwBucketMountRestartError(job)
+    if (rwRestartError) {
+      throw new Error(rwRestartError)
     }
     for (const b of job.buckets ?? []) {
       mounts.push(
@@ -5991,7 +6153,9 @@ export class C2DEngineDocker extends C2DEngine {
       this.manifestCheckedAt,
       this.readinessWarned,
       this.downloadProgress,
-      this.manifestDirSizes
+      this.manifestDirSizes,
+      // C10 ACL re-check throttle (only ever keyed by serviceId — compute passes checkAcl=false)
+      this.bucketPolicyAclCheckedAt
     ]) {
       for (const serviceId of state?.keys() ?? []) {
         if (!running.has(serviceId)) {

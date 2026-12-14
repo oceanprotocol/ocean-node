@@ -752,6 +752,16 @@ export class PaidComputeStartHandler extends CommonComputeHandler {
         return assetsResponse
       }
 
+      // Validate the output/user bucket mounts BEFORE locking funds (C5). A bad or inaccessible
+      // bucket must never burn the caller's escrow — in the free flow this already runs up front;
+      // here it previously ran AFTER createLock, so a mount that failed validation left the lock
+      // stranded on chain. validateBucketMounts re-checks the ACL at the requested mode and that the
+      // bucket exists, which is pure preflight (no side effects), so running it pre-lock is safe.
+      const isValidOutput = await this.validateOutputs(task, node)
+      if (isValidOutput) {
+        return isValidOutput
+      }
+
       // let's lock the amount
       const prices = engine.getEnvPricesForToken(
         env,
@@ -873,10 +883,6 @@ export class PaidComputeStartHandler extends CommonComputeHandler {
           )
         }
         return buildComputeError(400, e?.message || String(e))
-      }
-      const isValidOutput = await this.validateOutputs(task, node)
-      if (isValidOutput) {
-        return isValidOutput
       }
       try {
         const response = await engine.startComputeJob(

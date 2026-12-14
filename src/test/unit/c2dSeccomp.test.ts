@@ -7,6 +7,7 @@ import {
   FS_IOC_SETFLAGS,
   FS_IOC32_SETFLAGS,
   DANGEROUS_SYSCALL_DENYLIST,
+  AF_VSOCK,
   kernelHasFileSetattr,
   fileSetattrGuardEffective,
   buildBucketQuotaSeccompProfile,
@@ -97,6 +98,54 @@ describe('c2d bucket-quota seccomp guard', () => {
       'process_vm_writev'
     ])
       expect(DANGEROUS_SYSCALL_DENYLIST).to.not.include(name)
+  })
+
+  // A4: an allow-default profile re-exposes kernel surface Docker's deny-default would have blocked.
+  // io_uring (blocked by Docker's default since 25.0) must be denied here too.
+  it('ERRNO-denies the io_uring syscalls (A4)', () => {
+    const profile = buildBucketQuotaSeccompProfile()
+    const denied = new Set<string>()
+    for (const r of profile.syscalls as any[]) {
+      if (r.action === 'SCMP_ACT_ERRNO' && (!r.args || r.args.length === 0)) {
+        for (const n of r.names ?? []) denied.add(n)
+      }
+    }
+    for (const name of ['io_uring_setup', 'io_uring_enter', 'io_uring_register']) {
+      expect(denied.has(name), `expected ${name} denied`).to.equal(true)
+    }
+  })
+
+  // A4: socket(AF_VSOCK) is an escape surface with no use in a data-processing container. It is
+  // denied CONDITIONALLY (only the AF_VSOCK domain) with a masked low-32-bit compare like ioctl, so
+  // other address families fall through to the ALLOW default.
+  it('conditionally denies socket(AF_VSOCK) with a masked domain compare (A4)', () => {
+    const profile = buildBucketQuotaSeccompProfile()
+    // socket must not be left unconditionally allowed, or the conditional deny would be shadowed.
+    expect(unconditionallyAllows(profile, 'socket')).to.equal(false)
+    const socketRules = (profile.syscalls as any[]).filter(
+      (r) => r.names?.includes('socket') && r.action === 'SCMP_ACT_ERRNO'
+    )
+    expect(socketRules.length).to.be.greaterThan(0)
+    for (const rule of socketRules) {
+      expect(rule.errnoRet).to.equal(1)
+      expect(rule.args[0].index).to.equal(0) // domain is arg 0
+      expect(rule.args[0].op).to.equal('SCMP_CMP_MASKED_EQ')
+      expect(rule.args[0].value).to.equal(0xffffffff)
+      expect(rule.args[0].valueTwo).to.equal(AF_VSOCK)
+    }
+  })
+
+  // A base profile that unconditionally allows socket/ioctl must have those allows stripped, or they
+  // would shadow our conditional AF_VSOCK / project-id denies.
+  it('strips a base profile unconditional allow of socket (A4 shadow guard)', () => {
+    const base = {
+      defaultAction: 'SCMP_ACT_ALLOW',
+      syscalls: [{ names: ['socket', 'read'], action: 'SCMP_ACT_ALLOW' }]
+    }
+    const profile = buildBucketQuotaSeccompProfile(base as any)
+    expect(unconditionallyAllows(profile, 'socket')).to.equal(false)
+    // a co-listed benign syscall keeps its unconditional allow
+    expect(unconditionallyAllows(profile, 'read')).to.equal(true)
   })
 
   it('ignores a DENY-default base profile (it cannot be layered) and uses the built-in one', () => {
