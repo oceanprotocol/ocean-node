@@ -123,6 +123,50 @@ describe('c2d bucket-quota seccomp guard', () => {
     expect((base.syscalls as any[])[0].names).to.deep.equal(['ioctl', 'read', 'keyctl'])
   })
 
+  it('preserves the architectures / archMap of an accepted ALLOW-default base', () => {
+    const base = {
+      defaultAction: 'SCMP_ACT_ALLOW',
+      architectures: ['SCMP_ARCH_X86_64', 'SCMP_ARCH_X86', 'SCMP_ARCH_X32'],
+      archMap: [
+        {
+          architecture: 'SCMP_ARCH_X86_64',
+          subArchitectures: ['SCMP_ARCH_X86', 'SCMP_ARCH_X32']
+        }
+      ],
+      syscalls: [{ names: ['read'], action: 'SCMP_ACT_ALLOW' }]
+    }
+    const profile = buildBucketQuotaSeccompProfile(base as any) as any
+    // dropping these would narrow the single installed filter to the native arch and can turn a
+    // 32-bit syscall the base allowed into a kill — they must survive verbatim.
+    expect(profile.architectures).to.deep.equal(base.architectures)
+    expect(profile.archMap).to.deep.equal(base.archMap)
+    // still an allow-default profile with the ioctl denies bound
+    expect(profile.defaultAction).to.equal('SCMP_ACT_ALLOW')
+    expect(ioctlDenyValues(profile)).to.include(FS_IOC_FSSETXATTR)
+    // input not mutated
+    expect(base.architectures).to.deep.equal([
+      'SCMP_ARCH_X86_64',
+      'SCMP_ARCH_X86',
+      'SCMP_ARCH_X32'
+    ])
+  })
+
+  it('emits no architectures when there is no base (native-arch only)', () => {
+    const profile = buildBucketQuotaSeccompProfile() as any
+    expect(profile.architectures).to.equal(undefined)
+    expect(profile.archMap).to.equal(undefined)
+  })
+
+  it('does not carry architectures from an ignored DENY-default base', () => {
+    const base = {
+      defaultAction: 'SCMP_ACT_ERRNO',
+      architectures: ['SCMP_ARCH_X86'],
+      syscalls: [] as any[]
+    }
+    const profile = buildBucketQuotaSeccompProfile(base as any) as any
+    expect(profile.architectures).to.equal(undefined)
+  })
+
   it('bucketQuotaSeccompSecurityOpt: null when disabled, a seccomp= opt when enabled', () => {
     expect(bucketQuotaSeccompSecurityOpt(false)).to.equal(null)
     _resetBucketQuotaSeccompCache()

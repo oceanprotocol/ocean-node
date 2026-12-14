@@ -422,7 +422,13 @@ describe('Should validate PERSISTENT_STORAGE_QUOTA_ENFORCED override', () => {
         ?.quotaEnforced
     } finally {
       await tearDownEnvironment(overrides)
-      if (override === undefined && savedQe !== undefined) process.env[qeName] = savedQe
+      // getConfiguration caches in a module global; the config was last built with qeName deleted.
+      // After restoring it, force a reload so the cached config matches process.env again and a
+      // later suite's non-forced read does not pick up the stale, var-deleted configuration.
+      if (override === undefined && savedQe !== undefined) {
+        process.env[qeName] = savedQe
+        await getConfiguration(true)
+      }
     }
   }
 

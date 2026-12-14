@@ -186,6 +186,10 @@ function sanitizeBaseRules(rules: SeccompSyscallRule[]): SeccompSyscallRule[] {
  */
 export function buildBucketQuotaSeccompProfile(base?: SeccompProfile): SeccompProfile {
   let baseRules: SeccompSyscallRule[] = []
+  const profile: SeccompProfile = {
+    defaultAction: 'SCMP_ACT_ALLOW',
+    syscalls: []
+  }
   if (base) {
     if (
       typeof base.defaultAction === 'string' &&
@@ -200,12 +204,23 @@ export function buildBucketQuotaSeccompProfile(base?: SeccompProfile): SeccompPr
     } else {
       const existing = Array.isArray(base.syscalls) ? base.syscalls : []
       baseRules = sanitizeBaseRules(existing)
+      // Preserve the ABIs the accepted base declares. A base can list e.g. SCMP_ARCH_X86 (and/or an
+      // archMap) so the single installed filter also covers 32-bit syscalls on an x86_64 host.
+      // Dropping that narrows the profile to the native arch, and the kernel then evaluates a
+      // syscall made under an undeclared ABI against the NATIVE syscall table — which, for a
+      // mismatched number, can turn a call the base allowed into a kill. We only override the
+      // default action (forced to ALLOW above) and the syscall list (the constructed denies plus
+      // the sanitized base rules); the architecture declarations are carried through untouched.
+      if (Array.isArray(base.architectures)) {
+        profile.architectures = [...base.architectures]
+      }
+      if (Array.isArray(base.archMap)) {
+        profile.archMap = base.archMap
+      }
     }
   }
-  return {
-    defaultAction: 'SCMP_ACT_ALLOW',
-    syscalls: [...ioctlDenyRules(), ...dangerousSyscallDenyRules(), ...baseRules]
-  }
+  profile.syscalls = [...ioctlDenyRules(), ...dangerousSyscallDenyRules(), ...baseRules]
+  return profile
 }
 
 function loadBaseProfile(profilePath?: string): SeccompProfile | undefined {
@@ -245,16 +260,19 @@ export function isExplicitlyFalse(v: unknown): boolean {
 
 /**
  * Resolves whether the bucket-quota seccomp guard is active. It is ON when explicitly enabled, OR
- * when kernel disk quotas are enforced and it has not been explicitly disabled — an enforced quota
+ * when hard kernel disk quotas are in effect and it has not been explicitly disabled — a hard quota
  * that any rw-bucket workload can trivially escape is a false guarantee, so the guard defaults ON
- * under enforcement (operators opt out with C2D_BUCKET_SECCOMP_GUARD=false).
+ * whenever such quotas apply (operators opt out with C2D_BUCKET_SECCOMP_GUARD=false). `quotaInEffect`
+ * means hard project quotas are actually applied (quota runtime available + a positive per-bucket
+ * quota), which the startup matrix does whether or not PERSISTENT_STORAGE_QUOTA_ENFORCED is set —
+ * not merely that enforcement was requested.
  */
 export function isBucketQuotaSeccompEnabled(
   guard: boolean | string | undefined,
-  quotaEnforced: boolean
+  quotaInEffect: boolean
 ): boolean {
   if (isTruthy(guard)) return true
-  if (quotaEnforced && !isExplicitlyFalse(guard)) return true
+  if (quotaInEffect && !isExplicitlyFalse(guard)) return true
   return false
 }
 

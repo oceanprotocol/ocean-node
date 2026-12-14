@@ -40,6 +40,7 @@ import {
   hasWritableBucketMount,
   isBucketQuotaSeccompEnabled
 } from './seccomp.js'
+import { getQuotaRuntimeSupport } from '../persistentStorage/quotaSupport.js'
 import { DockerRegistryAuthSchema } from '../../utils/config/schemas.js'
 
 /**
@@ -1143,15 +1144,28 @@ export abstract class C2DEngine {
   // applied. Added to compute and service containers so an rw-bucket workload cannot re-tag files'
   // project ids to escape/forge their kernel disk quota (see components/c2d/seccomp.ts). It is
   // ONLY useful — and only applied — when the container has a writable bucket mount; applying it
-  // otherwise is pointless overhead. The guard defaults ON when kernel disk quotas are enforced
-  // (an enforced quota a workload can trivially escape is a false guarantee); operators opt out
-  // with C2D_BUCKET_SECCOMP_GUARD=false.
+  // otherwise is pointless overhead.
+  //
+  // The guard defaults ON whenever HARD kernel quotas are actually in effect for buckets, NOT only
+  // when quotaEnforced is set. The startup matrix (src/index.ts) applies hard project quotas
+  // whenever the quota runtime is available — the `!enforced + available` row applies them too —
+  // and such a quota is equally escapable via an owner project-id re-tag whether or not
+  // quotaEnforced is set. Keying the guard on quotaEnforced alone therefore left rw mounts on a
+  // runtime-capable, non-enforcing node unguarded. The rw-mount admission gate
+  // (components/core/compute/utils.ts) keys on the same runtime-available + positive per-bucket
+  // quota state, so the guard is bound to exactly that state here. Operators still opt out with
+  // C2D_BUCKET_SECCOMP_GUARD=false.
   protected bucketQuotaSeccompOpt(hasRwBucketMount: boolean): string | null {
     if (!hasRwBucketMount) return null
     const cfg = this.getConfig()
+    const perBucketQuota = cfg?.persistentStorage?.maxBucketSizeBytes
+    const hardQuotasInEffect =
+      getQuotaRuntimeSupport()?.ok === true &&
+      typeof perBucketQuota === 'number' &&
+      perBucketQuota > 0
     const enabled = isBucketQuotaSeccompEnabled(
       cfg?.c2dBucketSeccompGuard,
-      cfg?.persistentStorage?.quotaEnforced === true
+      hardQuotasInEffect
     )
     return bucketQuotaSeccompSecurityOpt(enabled, cfg?.c2dSeccompBaseProfilePath)
   }
