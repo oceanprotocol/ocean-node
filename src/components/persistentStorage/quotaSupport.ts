@@ -17,11 +17,15 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
  * Privilege model: the node process carries CAP_SYS_ADMIN (deployment grants `cap_add:
  * [SYS_ADMIN]` and runs the quota step as root, or setcap's the quota binaries). Re-tagging files
  * CREATED BY ANOTHER UID additionally needs CAP_FOWNER (the project-id set is owner-or-CAP_FOWNER
- * gated): a service/compute image that runs as root writes root-owned files into its rw bucket,
- * and a uid-1000 node without CAP_FOWNER gets EPERM on the next `chattr -R` / `project -s` re-walk,
- * failing the apply and leaving the bucket uncapped. The shipped image setcaps the quota binaries
- * with cap_sys_admin+cap_fowner, and CAP_FOWNER is in Docker's default capability set. See
- * docs/persistentStorage.md "Configuring XFS/ext4 project quotas".
+ * gated), and traversing restrictive-mode (e.g. 0700/0000) dirs such a workload may have created
+ * needs CAP_DAC_OVERRIDE: a service/compute image that runs as root writes root-owned files into
+ * its rw bucket, and a uid-1000 node without these gets EPERM/EACCES on the next `chattr -R` /
+ * `project -s` re-walk, failing the apply and leaving the bucket uncapped. The shipped image setcaps
+ * the quota binaries with cap_sys_admin+cap_fowner+cap_dac_override, and the latter two are in
+ * Docker's default capability set. Note the re-walk only runs the FIRST time a bucket is tagged
+ * (see applyProjectQuota's skip-when-already-tagged fast path), so this applies to the initial tag
+ * / startup reconcile, not every mount. See docs/persistentStorage.md "Configuring XFS/ext4 project
+ * quotas".
  *
  * All external tooling is invoked with execFile (argv, no shell) — never string-interpolated
  * into a shell — so bucket ids / paths cannot inject commands.
@@ -123,14 +127,22 @@ function classifyError(e: any): QuotaProbeReason {
 }
 
 // Pure parse + compare of `lsattr -pd` output; exported for unit tests. Field 0 is the inode's
-// project number, field 1 the flag string. Fails closed (throws) unless BOTH the project id matches
-// AND the project-inherit flag ('P') is set: without inheritance, new files/dirs created under the
-// bucket root would NOT get the project id, so writes beneath an otherwise-tagged root would go
-// uncounted — a missing 'P' is as much an uncapped bucket as a missing id.
+// project number, field 1 the flag string. Fails closed (throws) unless the project id matches and
+// (when `requireInheritFlag`) the project-inherit flag ('P') is set: without inheritance, new
+// files/dirs created under the bucket root would NOT get the project id, so writes beneath an
+// otherwise-tagged root would go uncounted — a missing 'P' is as much an uncapped bucket as a
+// missing id.
+//
+// `requireInheritFlag` is false on XFS: `xfs_quota project -s` sets the project id and the inherit
+// behaviour together on the directory, and lsattr only surfaces 'P' on XFS from Linux 5.13 (RHEL 8
+// and other < 5.13 kernels report a correctly tagged dir WITHOUT 'P'), so demanding 'P' there would
+// fail closed on a correct tag. On ext4 we set the flag explicitly with `chattr +P` and lsattr
+// reports it reliably, so the check stays on.
 export function assertProjectTagMatches(
   lsattrStdout: string,
   projectId: number,
-  absolute: string
+  absolute: string,
+  requireInheritFlag = true
 ): void {
   const fields = lsattrStdout.trim().split(/\s+/)
   const tagged = parseInt(fields[0], 10)
@@ -141,7 +153,7 @@ export function assertProjectTagMatches(
         `${Number.isNaN(tagged) ? 'none' : tagged}`
     )
   }
-  if (!flags.includes('P')) {
+  if (requireInheritFlag && !flags.includes('P')) {
     throw new Error(
       `project-tag verification failed on ${absolute}: project-inherit flag (P) not set ` +
         `(flags: ${flags || 'none'})`
@@ -161,9 +173,32 @@ export function assertProjectTagMatches(
 // bucket; never a silent uncapped write, and never a node-down. lsattr absence is a non-issue here:
 // the startup capability probe runs this same apply, so ENOENT surfaces as `tooling-missing`
 // (support not ok) before any real bucket is served, and this runtime path then never executes.
-async function verifyProjectTag(absolute: string, projectId: number): Promise<void> {
+async function verifyProjectTag(
+  absolute: string,
+  projectId: number,
+  fsType: QuotaFsType
+): Promise<void> {
   const { stdout } = await run('lsattr', ['-pd', absolute])
-  assertProjectTagMatches(stdout, projectId, absolute)
+  // XFS: project id only (the inherit 'P' flag is not surfaced by lsattr on < 5.13 kernels even on a
+  // correctly tagged dir — see assertProjectTagMatches). ext4: require 'P' (set via chattr +P).
+  assertProjectTagMatches(stdout, projectId, absolute, fsType !== 'xfs')
+}
+
+// True when the subtree ROOT already carries the target project id (and, on ext4, the inherit
+// flag). Reads a single inode (cheap) and never throws — a read failure or any mismatch returns
+// false so the caller re-applies. Used to skip the expensive recursive re-tag on an already-tagged
+// bucket (see applyProjectQuota).
+async function isRootProjectTagged(
+  absolute: string,
+  projectId: number,
+  fsType: QuotaFsType
+): Promise<boolean> {
+  try {
+    await verifyProjectTag(absolute, projectId, fsType)
+    return true
+  } catch {
+    return false
+  }
 }
 
 // Apply (create + set) a project-quota hard limit on `folder`. limitBytes <= 0 clears the
@@ -176,6 +211,17 @@ export async function applyProjectQuota(
   mountPoint: string
 ): Promise<void> {
   const absolute = path.resolve(folder)
+  // Skip the recursive re-tag when the subtree ROOT already carries this project id. The recursive
+  // step (`chattr -R` on ext4, `xfs_quota project -s` on XFS) walks the WHOLE bucket — O(files) — and
+  // runs under the node's single global quota lock, so re-walking on every rw/output mount lets one
+  // tenant with a large bucket stall bucket creation, uploads and rw mounts for everyone. It is only
+  // needed the FIRST time a (possibly populated) bucket is tagged: once the root carries the id +
+  // inherit behaviour, every file created afterwards inherits the id from the kernel, so a re-walk
+  // changes nothing. The hard limit is still (re)applied below unconditionally (cheap, no walk), and
+  // the read-back still verifies the live kernel tag, so the hard-cap guarantee is unchanged — only
+  // the redundant walk is skipped. A storage move / fs reset that drops the tag fails the root check
+  // (→ false), so the full apply runs again.
+  const alreadyTagged = await isRootProjectTagged(absolute, projectId, fsType)
   if (fsType === 'xfs') {
     // xfs_quota parses the `-c` command string and splits it on whitespace, so a path containing
     // a space (e.g. "/srv/ocean storage") is truncated at the first space: the subtree is tagged
@@ -187,26 +233,29 @@ export async function applyProjectQuota(
         `XFS project-quota path must not contain whitespace (xfs_quota -c splits on spaces): ${absolute}`
       )
     }
-    // tag the subtree with the project id, then set the hard block limit
-    await run('xfs_quota', [
-      '-x',
-      '-c',
-      `project -s -p ${absolute} ${projectId}`,
-      mountPoint
-    ])
+    // tag the subtree with the project id (skipped when the root is already tagged), then set the
+    // hard block limit
+    if (!alreadyTagged) {
+      await run('xfs_quota', [
+        '-x',
+        '-c',
+        `project -s -p ${absolute} ${projectId}`,
+        mountPoint
+      ])
+    }
     await run('xfs_quota', [
       '-x',
       '-c',
       `limit -p bhard=${Math.max(0, limitBytes)} ${projectId}`,
       mountPoint
     ])
-    // Read the project id + inherit flag back on the subtree ROOT (cheap, single inode — not a
-    // `project -c` re-walk of the whole tree, which is costly and brittle across xfsprogs versions)
-    // and fail closed. This catches the xfsprogs case where `project -s` prints an error yet exits 0
-    // (e.g. a path it could not resolve) and leaves the subtree untagged while the separate limit
-    // command still succeeds. The whitespace trigger is already rejected above; this closes the
-    // remaining "exit 0 but untagged" gap.
-    await verifyProjectTag(absolute, projectId)
+    // Read the project id back on the subtree ROOT (cheap, single inode — not a `project -c` re-walk
+    // of the whole tree, which is costly and brittle across xfsprogs versions) and fail closed. This
+    // catches the xfsprogs case where `project -s` prints an error yet exits 0 (e.g. a path it could
+    // not resolve) and leaves the subtree untagged while the separate limit command still succeeds.
+    // The whitespace trigger is already rejected above; this closes the remaining "exit 0 but
+    // untagged" gap.
+    await verifyProjectTag(absolute, projectId, 'xfs')
     return
   }
   if (fsType === 'ext4') {
@@ -215,8 +264,11 @@ export async function applyProjectQuota(
     // when quotas are (re)applied — e.g. startup reconcile over a populated bucket) are tagged
     // too: without it only the root dir is tagged and the inherit flag affects just NEW files,
     // leaving pre-existing files outside the project and writes to them uncounted. On a freshly
-    // created (empty) bucket `-R` is a cheap no-op.
-    await run('chattr', ['-R', '-p', String(projectId), '+P', absolute])
+    // created (empty) bucket `-R` is a cheap no-op. Skipped when the root is already tagged (the
+    // one-time walk already ran and new files inherit the id).
+    if (!alreadyTagged) {
+      await run('chattr', ['-R', '-p', String(projectId), '+P', absolute])
+    }
     // setquota -P <projid> <blockSoft> <blockHard> <inodeSoft> <inodeHard> <filesystem>
     // block units are 1K blocks
     const hardKB = Math.ceil(Math.max(0, limitBytes) / 1024)
@@ -231,7 +283,7 @@ export async function applyProjectQuota(
     ])
     // Read the tag back and fail closed on a mismatch, so a chattr/setquota that reported success
     // without actually tagging the subtree cannot make the node treat the bucket as capped.
-    await verifyProjectTag(absolute, projectId)
+    await verifyProjectTag(absolute, projectId, 'ext4')
     return
   }
   throw new Error(`Project quota not supported for filesystem type: ${fsType}`)

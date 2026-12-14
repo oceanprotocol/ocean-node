@@ -2879,14 +2879,29 @@ export class C2DEngineDocker extends C2DEngine {
         containerInfo.HostConfig.GroupAdd = advancedConfig.GroupAdd
       const computeSeccompOpt = this.bucketQuotaSeccompOpt(this.jobHasRwBucketMount(job))
       const operatorSecurityOpt = advancedConfig.SecurityOpt ?? []
+      // Only add the bucket-quota seccomp profile when the operator has not supplied their own
+      // seccomp= (two seccomp profiles would conflict); theirs is assumed to already be hardened.
+      const operatorSuppliedSeccomp = operatorSecurityOpt.some((o) =>
+        o.startsWith('seccomp=')
+      )
+      if (computeSeccompOpt && operatorSuppliedSeccomp) {
+        // The guard is wanted (this job has a writable bucket mount) but is dropped in favour of the
+        // environment's own seccomp=. Log it: a silently unguarded rw bucket mount can escape its
+        // kernel quota, and the operator's profile must itself deny the project-id ioctls +
+        // file_setattr (see docs/persistentStorage.md).
+        CORE_LOGGER.warn(
+          `C2D: bucket-quota seccomp guard SUPPRESSED for job ${job.jobId} — the compute ` +
+            `environment supplies its own seccomp= SecurityOpt; that profile must deny the ` +
+            `project-id ioctls and file_setattr itself or the rw bucket quota can be escaped.`
+        )
+      } else if (computeSeccompOpt) {
+        CORE_LOGGER.debug(
+          `C2D: bucket-quota seccomp guard attached for job ${job.jobId} (writable bucket mount).`
+        )
+      }
       containerInfo.HostConfig.SecurityOpt = [
         'no-new-privileges',
-        // Only add the bucket-quota seccomp profile when the operator has not supplied their own
-        // seccomp= (two seccomp profiles would conflict); theirs is assumed to already be hardened.
-        ...(computeSeccompOpt &&
-        !operatorSecurityOpt.some((o) => o.startsWith('seccomp='))
-          ? [computeSeccompOpt]
-          : []),
+        ...(computeSeccompOpt && !operatorSuppliedSeccomp ? [computeSeccompOpt] : []),
         ...operatorSecurityOpt
       ]
       if (advancedConfig.Binds) containerInfo.HostConfig.Binds = advancedConfig.Binds
@@ -5636,6 +5651,10 @@ export class C2DEngineDocker extends C2DEngine {
 
       const hfPlan = await this.serviceHfPlan(job.containerImage, env, serviceId)
       const svcSeccompOpt = this.bucketQuotaSeccompOpt(this.jobHasRwBucketMount(job))
+      if (svcSeccompOpt)
+        CORE_LOGGER.debug(
+          `C2D: bucket-quota seccomp guard attached for service ${job.serviceId} (writable bucket mount).`
+        )
       const build = (spec: ServiceHfContainerSpec): ContainerCreateOptions => ({
         Image: job.containerImage,
         Cmd: cmd,
@@ -7522,6 +7541,10 @@ export class C2DEngineDocker extends C2DEngine {
       const bucketMounts = await this.serviceBucketMounts(job)
       const hfPlan = await this.serviceHfPlan(effContainerImage, env, serviceId)
       const svcSeccompOpt = this.bucketQuotaSeccompOpt(this.jobHasRwBucketMount(job))
+      if (svcSeccompOpt)
+        CORE_LOGGER.debug(
+          `C2D: bucket-quota seccomp guard attached for service ${job.serviceId} (writable bucket mount).`
+        )
       const build = (spec: ServiceHfContainerSpec): ContainerCreateOptions => ({
         Image: effContainerImage,
         Cmd: cmd,

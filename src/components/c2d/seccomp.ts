@@ -54,6 +54,21 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
  * allow-default profile cannot close that residual gap; only a deny-by-default profile or userns
  * id-remapping would. The denylist stays name-based (not a raw syscall number) because the OCI
  * seccomp schema is name-based and syscall numbers are not portable across architectures.
+ *
+ * NOT additionally denied: namespace creation via clone(CLONE_NEWUSER|…) / clone3, and io_uring_*.
+ * This guard's job is quota INTEGRITY, and neither reaches the quota-escape vectors here. seccomp
+ * filters are INHERITED across clone/fork and are NOT reset by entering a new (user) namespace, and
+ * the containers run with no-new-privileges — so a child in a freshly created userns still carries
+ * this exact filter and still gets ERRNO on the project-id ioctls, file_setattr, mount/pivot_root,
+ * quotactl, etc. A new userns therefore buys no path to re-tag a project id or alter a limit.
+ * io_uring likewise has no opcode for ioctl / file_setattr / project-id changes, so it cannot be
+ * used to issue the denied operations; it is also allowed by Docker's own default profile, and
+ * denying it by default would break legitimate async-I/O runtimes. Arg-filtering clone's namespace
+ * flags cannot be made complete anyway (clone3 passes its flags by struct pointer, which seccomp
+ * cannot inspect), and broad container-escape hardening is the job of CapDrop:['ALL'] +
+ * no-new-privileges, not of this quota filter. A full deny-by-default profile would subsume all of
+ * this (and file_setattr's libseccomp caveat above) but cannot be used here — the conditional ioctl
+ * denies require the allow-default this profile is built on (see below).
  */
 
 // ioctl request numbers (x86_64 / arm64 share these values).

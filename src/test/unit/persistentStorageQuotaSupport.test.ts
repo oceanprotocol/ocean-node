@@ -46,10 +46,25 @@ describe('quotaSupport.assertProjectTagMatches — project-tag read-back', () =>
     ).to.throw(/got none/)
   })
 
-  it('fails closed when the id matches but the inherit flag (P) is missing', () => {
+  it('fails closed when the id matches but the inherit flag (P) is missing (ext4 default)', () => {
     expect(() =>
       assertProjectTagMatches('100001 -------------------- /b', 100001, '/b')
     ).to.throw(/inherit flag/)
+  })
+
+  // XFS read-back checks the project id only: lsattr does not surface 'P' on XFS before Linux 5.13
+  // (RHEL 8), and `xfs_quota project -s` sets the id + inherit together, so demanding 'P' would fail
+  // closed on a correctly tagged dir.
+  it('with requireInheritFlag=false passes on an id match even without P (XFS)', () => {
+    expect(() =>
+      assertProjectTagMatches('100001 -------------------- /b', 100001, '/b', false)
+    ).to.not.throw()
+  })
+
+  it('with requireInheritFlag=false still fails closed on a wrong id', () => {
+    expect(() =>
+      assertProjectTagMatches('0 -------------------- /b', 100001, '/b', false)
+    ).to.throw(/expected project 100001/)
   })
 })
 
@@ -112,19 +127,12 @@ describe('quotaSupport.applyProjectQuota — XFS tag verification is fail-closed
     )
   })
 
-  it('rejects when the id matches but the inherit flag is missing', async () => {
+  it('on XFS accepts a project-id-only read-back (lsattr hides P on < 5.13 kernels)', async () => {
     await fakeBin('lsattr', 'echo "100001 -------------------- /x"')
-    let threw: Error | undefined
-    try {
-      await applyXfs()
-    } catch (e: any) {
-      threw = e
-    }
-    expect(threw).to.be.instanceOf(Error)
-    expect(threw!.message).to.match(/inherit flag/)
+    await applyXfs() // must resolve: XFS verification checks the project id only
   })
 
-  it('succeeds only when the read-back shows the applied id + inherit flag (P)', async () => {
+  it('succeeds when the read-back shows the applied id (with or without P)', async () => {
     await fakeBin('lsattr', 'echo "100001 -------------------P /x"')
     await applyXfs() // must resolve without throwing
   })

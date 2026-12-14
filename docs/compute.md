@@ -355,6 +355,8 @@ then define the GPU with `init.advanced` instead of `deviceRequests`:
 }
 ```
 
+> **Note — custom `seccomp` disables the bucket-quota guard.** When an environment's `advanced.SecurityOpt` supplies its own `seccomp=` (including `seccomp: unconfined` as above), the node does **not** also add the per-bucket quota seccomp guard — a container takes a single seccomp profile. On such an environment a job with a writable bucket mount can re-tag its files' project id and escape its disk quota, so the node logs a `WARN` that the guard was suppressed. If you run writable-bucket workloads on a quota-enforcing node, avoid `seccomp: unconfined`, or supply a custom profile that itself denies the project-id ioctls (`FS_IOC_FSSETXATTR`, `FS_IOC_SETFLAGS`, `FS_IOC32_SETFLAGS`) and the `file_setattr` syscall (see [persistentStorage.md](./persistentStorage.md)).
+
 ### Intel Arc
 
 Install the [Intel GPU drivers](https://dgpu-docs.intel.com/driver/installation.html), then:
