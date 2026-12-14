@@ -934,14 +934,18 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       applied++
       // Re-applied successfully — lift any prior quarantine on this bucket.
       this.quotaReconcileFailed.delete(row.bucketId)
-      if (row.maxSizeBytes !== quotaBytes) {
-        await this.dbUpdateBucketQuota(row.bucketId, null, quotaBytes, projectId).catch(
-          (e) =>
-            CORE_LOGGER.error(
-              `Quota reconcile: cannot persist quota for ${row.bucketId}: ${e?.message ?? e}`
-            )
-        )
-      }
+      // ALWAYS restore the completion marker after a successful apply — never conditional on the
+      // in-memory row.maxSizeBytes. When a re-walk ran, applyBucketQuota's pre-walk hook durably
+      // CLEARED the marker (maxSizeBytes → null) before the walk; the stale in-memory value still
+      // reads as quotaBytes, so a "skip the write when unchanged" optimisation here would leave the
+      // DB marker null and force every later mount to repeat the full O(files) walk. Writing the
+      // marker unconditionally (idempotent) is cheap and keeps the fast path available after recovery.
+      await this.dbUpdateBucketQuota(row.bucketId, null, quotaBytes, projectId).catch(
+        (e) =>
+          CORE_LOGGER.error(
+            `Quota reconcile: cannot persist quota for ${row.bucketId}: ${e?.message ?? e}`
+          )
+      )
     }
     CORE_LOGGER.info(
       `Persistent-storage quota reconcile: applied ${applied}/${rows.length} buckets (${quotaBytes} bytes each)` +

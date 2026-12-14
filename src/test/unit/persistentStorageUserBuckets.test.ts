@@ -673,3 +673,161 @@ describe('Persistent storage — quota reservation + enforcement', () => {
     expect(fs.existsSync(dir), 'no untagged dir left behind').to.equal(false)
   })
 })
+
+// CodeRabbit follow-up: the durable completion marker (row.maxSizeBytes) must be CLEARED before a
+// re-walk and RESTORED only after one succeeds. Two failure modes are covered here, through the
+// DB-backed reconcileQuotas and the real exec path (fake chattr/xfs_quota/setquota/lsattr on PATH),
+// for BOTH ext4 and XFS:
+//   (1) a SUCCESSFUL re-walk (root tag dropped by a storage move) must leave the marker restored —
+//       reconcile must not skip the DB write on the stale in-memory maxSizeBytes;
+//   (2) an INTERRUPTED re-walk must leave the marker cleared + the bucket quarantined, and the next
+//       retry must re-walk (not skip) and, on success, restore the marker and lift quarantine.
+// A snapshot registry models SQL semantics: listAllBuckets/getBucket return COPIES, so the pre-walk
+// hook's DB clear does not retroactively mutate the row reconcile is iterating (an in-memory registry
+// returning live references would hide the "stale snapshot" bug the fix targets).
+class SnapshotBucketRegistry extends InMemoryBucketRegistry {
+  async listAllBuckets() {
+    return (await super.listAllBuckets()).map((r) => ({ ...r }))
+  }
+
+  async getBucket(bucketId: string) {
+    const r = await super.getBucket(bucketId)
+    return r ? { ...r } : null
+  }
+}
+
+describe('Persistent storage — completion marker across re-walks (CodeRabbit)', () => {
+  const owner = Wallet.createRandom().address
+  const QUOTA = 10 * 1024 * 1024
+  const PID = PROJECT_ID_BASE
+  let folder: string
+  let binDir: string
+  let stateDir: string
+  let savedPath: string | undefined
+  let registry: SnapshotBucketRegistry
+  let backend: PersistentStorageLocalFS
+  let cfg: any
+
+  async function fakeBin(name: string, body: string): Promise<void> {
+    const p = path.join(binDir, name)
+    await fsp.writeFile(p, `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+    await fsp.chmod(p, 0o755)
+  }
+
+  // A recursive-tag body: fail the first `failUntil` invocations (an interrupted/timed-out walk),
+  // succeed afterwards, and write the "tagged" state only on success.
+  function walkBody(failUntil: number): string {
+    return [
+      `C="${stateDir}/n"`,
+      `n=$(cat "$C" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$C"`,
+      `if [ "$n" -le ${failUntil} ]; then exit 1; fi`,
+      `echo tagged > "${stateDir}/tagged"`,
+      `exit 0`
+    ].join('\n')
+  }
+
+  async function setupBins(fsType: 'ext4' | 'xfs', failUntil: number): Promise<void> {
+    // lsattr reports UNTAGGED until the walk has succeeded (then the applied id). ext4 needs the 'P'
+    // inherit flag in the read-back; XFS checks the id only.
+    const idFlags = fsType === 'xfs' ? '--------------------' : '--------------e----P'
+    await fakeBin(
+      'lsattr',
+      `if [ -f "${stateDir}/tagged" ]; then echo "${PID} ${idFlags} /x"; else echo "0 -------------------- /x"; fi`
+    )
+    if (fsType === 'xfs') {
+      // One binary for both the recursive `project -s` (the walk) and `limit` (always ok).
+      await fakeBin(
+        'xfs_quota',
+        [
+          `case "$*" in`,
+          `  *"project -s"*)`,
+          `    ${walkBody(failUntil).replace(/\n/g, '; ')} ;;`,
+          `  *) exit 0 ;;`,
+          `esac`
+        ].join('\n')
+      )
+    } else {
+      await fakeBin('chattr', walkBody(failUntil))
+      await fakeBin('setquota', 'exit 0')
+    }
+  }
+
+  async function seedCompletedBucket(bid: string): Promise<void> {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename
+    await fsp.mkdir(path.join(backend.getBucketsFolder(), bid), { recursive: true })
+    await registry.upsertBucket(bid, owner, '[]', null, Date.now(), null)
+    // completed state: a positive recorded size (the durable "walk finished" marker) + project id
+    await registry.updateBucketQuota(bid, null, QUOTA, PID)
+  }
+
+  beforeEach(async () => {
+    folder = await fsp.mkdtemp(path.join(os.tmpdir(), 'ocean-ps-rewalk-'))
+    binDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ocean-fakebin-'))
+    stateDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ocean-binstate-'))
+    savedPath = process.env.PATH
+    process.env.PATH = `${binDir}:${savedPath ?? ''}`
+    const ref: { backend?: PersistentStorageLocalFS } = {}
+    const made = makeNode(folder, ref)
+    cfg = made.cfg
+    registry = new SnapshotBucketRegistry()
+    backend = new PersistentStorageLocalFS(made.node, registry)
+    ref.backend = backend
+    cfg.persistentStorage.maxBucketSizeBytes = QUOTA
+  })
+
+  afterEach(async () => {
+    setQuotaRuntimeSupport(null)
+    if (savedPath === undefined) delete process.env.PATH
+    else process.env.PATH = savedPath
+    await fsp.rm(folder, { recursive: true, force: true })
+    await fsp.rm(binDir, { recursive: true, force: true })
+    await fsp.rm(stateDir, { recursive: true, force: true })
+  })
+
+  for (const fsType of ['ext4', 'xfs'] as const) {
+    it(`restores the marker after a successful re-walk (dropped root tag) — ${fsType}`, async () => {
+      setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType, mountPoint: folder })
+      const bid = `rewalk-ok-${fsType}`
+      await seedCompletedBucket(bid)
+      await setupBins(fsType, 0) // walk succeeds immediately
+
+      // reconcile sees the completed marker but a dropped root tag ⇒ re-walk. The pre-walk hook clears
+      // the marker; the walk succeeds; reconcile MUST restore the marker (not skip on the stale size).
+      await backend.reconcileQuotas()
+
+      const row = await registry.getBucket(bid)
+      expect(row!.maxSizeBytes, 'marker restored after a successful re-walk').to.equal(
+        QUOTA
+      )
+      expect(backend.getQuarantinedBuckets()).to.not.include(bid)
+    })
+
+    it(`clears the marker on an interrupted re-walk, then recovers on retry — ${fsType}`, async () => {
+      setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType, mountPoint: folder })
+      const bid = `rewalk-fail-${fsType}`
+      await seedCompletedBucket(bid)
+      await setupBins(fsType, 1) // first walk fails (interrupted), later succeeds
+
+      // Pass 1: dropped root tag ⇒ re-walk; the hook clears the marker, then the walk fails.
+      await backend.reconcileQuotas()
+      let row = await registry.getBucket(bid)
+      expect(row!.maxSizeBytes, 'marker cleared by the interrupted re-walk').to.equal(
+        null
+      )
+      expect(
+        backend.getQuarantinedBuckets(),
+        'quarantined after the failed walk'
+      ).to.include(bid)
+
+      // Pass 2 (retry): marker is null ⇒ walkComplete=false ⇒ a FULL re-walk runs (not skipped); it
+      // succeeds this time, so the marker is restored and the quarantine lifted.
+      await backend.reconcileQuotas()
+      row = await registry.getBucket(bid)
+      expect(row!.maxSizeBytes, 'marker restored after the retry re-walk').to.equal(QUOTA)
+      expect(
+        backend.getQuarantinedBuckets(),
+        'quarantine lifted on recovery'
+      ).to.not.include(bid)
+    })
+  }
+})
