@@ -231,7 +231,13 @@ export async function applyProjectQuota(
   limitBytes: number,
   fsType: QuotaFsType,
   mountPoint: string,
-  assumeTagged = false
+  assumeTagged = false,
+  // Invoked exactly once, BEFORE the O(files) recursive (re)tag actually runs (i.e. only when the
+  // fast-path skip does NOT apply). The caller uses it to durably mark initialization INCOMPLETE
+  // before the walk, so a walk interrupted after tagging the root but before its descendants is not
+  // mistaken for complete on the next retry (the completion marker is re-set only after a successful
+  // apply). Never called on the fast-path skip. If it throws, the apply aborts before any tagging.
+  onBeforeRecursiveTag?: () => Promise<void>
 ): Promise<void> {
   const absolute = path.resolve(folder)
   // Skip the recursive re-tag when the subtree was ALREADY fully tagged for this project id. The
@@ -252,11 +258,21 @@ export async function applyProjectQuota(
   //   - the live root tag (`isRootProjectTagged`): a storage move / fs reset can drop the kernel tag
   //     while the durable marker survives, so even with `assumeTagged` we re-walk when the root is no
   //     longer tagged.
+  // Those two signals are still not enough on their OWN for a re-walk: after a storage move the
+  // marker survives, the re-walk runs, and if THAT walk is interrupted after tagging only the root,
+  // the marker + now-tagged root would make the next retry skip the unfinished walk (uncapped
+  // descendants). `onBeforeRecursiveTag` closes that: whenever a walk is actually going to run, the
+  // caller durably clears the completion marker FIRST, so an interrupted re-walk leaves the bucket
+  // marked incomplete and every retry re-walks until one completes.
   // The hard limit is still (re)applied below unconditionally (cheap, no walk) and the read-back
   // still verifies the live kernel tag, so the hard-cap guarantee is unchanged — only the redundant
   // walk is skipped.
   const alreadyTagged =
     assumeTagged && (await isRootProjectTagged(absolute, projectId, fsType))
+  // A walk is about to run (not the fast-path skip): let the caller mark init incomplete first.
+  if (!alreadyTagged && onBeforeRecursiveTag) {
+    await onBeforeRecursiveTag()
+  }
   if (fsType === 'xfs') {
     // xfs_quota parses the `-c` command string and splits it on whitespace, so a path containing
     // a space (e.g. "/srv/ocean storage") is truncated at the first space: the subtree is tagged

@@ -161,3 +161,87 @@ describe('quotaSupport.applyProjectQuota — XFS tag verification is fail-closed
     await applyXfs() // must resolve without throwing
   })
 })
+
+// CodeRabbit follow-up: the two-signal skip (durable completion marker + live root tag) is still
+// unsafe for a RE-WALK. After a storage move the marker survives, the re-walk runs, and if that walk
+// is interrupted AFTER tagging the root but before its descendants, a retry would see marker + tagged
+// root and skip the unfinished walk (uncapped descendants). applyProjectQuota therefore invokes an
+// `onBeforeRecursiveTag` hook ONCE, immediately before any recursive (re)tag actually runs (never on
+// the fast-path skip); the caller uses it to durably clear the completion marker, so an interrupted
+// walk leaves the bucket marked incomplete and every retry re-walks until one completes. These tests
+// drive the real exec path (fake xfs_quota/chattr/setquota/lsattr on PATH) for BOTH filesystems.
+describe('quotaSupport.applyProjectQuota — pre-walk hook clears the completion marker', () => {
+  let binDir: string
+  let workDir: string
+  let savedPath: string | undefined
+
+  async function fakeBin(name: string, shBody: string): Promise<void> {
+    const p = path.join(binDir, name)
+    await fsp.writeFile(p, `#!/bin/sh\n${shBody}\n`, { mode: 0o755 })
+    await fsp.chmod(p, 0o755)
+  }
+
+  beforeEach(async () => {
+    binDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ocean-fakebin-'))
+    workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ocean-hookwork-'))
+    savedPath = process.env.PATH
+    process.env.PATH = `${binDir}:${savedPath ?? ''}`
+    // All tag/limit tools succeed by default; the read-back reports the applied id (tagged).
+    await fakeBin('xfs_quota', 'exit 0')
+    await fakeBin('chattr', 'exit 0')
+    await fakeBin('setquota', 'exit 0')
+    await fakeBin('lsattr', 'echo "100001 -------------------P /x"')
+  })
+
+  afterEach(async () => {
+    if (savedPath === undefined) delete process.env.PATH
+    else process.env.PATH = savedPath
+    await fsp.rm(binDir, { recursive: true, force: true })
+    await fsp.rm(workDir, { recursive: true, force: true })
+  })
+
+  for (const fsType of ['xfs', 'ext4'] as const) {
+    const walkBin = fsType === 'xfs' ? 'xfs_quota' : 'chattr'
+
+    it(`runs the pre-walk hook before a recursive (re)tag — ${fsType}`, async () => {
+      let hookCalls = 0
+      // assumeTagged=false ⇒ a walk runs ⇒ the hook must fire exactly once.
+      await applyProjectQuota(workDir, 100001, 1024 * 1024, fsType, '/', false, () => {
+        hookCalls++
+        return Promise.resolve()
+      })
+      expect(hookCalls).to.equal(1)
+    })
+
+    it(`does NOT run the pre-walk hook on the fast-path skip — ${fsType}`, async () => {
+      let hookCalls = 0
+      // assumeTagged=true AND lsattr reports the root already tagged ⇒ the walk is skipped ⇒ no hook.
+      await applyProjectQuota(workDir, 100001, 1024 * 1024, fsType, '/', true, () => {
+        hookCalls++
+        return Promise.resolve()
+      })
+      expect(hookCalls).to.equal(0)
+    })
+
+    it(`still runs the hook when the walk then fails, so the marker is cleared — ${fsType}`, async () => {
+      // The recursive tag tool fails (as an interrupted/timed-out walk would): applyProjectQuota must
+      // throw, but the hook must already have fired BEFORE the walk — so the durable marker is cleared
+      // and the next retry re-walks instead of trusting a half-tagged tree.
+      await fakeBin(walkBin, 'exit 1')
+      let hookCalls = 0
+      let threw: Error | undefined
+      try {
+        await applyProjectQuota(workDir, 100001, 1024 * 1024, fsType, '/', false, () => {
+          hookCalls++
+          return Promise.resolve()
+        })
+      } catch (e: any) {
+        threw = e
+      }
+      expect(threw, 'expected the interrupted walk to fail closed').to.be.instanceOf(
+        Error
+      )
+      expect(hookCalls, 'marker-clear hook must run before the walk').to.equal(1)
+    })
+  }
+})

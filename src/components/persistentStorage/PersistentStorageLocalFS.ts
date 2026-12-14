@@ -203,7 +203,7 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
           // hand that same id to a new bucket, merging both trees into one quota pool. Persisting
           // the id first closes that window; reconcile retries applying the cap using this id.
           await persist(null, projectId)
-          const ok = await this.applyBucketQuota(dir, projectId, quotaBytes)
+          const ok = await this.applyBucketQuota(bucketId, dir, projectId, quotaBytes)
           if (ok) {
             // Record the applied SIZE only after the limit is actually enforced, so the row never
             // claims a cap the kernel is not holding (the id was already reserved above). Use the
@@ -724,6 +724,7 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   // kernel quotas are unavailable or the apply fails (the caller decides whether that is fatal
   // — see createNewBucket under PERSISTENT_STORAGE_QUOTA_ENFORCED).
   private async applyBucketQuota(
+    bucketId: string,
     dir: string,
     projectId: number,
     limitBytes: number,
@@ -747,7 +748,15 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         limitBytes,
         support.fsType,
         support.mountPoint,
-        walkComplete
+        walkComplete,
+        // Called only when a recursive (re)tag is actually going to run. Durably clear this bucket's
+        // completion marker (maxSizeBytes → null) BEFORE the walk, keeping the project id, so a walk
+        // interrupted after tagging only the root cannot be mistaken for complete on the next retry
+        // (the marker is re-set to the real size by the caller only after a successful apply). An
+        // already-null marker (fresh bucket) is a harmless no-op.
+        async () => {
+          await this.dbUpdateBucketQuota(bucketId, null, null, projectId)
+        }
       )
       CORE_LOGGER.debug(
         `Applied project quota ${projectId} = ${limitBytes} bytes on ${dir}`
@@ -797,7 +806,13 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     // id has no recorded size yet ⇒ full walk.
     const walkComplete =
       existingId !== null && typeof row?.maxSizeBytes === 'number' && row.maxSizeBytes > 0
-    const applied = await this.applyBucketQuota(dir, projectId, quotaBytes, walkComplete)
+    const applied = await this.applyBucketQuota(
+      bucketId,
+      dir,
+      projectId,
+      quotaBytes,
+      walkComplete
+    )
     if (applied) {
       await this.dbUpdateBucketQuota(bucketId, null, quotaBytes, projectId)
       // Successfully (re)capped — lift any quarantine from a prior failed reconcile.
@@ -904,7 +919,13 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         row.projectId === projectId &&
         typeof row.maxSizeBytes === 'number' &&
         row.maxSizeBytes > 0
-      const ok = await this.applyBucketQuota(dir, projectId, quotaBytes, walkComplete)
+      const ok = await this.applyBucketQuota(
+        row.bucketId,
+        dir,
+        projectId,
+        quotaBytes,
+        walkComplete
+      )
       if (!ok) {
         failed++
         this.quotaReconcileFailed.add(row.bucketId)
@@ -981,7 +1002,7 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       }
       // Clearing only sets the limit to 0 (unlimited); the inode tags can stay. The bucket already
       // has a recorded project id, so the subtree was fully tagged before — skip the walk.
-      const ok = await this.applyBucketQuota(dir, row.projectId, 0, true)
+      const ok = await this.applyBucketQuota(row.bucketId, dir, row.projectId, 0, true)
       if (!ok) {
         CORE_LOGGER.error(
           `Quota clear: could not lift the disk limit on bucket ${row.bucketId}`
