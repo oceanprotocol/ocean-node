@@ -1,6 +1,8 @@
 import { deleteKeysFromObject, sanitizeServiceFiles } from '../../utils/util.js'
 
 import { BaseFileObject, EncryptMethod } from '../../@types/fileObject.js'
+import { DDO, Service } from '@oceanprotocol/ddo-js'
+import { validateFilesStructure } from '../../utils/asset.js'
 import { CORE_LOGGER } from '../../utils/logging/common.js'
 import { errorSummary } from '../../utils/logging/redact.js'
 import { DBComputeJob } from '../../@types/index.js'
@@ -47,8 +49,22 @@ export function validateJobMetadataSize(metadata?: DBComputeJobMetadata): void {
   }
 }
 
+// Decrypts a node-encrypted files blob and returns its first file object. SECURITY: the node
+// key decrypts every asset's files, so decrypting alone proves nothing about entitlement. Two
+// call shapes, each with its own guard:
+//   - BOUND (`ddo` + `service` given): the blob is a published asset's service.files referenced
+//     by documentId+serviceId. The decrypted payload MUST bind to that DDO + service
+//     (`validateFilesStructure` on the embedded nftAddress/datatokenAddress), exactly as the
+//     download path does — otherwise another asset's files could be replayed into this one.
+//   - UNBOUND (no ddo/service): a raw, caller-supplied `fileObject`. A consumer may legitimately
+//     ECIES-encrypt their OWN file reference (e.g. private-storage credentials) to the node. But
+//     a PUBLISHED asset's files blob carries nftAddress/datatokenAddress; such a blob here can
+//     only be a replay of another asset's files to exfiltrate its data, with no DDO/service to
+//     bind it to, so it is refused. It must be referenced by documentId+serviceId instead.
 export async function decryptFilesObject(
-  serviceFiles: any
+  serviceFiles: any,
+  ddo?: DDO,
+  service?: Service
 ): Promise<BaseFileObject | null> {
   const node = OceanNode.getInstance()
 
@@ -64,6 +80,23 @@ export async function decryptFilesObject(
     // 3. Convert the decrypted bytes back to a string
     const decryptedFilesString = Buffer.from(decryptedUrlBytes).toString()
     const decryptedFileArray = JSON.parse(decryptedFilesString)
+
+    // 4. Entitlement guard (see the two cases above).
+    if (ddo && service) {
+      if (!validateFilesStructure(ddo, service, decryptedFileArray)) {
+        CORE_LOGGER.warn(
+          `Decrypted files object does not belong to DDO ${ddo.id} service ${service.id} ` +
+            '(nftAddress/datatokenAddress mismatch); refusing to use it.'
+        )
+        return null
+      }
+    } else if (decryptedFileArray?.nftAddress || decryptedFileArray?.datatokenAddress) {
+      CORE_LOGGER.warn(
+        'Refusing a raw encrypted file object that carries asset identifiers ' +
+          '(nftAddress/datatokenAddress): reference it by documentId+serviceId instead.'
+      )
+      return null
+    }
 
     return decryptedFileArray.files[0]
   } catch (err) {
