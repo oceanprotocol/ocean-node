@@ -372,11 +372,6 @@ describe('Persistent storage — user-mounted buckets', () => {
     })
 
     it('rejects a buckets[] entry that repeats the outputBucketId (400)', async () => {
-      // The output bucket is a writable mount, so the quota/file_setattr gate now runs first;
-      // configure a quota + assert the runtime so validation reaches the duplicate-output check.
-      setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType: 'xfs', mountPoint: '/' })
-      cfg.persistentStorage.maxBucketSizeBytes = 10 * 1024 * 1024
-      cfg.c2dSeccompFileSetattrSupported = 'true'
       const r = await validateBucketMounts(
         node,
         [{ bucketId, mode: 'ro' }],
@@ -388,15 +383,17 @@ describe('Persistent storage — user-mounted buckets', () => {
       expect(r.status.error).to.contain('output bucket')
     })
 
-    // The output bucket is ALWAYS mounted read-write, so the writable-mount protection gate (quota +
-    // file_setattr) must cover it too — even for an output-only job with no (or empty/ro) buckets[].
-    it('refuses an output-only job (no buckets[]) when no enforceable quota is configured (400)', async () => {
+    // The output bucket's bytes are counted against the job's own disk quota (unlike buckets[]
+    // mounts, which are excluded), so — unlike an rw buckets[] mount — it does NOT require a
+    // quota-capable node. An output-only job on a node without per-bucket quotas is allowed.
+    it('allows an output-only job (no buckets[]) on a node without a per-bucket quota', async () => {
       // default beforeEach: no runtime quota support + maxBucketSizeBytes 0
       const r = await validateBucketMounts(node, undefined, bucketId, undefined, owner)
-      expect(r.status.httpStatus).to.equal(400)
-      expect(r.status.error).to.contain('Read-write bucket mounts require')
+      expect(r.status.httpStatus).to.equal(200)
     })
 
+    // ...but WHEN per-bucket quotas are in effect, the output bucket gets one too, so the
+    // file_setattr guard must confirm the runtime can protect it (Linux >= 6.17).
     it('refuses an output-only job on a file_setattr-capable host without the runtime assertion', async () => {
       setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType: 'xfs', mountPoint: '/' })
       cfg.persistentStorage.maxBucketSizeBytes = 10 * 1024 * 1024
