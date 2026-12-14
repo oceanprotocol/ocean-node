@@ -22,6 +22,10 @@ import { BlockchainRegistry } from './components/BlockchainRegistry/index.js'
 import { Blockchain } from './utils/blockchain.js'
 import { createPersistentStorage } from './components/persistentStorage/createPersistentStorage.js'
 import { PersistentStorageFactory } from './components/persistentStorage/PersistentStorageFactory.js'
+import {
+  checkVolumePluginForConfig,
+  dockerDaemonEndpoint
+} from './components/persistentStorage/volumePlugin.js'
 import { isAddress, FallbackProvider, ethers } from 'ethers'
 import { create256Hash } from './utils/crypt.js'
 import { isPolicyServerConfigured } from './utils/config.js'
@@ -309,6 +313,26 @@ export class OceanNode {
     }
     const next = createPersistentStorage(this, this.db?.buckets)
     await next.init()
+    // Parity with the startup gate (src/index.ts): an S3 backend also needs its Docker volume plugin
+    // installed and enabled on each daemon that mounts buckets. init() only proves S3 is reachable,
+    // so verify the plugin here too before committing — otherwise a pushConfig that changes the
+    // volume plugin (or newly enables S3) would go live and only fail later when a compute job tries
+    // to mount. Checked against the currently-built engines' live clients (addC2DEngines rebuilds
+    // them after this); with none it falls back to a socket probe. A failure throws, so the caller
+    // keeps the previous backend and config in place.
+    if (this.config.persistentStorage.type === 's3') {
+      const daemons = (this.getC2DEngines()?.getAllEngines() ?? [])
+        .map((engine: any) => {
+          if (!engine?.docker) return null
+          const endpoint = dockerDaemonEndpoint(engine.getC2DConfig?.()?.connection)
+          return {
+            docker: engine.docker,
+            label: endpoint ? `docker engine ${endpoint}` : undefined
+          }
+        })
+        .filter((d: any): d is { docker: any; label?: string } => d !== null)
+      await checkVolumePluginForConfig(this.config, daemons)
+    }
     this.persistentStorage = next
   }
 

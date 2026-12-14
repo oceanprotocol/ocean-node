@@ -485,7 +485,15 @@ export function restorePersistentStorageSecrets(target: any, source: any): void 
   if (!t || typeof t !== 'object' || !s || typeof s !== 'object') return
   let changed = false
   for (const key of PERSISTENT_STORAGE_SECRET_KEYS) {
-    if (t[key] === HIDDEN_SECRET_PLACEHOLDER) {
+    // Only restore from a usable source credential. If the source value is missing or is itself the
+    // placeholder, leave the placeholder in place so hasUnresolvedPersistentStorageSecret rejects the
+    // push, instead of overwriting the credential with `undefined`/the mask — a poison value the
+    // guard would NOT catch (it matches only the placeholder, not undefined).
+    if (
+      t[key] === HIDDEN_SECRET_PLACEHOLDER &&
+      s[key] &&
+      s[key] !== HIDDEN_SECRET_PLACEHOLDER
+    ) {
       t[key] = s[key]
       changed = true
     }

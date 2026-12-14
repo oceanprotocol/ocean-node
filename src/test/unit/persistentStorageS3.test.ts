@@ -443,7 +443,7 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
       // minimal streams write-only output straight to S3 (live quota, no host-disk fill); only a
       // read+write file falls back to the on-disk cache, which the engine caps per job.
       expect(driver?.Options?.['vfs-cache-mode']).to.equal('minimal')
-      expect(driver?.Options?.['vfs-write-back']).to.equal('5s')
+      expect(driver?.Options?.['vfs-write-back']).to.equal('0s')
       expect(driver?.Options?.['vfs-cache-max-age']).to.equal('1h')
       // no operator vfsCacheMaxSize configured and no per-job quota at build time → unset here
       expect(driver?.Options?.['vfs-cache-max-size']).to.equal(undefined)

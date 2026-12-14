@@ -20,6 +20,13 @@ import { assertNoOverlappingServiceHostPortRanges } from '../../../utils/config/
 import fs from 'fs'
 
 export class PushConfigHandler extends AdminCommandHandler {
+  // Serialize every pushConfig execution process-wide. handle() reads the on-disk and live config,
+  // merges, writes the file, reloads the config, and reloads the storage backend as one unit; two
+  // overlapping pushes would interleave those steps and could leave the disk config, live config,
+  // and storage backend inconsistent. Each push waits on this shared chain until the previous one
+  // has fully committed or rolled back before it reads its own snapshots.
+  private static pushLock: Promise<unknown> = Promise.resolve()
+
   async validate(command: AdminPushConfigCommand): Promise<ValidateParams> {
     const baseValidation = await super.validate(command)
     if (!baseValidation.valid) {
@@ -67,7 +74,16 @@ export class PushConfigHandler extends AdminCommandHandler {
     return { valid: true }
   }
 
-  async handle(task: AdminPushConfigCommand): Promise<P2PCommandResponse> {
+  handle(task: AdminPushConfigCommand): Promise<P2PCommandResponse> {
+    // Run under the process-wide lock (see pushLock) so overlapping pushes cannot interleave their
+    // read-modify-write of the config and storage backend. Keep the chain alive on rejection so one
+    // failed push does not break serialization for the next.
+    const run = PushConfigHandler.pushLock.then(() => this.doHandle(task))
+    PushConfigHandler.pushLock = run.catch(() => {})
+    return run
+  }
+
+  private async doHandle(task: AdminPushConfigCommand): Promise<P2PCommandResponse> {
     const validation = await this.validate(task)
     if (!validation.valid) {
       return new Promise<P2PCommandResponse>((resolve) => {

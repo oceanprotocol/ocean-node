@@ -310,6 +310,12 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       })
       await upload.done()
     } catch (e: any) {
+      // The upload failed, possibly before it finished reading `content`. `.pipe` does not destroy
+      // the source stream on a downstream failure, so destroy it explicitly here to release its
+      // underlying resource (e.g. the request socket) instead of leaking a half-read stream.
+      if (!(content as Readable).destroyed) {
+        ;(content as Readable).destroy()
+      }
       throw PersistentStorageS3.mapS3Error(e, fileName)
     }
 
