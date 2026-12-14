@@ -187,28 +187,29 @@ describe('C10 bucket policy — on-chain ACL revocation', function () {
 describe('C10 bucket policy — quarantine (real project-quota mount)', function () {
   this.timeout(120_000)
 
-  const mount = process.env.OCEAN_TEST_XFS_MOUNT || process.env.OCEAN_TEST_EXT4_MOUNT
+  // XFS specifically: the quarantine trigger below relies on an XFS-only, version-independent failure
+  // (xfs_quota's `-c` command splits on whitespace, so quotaSupport refuses a bucket path containing a
+  // space). On ext4 that refusal does not apply, so this suite targets the XFS mount only.
+  const mount = process.env.OCEAN_TEST_XFS_MOUNT
   let database: Database
   let ps: PersistentStorageLocalFS
+  let folder: string
   let bucketId: string
   const ownerAddr = '0x0000000000000000000000000000000000000c10'
 
   before(async function () {
-    if (!mount) this.skip() // no project-quota mount provided
-    const bucketsFolder = path.join(mount as string, 'buckets')
-    try {
-      // eslint-disable-next-line security/detect-non-literal-fs-filename
-      await fsp.mkdir(bucketsFolder, { recursive: true })
-    } catch {
-      this.skip()
-    }
-    const support = await checkPersistentStorageQuotaSupport(bucketsFolder)
-    if (!support.ok) this.skip() // not enforcing here (e.g. ext4 on WSL2, or no CAP_SYS_ADMIN)
+    if (!mount) this.skip() // no XFS project-quota mount provided
+    const support = await checkPersistentStorageQuotaSupport(path.join(mount, 'buckets'))
+    if (!support.ok) this.skip() // not enforcing here (no CAP_SYS_ADMIN, or not a prjquota mount)
     setQuotaRuntimeSupport(support)
 
     const config = await getConfiguration(true)
     database = await Database.init(config.dbConfig)
-    // A node whose localfs storage is the project-quota mount, with a per-bucket cap set.
+    // Storage folder with a space in it: still a valid path, still on the prjquota mount, but
+    // xfs_quota's `-c` string cannot carry it, so applyProjectQuota fails closed for every bucket
+    // under it. This is a deterministic, xfsprogs-version-independent way to drive a real cap-apply
+    // failure → quarantine, without depending on how a given xfs_quota build reports a skipped file.
+    folder = path.join(mount, 'q space')
     const quotaNode = {
       getConfig: () => ({
         persistentStorage: {
@@ -216,46 +217,29 @@ describe('C10 bucket policy — quarantine (real project-quota mount)', function
           type: 'localfs',
           allowBucketSharing: true,
           maxBucketSizeBytes: 1024 * 1024,
-          options: { folder: mount }
+          options: { folder }
         }
       })
     } as unknown as OceanNode
     ps = new PersistentStorageLocalFS(quotaNode, database.buckets)
 
+    // createNewBucket reserves a project id and tries to apply the cap; the whitespace path makes the
+    // apply fail. Not enforcing at create time, so the bucket is created with the id reserved but the
+    // cap unapplied (row.maxSizeBytes left null).
     const created = await ps.createNewBucket([], ownerAddr, 'c10-quarantine')
     bucketId = created.bucketId
-
-    // Force a REAL quarantine: clear the "walk complete" marker so reconcile re-walks, then plant a
-    // symlink where a subdirectory was. The privileged walk refuses to follow it (ext4 errors; XFS
-    // skips → our code fails closed), applyBucketQuota fails, and reconcile quarantines the bucket —
-    // the A6 → quarantine chain. A quarantined rw bucket is exactly what C10 must stop.
-    const row = await ps.dbGetBucket(bucketId)
-    expect(row?.projectId, 'bucket should have been project-tagged at creation').to.be.a(
-      'number'
-    )
-    await ps.dbUpdateBucketQuota(bucketId, null, null, row!.projectId as number)
-    const dir = path.join(mount as string, 'buckets', bucketId)
-    // eslint-disable-next-line security/detect-non-literal-fs-filename
-    await fsp.mkdir(path.join(dir, 'sub'))
-
-    await fsp.rm(path.join(dir, 'sub'), { recursive: true, force: true })
-    // eslint-disable-next-line security/detect-non-literal-fs-filename
-    await fsp.symlink(mount as string, path.join(dir, 'sub'))
+    // reconcile re-attempts the cap, fails again (same whitespace path), and quarantines the bucket —
+    // the real state the engine's C10 tick must act on.
     await ps.reconcileQuotas()
     expect(
       ps.getQuarantinedBuckets(),
-      'reconcile should have quarantined the bucket'
+      'reconcile should have quarantined the bucket whose cap could not be applied'
     ).to.include(bucketId)
   })
 
   after(async () => {
-    if (ps && bucketId) {
-      await fsp
-        .rm(path.join(mount as string, 'buckets', bucketId), {
-          recursive: true,
-          force: true
-        })
-        .catch(() => {})
+    if (folder) {
+      await fsp.rm(folder, { recursive: true, force: true }).catch(() => {})
     }
   })
 

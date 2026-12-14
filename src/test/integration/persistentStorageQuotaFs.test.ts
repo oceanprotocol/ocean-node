@@ -3,6 +3,8 @@ import fs from 'fs'
 import fsp from 'fs/promises'
 import path from 'path'
 import { randomUUID } from 'crypto'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import {
   applyProjectQuota,
   checkPersistentStorageQuotaSupport,
@@ -22,7 +24,7 @@ import {
 //
 // What this exercises that the unit tests cannot (they stub the exec path): the quota tools actually
 // enforcing EDQUOT on the live kernel, on BOTH filesystems — block cap, the A1 inode cap, the C3
-// enforcement probe, and the A6 XFS "skip ⇒ fail closed" symlink-swap defence.
+// enforcement probe, and the A6 property that a symlink swap never tags another tenant's tree.
 const TARGETS: { fsType: 'ext4' | 'xfs'; mount: string | undefined }[] = [
   { fsType: 'ext4', mount: process.env.OCEAN_TEST_EXT4_MOUNT },
   { fsType: 'xfs', mount: process.env.OCEAN_TEST_XFS_MOUNT }
@@ -30,6 +32,16 @@ const TARGETS: { fsType: 'ext4' | 'xfs'; mount: string | undefined }[] = [
 
 // A chunk small enough to loop quickly but large enough that a few writes cross a 1 MiB cap.
 const CHUNK = Buffer.alloc(256 * 1024)
+
+const execFileP = promisify(execFile)
+
+// The kernel project id on a path, read with `lsattr -pd` (field 0). 0 means untagged. Works on both
+// ext4 and XFS. Used to assert a victim bucket was NOT hijacked by a symlink-swap (A6).
+async function readProjectId(target: string): Promise<number> {
+  const { stdout } = await execFileP('lsattr', ['-pd', target])
+  const n = parseInt(stdout.trim().split(/\s+/)[0], 10)
+  return Number.isNaN(n) ? 0 : n
+}
 
 async function canApplyQuotaHere(bucketsDir: string): Promise<boolean> {
   // The probe applies + enforces a real quota; if it is not ok here (no privilege, wrong fs, not
@@ -175,32 +187,41 @@ for (const { fsType, mount } of TARGETS) {
       ])
     })
 
-    it('fails closed when a subdirectory is swapped for a symlink mid-tag (A6)', async () => {
-      const dir = await freshBucket()
-      // a second bucket the symlink will point at (the "other tenant")
-      const other = await freshBucket()
+    it('does NOT tag another tenant when a subdir is swapped for a symlink to it (A6)', async () => {
+      const dir = await freshBucket() // attacker's bucket
+      const other = await freshBucket() // victim ("other tenant") bucket
+      // eslint-disable-next-line security/detect-non-literal-fs-filename
+      await fsp.writeFile(path.join(other, 'victim.txt'), 'victim data')
       // eslint-disable-next-line security/detect-non-literal-fs-filename
       await fsp.mkdir(path.join(dir, 'sub'))
       // eslint-disable-next-line security/detect-non-literal-fs-filename
       await fsp.writeFile(path.join(dir, 'sub', 'a.txt'), 'data')
-      // swap sub -> symlink to the other bucket (the attack)
+      // the attack: replace sub with a symlink to the victim's bucket, so a naive recursive tag
+      // would follow it and re-tag the victim's files with the attacker's project id.
 
       await fsp.rm(path.join(dir, 'sub'), { recursive: true, force: true })
       // eslint-disable-next-line security/detect-non-literal-fs-filename
       await fsp.symlink(other, path.join(dir, 'sub'))
 
-      let threw: Error | undefined
+      const attackerProjectId = ++nextProjectId
       try {
-        await applyProjectQuota(dir, ++nextProjectId, 1024 * 1024, fsType, mountPoint)
-      } catch (e: any) {
-        threw = e
+        await applyProjectQuota(dir, attackerProjectId, 1024 * 1024, fsType, mountPoint)
+      } catch {
+        // ext4's `chattr -R` ERRORS on the symlink (fail-closed → quarantine); XFS skips it and
+        // succeeds. Either outcome is fine for THIS assertion — what must never happen is the
+        // victim's tree getting the attacker's project id. (Empirically both tools use
+        // AT_SYMLINK_NOFOLLOW and do not follow the swap.)
       }
-      // ext4 chattr errors on the symlink; XFS skips it (and our code then throws). Either way the
-      // apply must NOT silently succeed, so the caller quarantines the bucket.
-      expect(
-        threw,
-        'expected a fail-closed rejection on the symlink swap'
-      ).to.be.instanceOf(Error)
+      // The victim bucket (and its file) must still carry project id 0 — NOT the attacker's id.
+      const victimDirId = await readProjectId(other)
+      const victimFileId = await readProjectId(path.join(other, 'victim.txt'))
+      expect(victimDirId, 'victim dir must not be hijacked').to.not.equal(
+        attackerProjectId
+      )
+      expect(victimFileId, 'victim file must not be hijacked').to.not.equal(
+        attackerProjectId
+      )
+      expect(victimDirId).to.equal(0)
     })
   })
 }

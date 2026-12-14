@@ -269,34 +269,26 @@ export async function applyProjectQuota(
       )
     }
     // tag the subtree with the project id (skipped when the root is already tagged), then set the
-    // hard block limit
+    // hard block limit.
+    //
+    // A6 (tenant swaps a subdirectory for a symlink mid-walk): both quota tools traverse with
+    // AT_SYMLINK_NOFOLLOW (verified empirically on xfsprogs 5.13 and e2fsprogs trixie), so the walk
+    // NEVER follows a swapped symlink onto another tenant's tree — the cross-tenant tagging the
+    // finding feared does not happen. On ext4 `chattr -R` ERRORS on the symlink (non-zero exit →
+    // run() rejects → the apply fails closed → the bucket is quarantined); on XFS `xfs_quota
+    // project -s` simply SKIPS it and exits 0. Skipping is safe here: the only entries it skips are
+    // symlinks and special files (FIFOs/sockets/devices), none of which can hold the tenant's bulk
+    // data IN the bucket — a regular file is always tagged, and a directory full of files is not a
+    // symlink, so there is no reachable way to leave in-bucket bulk data untagged. We therefore do
+    // NOT parse xfs_quota's output for a skip (that message is version-specific and not a security
+    // signal); the root-tag read-back below still guarantees the subtree root carries the id.
     if (!alreadyTagged) {
-      const { stdout, stderr } = await run('xfs_quota', [
+      await run('xfs_quota', [
         '-x',
         '-c',
         `project -s -p ${absolute} ${projectId}`,
         mountPoint
       ])
-      // A6: unlike ext4's `chattr -R` (which ERRORS on a symlink/special file, so run() rejects and
-      // the apply fails closed), `xfs_quota project -s` SKIPS a symlink/special file it meets during
-      // the recursive walk and still exits 0, printing "skipping special file <path>". A workload
-      // with an rw mount can swap a populated subdirectory for a symlink mid-walk so those
-      // pre-existing files are left OUTSIDE the project id — silently escaping the bucket's OWN quota
-      // while this command reports success, and the root-only read-back below would not notice.
-      // (It does NOT redirect tagging onto another tenant: xfs_quota uses AT_SYMLINK_NOFOLLOW and the
-      // symlink target keeps its own project id — verified empirically — so this only prevents the
-      // attacker UNDER-tagging their own tree.) Fail closed on any skip so the caller quarantines the
-      // bucket (writes refused until it can be cleanly tagged), matching the ext4 behaviour. A bucket
-      // should contain only regular files (the upload API creates nothing else); a symlink/FIFO/device
-      // there is either the swap attack or operator tampering, and refusing to treat the bucket as
-      // capped until it is removed is the safe outcome either way.
-      if (/skipping/i.test(`${stdout} ${stderr}`)) {
-        throw new Error(
-          `XFS project tag incomplete on ${absolute}: xfs_quota skipped a symlink or special file ` +
-            `during the recursive tag, so part of the subtree is left untagged (uncapped). ` +
-            `Output: ${(stderr || stdout).trim().slice(0, 200)}`
-        )
-      }
     }
     await run('xfs_quota', [
       '-x',

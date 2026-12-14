@@ -2482,10 +2482,12 @@ export class C2DEngineDocker extends C2DEngine {
 
       // C10: stop running services whose bucket was quarantined or whose owner's on-chain ACL was
       // revoked after start. Fire-and-forget + tracked (like the disk check / expiry sweep) so a
-      // slow on-chain ACL read never stalls the tick; the ACL read is throttled per service.
-      {
+      // slow on-chain ACL read never stalls the tick; the ACL read is throttled per service. Only
+      // when there are running services — mirrors the pending/expired loops below, so a tick with no
+      // services never touches serviceOpPromises.
+      if ((runningServices ?? []).length > 0) {
         const policyPass = this.enforceRunningServiceBucketPolicies(
-          runningServices ?? []
+          runningServices as ServiceJob[]
         ).finally(() => this.serviceOpPromises.delete(policyPass))
         this.serviceOpPromises.add(policyPass)
         policyPass.catch((e) =>

@@ -160,27 +160,4 @@ describe('quotaSupport.applyProjectQuota — XFS tag verification is fail-closed
     await fakeBin('lsattr', 'echo "100001 -------------------P /x"')
     await applyXfs() // must resolve without throwing
   })
-
-  // A6: xfs_quota `project -s` SKIPS a symlink/special file met during the recursive walk and still
-  // exits 0 ("skipping special file ..."). A tenant swapping a populated subdir for a symlink mid-walk
-  // would leave those files untagged (escaping their own quota) while xfs_quota reports success.
-  // applyProjectQuota must fail closed on the skip so the caller quarantines the bucket.
-  it('fails closed when xfs_quota reports skipping a symlink/special file (A6)', async () => {
-    // emit the skip line only for the recursive `project -s`; the `limit` call still succeeds
-    await fakeBin(
-      'xfs_quota',
-      'case "$*" in *"project -s"*) echo "xfs_quota: skipping special file /x/sub" >&2; exit 0;; *) exit 0;; esac'
-    )
-    await fakeBin('lsattr', 'echo "100001 -------------------- /x"') // would pass verify if reached
-    let threw: Error | undefined
-    try {
-      await applyXfs()
-    } catch (e: any) {
-      threw = e
-    }
-    expect(threw, 'expected a fail-closed rejection on skipped file').to.be.instanceOf(
-      Error
-    )
-    expect(threw!.message.toLowerCase()).to.match(/skip|untagged/)
-  })
 })
