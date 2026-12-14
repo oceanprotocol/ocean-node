@@ -714,16 +714,30 @@ describe('Persistent storage — completion marker across re-walks (CodeRabbit)'
     await fsp.chmod(p, 0o755)
   }
 
-  // A recursive-tag body: fail the first `failUntil` invocations (an interrupted/timed-out walk),
-  // succeed afterwards, and write the "tagged" state only on success.
+  // A recursive-tag body that models a real interrupted walk: it TAGS THE ROOT FIRST (writes the
+  // "tagged" state, which lsattr then reports), and only THEN — on the first `failUntil` invocations —
+  // exits non-zero as if timed out before finishing the descendants. So after an interrupted walk the
+  // root IS tagged, exactly the case that must NOT let a retry skip the unfinished walk. The "$C"
+  // counter records every recursive-tag invocation so a test can assert the retry actually re-walked.
   function walkBody(failUntil: number): string {
     return [
       `C="${stateDir}/n"`,
       `n=$(cat "$C" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$C"`,
-      `if [ "$n" -le ${failUntil} ]; then exit 1; fi`,
-      `echo tagged > "${stateDir}/tagged"`,
+      `echo tagged > "${stateDir}/tagged"`, // tag the ROOT (survives an interrupted walk)
+      `if [ "$n" -le ${failUntil} ]; then exit 1; fi`, // interrupted before descendants finish
       `exit 0`
     ].join('\n')
+  }
+
+  // Number of recursive-tag (chattr -R / xfs_quota project -s) invocations so far.
+  async function walkCount(): Promise<number> {
+    try {
+      // eslint-disable-next-line security/detect-non-literal-fs-filename
+      const raw = await fsp.readFile(path.join(stateDir, 'n'), 'utf8')
+      return parseInt(raw.trim(), 10) || 0
+    } catch {
+      return 0
+    }
   }
 
   async function setupBins(fsType: 'ext4' | 'xfs', failUntil: number): Promise<void> {
@@ -808,8 +822,15 @@ describe('Persistent storage — completion marker across re-walks (CodeRabbit)'
       await seedCompletedBucket(bid)
       await setupBins(fsType, 1) // first walk fails (interrupted), later succeeds
 
-      // Pass 1: dropped root tag ⇒ re-walk; the hook clears the marker, then the walk fails.
+      // Pass 1: dropped root tag ⇒ re-walk; the hook clears the marker, the walk TAGS THE ROOT, then
+      // fails before finishing descendants.
       await backend.reconcileQuotas()
+      const walksAfterPass1 = await walkCount()
+      expect(walksAfterPass1, 'the interrupted walk ran once').to.equal(1)
+      // the interrupted walk DID tag the root — the exact state that must not let a retry skip
+      expect(fs.existsSync(path.join(stateDir, 'tagged')), 'root was tagged').to.equal(
+        true
+      )
       let row = await registry.getBucket(bid)
       expect(row!.maxSizeBytes, 'marker cleared by the interrupted re-walk').to.equal(
         null
@@ -819,9 +840,15 @@ describe('Persistent storage — completion marker across re-walks (CodeRabbit)'
         'quarantined after the failed walk'
       ).to.include(bid)
 
-      // Pass 2 (retry): marker is null ⇒ walkComplete=false ⇒ a FULL re-walk runs (not skipped); it
+      // Pass 2 (retry): even though the ROOT IS NOW TAGGED, the cleared marker ⇒ walkComplete=false ⇒
+      // a FULL recursive re-walk MUST run (not skip on the tagged root — that is the regression). It
       // succeeds this time, so the marker is restored and the quarantine lifted.
       await backend.reconcileQuotas()
+      const walksAfterPass2 = await walkCount()
+      expect(
+        walksAfterPass2,
+        'the retry must re-run the recursive walk despite the tagged root'
+      ).to.be.greaterThan(walksAfterPass1)
       row = await registry.getBucket(bid)
       expect(row!.maxSizeBytes, 'marker restored after the retry re-walk').to.equal(QUOTA)
       expect(
