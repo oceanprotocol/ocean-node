@@ -15,7 +15,12 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
  * probes for that capability at startup and applies/updates limits per bucket.
  *
  * Privilege model: the node process carries CAP_SYS_ADMIN (deployment grants `cap_add:
- * [SYS_ADMIN]` and runs the quota step as root, or setcap's the quota binaries). See
+ * [SYS_ADMIN]` and runs the quota step as root, or setcap's the quota binaries). Re-tagging files
+ * CREATED BY ANOTHER UID additionally needs CAP_FOWNER (the project-id set is owner-or-CAP_FOWNER
+ * gated): a service/compute image that runs as root writes root-owned files into its rw bucket,
+ * and a uid-1000 node without CAP_FOWNER gets EPERM on the next `chattr -R` / `project -s` re-walk,
+ * failing the apply and leaving the bucket uncapped. The shipped image setcaps the quota binaries
+ * with cap_sys_admin+cap_fowner, and CAP_FOWNER is in Docker's default capability set. See
  * docs/persistentStorage.md "Configuring XFS/ext4 project quotas".
  *
  * All external tooling is invoked with execFile (argv, no shell) — never string-interpolated

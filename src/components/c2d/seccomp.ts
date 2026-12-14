@@ -43,6 +43,17 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
  * on the full register is bypassable by setting any high bit (e.g. request | 0x100000000) — the
  * kernel still performs the dangerous request while the exact-match rule misses it. Masking to the
  * low 32 bits denies every such alias.
+ *
+ * file_setattr(2) (Linux 6.17+) is a SECOND path to the same re-tag: a dedicated syscall (no ioctl)
+ * that writes the inode's fsx_projid and flags directly, so NONE of the ioctl denies above see it —
+ * on a >=6.17 kernel a workload can reset its files' project id to 0 (unaccounted → escape its own
+ * cap) through file_setattr while every ioctl rule misses it. We ERRNO-deny it by NAME (it is in
+ * DANGEROUS_SYSCALL_DENYLIST). CAVEAT, documented not fully solvable here: libseccomp only learned
+ * the name "file_setattr" in 2.6.1, and an older libseccomp (hence an older runc/containerd)
+ * silently SKIPS an unknown syscall name — on such a host that vector stays open. A per-container
+ * allow-default profile cannot close that residual gap; only a deny-by-default profile or userns
+ * id-remapping would. The denylist stays name-based (not a raw syscall number) because the OCI
+ * seccomp schema is name-based and syscall numbers are not portable across architectures.
  */
 
 // ioctl request numbers (x86_64 / arm64 share these values).
@@ -62,6 +73,12 @@ const IOCTL_REQUEST_MASK = 0xffffffff
 // NOT touch `clone`/`clone3`/`fork` (threads) or anything a normal runtime needs. Kept as an
 // exported constant so it is reviewable and testable.
 export const DANGEROUS_SYSCALL_DENYLIST = [
+  // file_setattr(2) (Linux 6.17+): the non-ioctl path to set fsx_projid / inode flags, i.e. a
+  // SECOND project-id re-tag vector the ioctl denies above cannot see (see the header comment). No
+  // data-processing algorithm sets inode attributes, so it is denied unconditionally by name.
+  // Resolving the name needs libseccomp 2.6.1+; an older libseccomp skips it silently (residual gap
+  // that only a deny-default profile or userns remapping can close).
+  'file_setattr',
   // kernel keyring (no capability required — a real in-container attack surface)
   'add_key',
   'keyctl',

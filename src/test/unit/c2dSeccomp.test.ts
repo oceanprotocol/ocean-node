@@ -75,7 +75,10 @@ describe('c2d bucket-quota seccomp guard', () => {
       'ptrace',
       'mount',
       'init_module',
-      'userfaultfd'
+      'userfaultfd',
+      // file_setattr(2) (Linux 6.17+): the non-ioctl project-id re-tag vector must be denied by
+      // name, or the ioctl denies alone leave the quota escape open on a >=6.17 kernel.
+      'file_setattr'
     ]) {
       expect(denied.has(name), `expected ${name} denied`).to.equal(true)
     }
