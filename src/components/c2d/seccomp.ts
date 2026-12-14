@@ -10,8 +10,11 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
  * file OWNER may re-tag it, with NO capability required — so `CapDrop: ['ALL']` does not stop it
  * (the ioctl is owner-gated, not capability-gated). A hostile workload can therefore set its
  * files' project id to 0 (unaccounted → escapes its own kernel disk quota) or to another bucket's
- * sequential id (PROJECT_ID_BASE=100000, predictable → fills another tenant's quota). It can also
- * set the immutable flag (+i) so the node's later `chattr -p` fails (a startup DoS).
+ * sequential id (PROJECT_ID_BASE=100000, predictable → fills another tenant's quota). The same
+ * FS_IOC_SETFLAGS path also carries the owner-gated project-inherit flag (no capability needed). The
+ * immutable flag (+i) would be a further DoS on the node's own re-tagging, but SETTING +i needs
+ * CAP_LINUX_IMMUTABLE, which `CapDrop: ['ALL']` already removes — so the SETFLAGS deny is primarily
+ * about the owner-gated project-inherit flag, and belt-and-suspenders for +i.
  *
  * The only per-container lever that stops this regardless of filesystem is a seccomp filter that
  * ERRNO-denies the ioctl(2) requests carrying the project id / inode flags. We attach the result
@@ -22,7 +25,8 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
  * A conditional `ioctl` deny only takes effect when NOTHING in the same filter allows `ioctl`
  * unconditionally. libseccomp (and therefore runc/containerd) collapses a syscall that has both an
  * unconditional rule and a conditional rule of a *different* action down to ONE rule, and the
- * unconditional one WINS — in BOTH insertion orders (see libseccomp issue #499; the kernel's
+ * unconditional one WINS — in BOTH insertion orders (libseccomp keeps a single rule per syscall in
+ * its internal filter DB — src/db.c — resolving a same-syscall conflict to one action; the kernel's
  * "most-restrictive-wins" precedence applies only ACROSS stacked filters, never within the single
  * filter Docker installs). Docker's own default profile allows `ioctl` unconditionally (it does NOT
  * arg-filter it — TIOCSTI is handled by the kernel's CONFIG_LEGACY_TIOCSTI, not by this profile),
@@ -77,21 +81,25 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
  */
 
 // ioctl request numbers (x86_64 / arm64 share these values).
-export const FS_IOC_FSSETXATTR = 0x401c5820 // 1075868704 — carries fsx_projid (the re-tag vector)
-export const FS_IOC_SETFLAGS = 0x40086602 //   1074310146 — sets inode flags (projinherit, +i)
-export const FS_IOC32_SETFLAGS = 0x40046602 // 1074048514 — 32-bit variant of FS_IOC_SETFLAGS
+export const FS_IOC_FSSETXATTR = 0x401c5820 // 1075599392 — carries fsx_projid (the re-tag vector)
+export const FS_IOC_SETFLAGS = 0x40086602 //   1074292226 — sets inode flags (projinherit, +i)
+export const FS_IOC32_SETFLAGS = 0x40046602 // 1074030082 — 32-bit variant of FS_IOC_SETFLAGS
 
 const DENY_IOCTL_REQUESTS = [FS_IOC_FSSETXATTR, FS_IOC_SETFLAGS, FS_IOC32_SETFLAGS]
 
 // Compare only the low 32 bits of the ioctl request: the kernel ignores the high bits of `cmd`.
 const IOCTL_REQUEST_MASK = 0xffffffff
 
-// Dangerous syscalls ERRNO-denied unconditionally to restore a focused slice of Docker's default
-// hardening that a plain allow-default profile would drop. Every entry is privilege-escalation /
-// container-escape / kernel attack surface that a data-processing algorithm never issues, and most
-// are already cap-gated (so denying them is defense-in-depth, not new breakage). Deliberately does
-// NOT touch `clone`/`clone3`/`fork` (threads) or anything a normal runtime needs. Kept as an
-// exported constant so it is reviewable and testable.
+// Dangerous syscalls ERRNO-denied unconditionally to restore a focused slice of hardening a plain
+// allow-default profile would drop. Every entry is privilege-escalation / container-escape / kernel
+// attack surface that a data-processing algorithm never issues, and most are already cap-gated (so
+// denying them is defense-in-depth, not new breakage). Deliberately does NOT touch `clone`/`clone3`/
+// `fork` (threads) or anything a normal runtime needs. It also deliberately does NOT deny `ptrace` /
+// `process_vm_readv` / `process_vm_writev`: Docker's own default profile allows them, legitimate
+// compute uses them (gdb, strace, py-spy profiling), and they give NO quota bypass — seccomp filters
+// are inherited by a tracee, so a traced process is still bound by this same filter and cannot issue
+// the denied project-id ioctls on the tracer's behalf. Kept as an exported constant so it is
+// reviewable and testable.
 export const DANGEROUS_SYSCALL_DENYLIST = [
   // file_setattr(2) (Linux 6.17+): the non-ioctl path to set fsx_projid / inode flags, i.e. a
   // SECOND project-id re-tag vector the ioctl denies above cannot see (see the header comment). No
@@ -106,10 +114,6 @@ export const DANGEROUS_SYSCALL_DENYLIST = [
   // eBPF / perf / kernel instrumentation
   'bpf',
   'perf_event_open',
-  // cross-process inspection & injection within the container's pid namespace
-  'ptrace',
-  'process_vm_readv',
-  'process_vm_writev',
   // userfaultfd — a classic exploitation primitive, unused by compute
   'userfaultfd',
   // mount / namespace manipulation (cap-gated, but defense-in-depth against userns escapes)
@@ -159,6 +163,29 @@ const ALLOW_ACTIONS = new Set(['SCMP_ACT_ALLOW', 'SCMP_ACT_LOG', 'SCMP_ACT_NOTIF
 // The syscalls our profile denies and therefore must never be left unconditionally allowed by a
 // merged base profile.
 const DENIED_SYSCALL_NAMES = new Set(['ioctl', ...DANGEROUS_SYSCALL_DENYLIST])
+
+// Sub-architecture map for the host's native ABI family, so the SINGLE installed filter also covers
+// the 32-bit (and x32) ABIs. Without it a workload running a 32-bit binary issues ioctl/file_setattr
+// under an ABI the filter does not describe: the rule (resolved for the native arch's syscall
+// numbers) misses it, the allow-default lets it through, and the project-id re-tag escapes its quota.
+// We emit the SAME shape Docker's default profile uses (archMap, for the node's build arch — which,
+// for localfs buckets, is the container host arch since only a local Docker daemon is supported); an
+// unknown arch emits none (native-only, unchanged). Only used for the BUILT-IN profile — an accepted
+// base supplies its own architectures/archMap, which are preserved instead.
+function nativeArchMap(
+  arch: string = process.arch
+): { architecture: string; subArchitectures: string[] }[] | undefined {
+  if (arch === 'x64')
+    return [
+      {
+        architecture: 'SCMP_ARCH_X86_64',
+        subArchitectures: ['SCMP_ARCH_X86', 'SCMP_ARCH_X32']
+      }
+    ]
+  if (arch === 'arm64')
+    return [{ architecture: 'SCMP_ARCH_AARCH64', subArchitectures: ['SCMP_ARCH_ARM'] }]
+  return undefined
+}
 
 function ioctlDenyRules(): SeccompSyscallRule[] {
   return DENY_IOCTL_REQUESTS.map((request) => ({
@@ -255,6 +282,14 @@ export function buildBucketQuotaSeccompProfile(base?: SeccompProfile): SeccompPr
         profile.archMap = base.archMap
       }
     }
+  }
+  // If the accepted base supplied no ABI declaration (or there is no base), cover the native ABI
+  // family ourselves so a 32-bit workload cannot sidestep the ioctl/file_setattr denies by issuing
+  // them under an undeclared ABI (see nativeArchMap). Only archMap is set, leaving `architectures`
+  // untouched.
+  if (!profile.architectures && !profile.archMap) {
+    const archMap = nativeArchMap()
+    if (archMap) profile.archMap = archMap
   }
   profile.syscalls = [...ioctlDenyRules(), ...dangerousSyscallDenyRules(), ...baseRules]
   return profile

@@ -488,6 +488,59 @@ export async function validateBucketMounts(
   )
   if (outputCheck.status.httpStatus !== 200) return outputCheck
 
+  // Writable-mount protection gate. Applies to ANY writable mount: an `rw` buckets[] entry OR the
+  // output bucket (`outputBucketId`), which is ALWAYS mounted read-write at /data/outputs — so an
+  // output-only job (with no buckets[], or an empty / read-only buckets[]) is covered too, not just
+  // rw buckets[] entries. A writable mount lets the workload write unbounded bytes straight into a
+  // bucket's host directory, bypassing the upload API; only a kernel disk quota can bound it, and
+  // only the bucket-quota seccomp guard stops an owner project-id re-tag that would escape it.
+  const wantsRw =
+    !!outputBucketId ||
+    (Array.isArray(buckets) &&
+      buckets.some((b) => b && typeof b === 'object' && (b.mode ?? 'ro') === 'rw'))
+  if (wantsRw) {
+    const ps = node.getPersistentStorage()
+    if (!ps) {
+      return failure(400, 'Persistent storage is not enabled on this node')
+    }
+    // Whole-bucket mounting (and the output bucket) is localfs-only (S3 is a stub). Reject here,
+    // BEFORE escrow, so an S3-backed node does not claim payment and then fail at container-mount.
+    if (node.getConfig().persistentStorage?.type !== 'localfs') {
+      return failure(
+        400,
+        'Mounting persistent-storage buckets is only supported on the localfs backend'
+      )
+    }
+    if (!getQuotaRuntimeSupport()?.ok || ps.getPerBucketQuotaBytes() <= 0) {
+      return failure(
+        400,
+        'Read-write bucket mounts require a kernel-enforced per-bucket disk quota (this includes ' +
+          'the output bucket, which is always mounted rw): set PERSISTENT_STORAGE_MAX_BUCKET_SIZE ' +
+          'on a quota-capable node, or use read-only mounts'
+      )
+    }
+    // The hard cap also depends on the bucket-quota seccomp guard blocking an owner project-id
+    // re-tag. On Linux >= 6.17 that re-tag can go through file_setattr(2), which the guard denies by
+    // NAME — a deny the container runtime's libseccomp must resolve (>= 2.6.1) or runc silently skips
+    // it. The node cannot confirm the runtime installs it, so when the guard is relied upon it
+    // refuses the writable mount on such a kernel unless the operator asserts a capable runtime.
+    // Without this an admitted writable mount could silently escape its quota through file_setattr.
+    // (Moot on kernels < 6.17, where the syscall does not exist; and when the guard is explicitly
+    // disabled the operator has already accepted an escapable quota — see src/index.ts startup
+    // warning.)
+    const cfg = node.getConfig()
+    const guardRelied = isBucketQuotaSeccompEnabled(cfg?.c2dBucketSeccompGuard, true)
+    if (guardRelied && !fileSetattrGuardEffective(cfg?.c2dSeccompFileSetattrSupported)) {
+      return failure(
+        400,
+        'Read-write bucket mounts (including the output bucket) are refused on this Linux >= 6.17 ' +
+          'host: the per-bucket quota guard cannot confirm the container runtime blocks ' +
+          'file_setattr(2) (needs libseccomp >= 2.6.1). Set C2D_SECCOMP_FILE_SETATTR_SUPPORTED=true ' +
+          'after confirming `runc --version`, or use read-only mounts'
+      )
+    }
+  }
+
   if (buckets === undefined || buckets === null) return success
   if (!Array.isArray(buckets)) {
     return failure(400, 'buckets must be an array of { bucketId, mode }')
@@ -512,45 +565,6 @@ export async function validateBucketMounts(
       400,
       `Too many bucket mounts: ${buckets.length} (max ${MAX_BUCKET_MOUNTS})`
     )
-  }
-
-  // A read-write mount lets the workload write unbounded bytes straight into the bucket's host
-  // directory, bypassing the upload API — the ONLY thing that can bound it is a kernel disk
-  // quota. Refuse rw mounts unless the node can actually hard-cap bucket size (quota support
-  // available AND a non-zero per-bucket quota configured). This prevents a host-disk-exhaustion
-  // DoS in the default, quota-off configuration; ro mounts are always allowed.
-  const wantsRw = buckets.some(
-    (b) => b && typeof b === 'object' && (b.mode ?? 'ro') === 'rw'
-  )
-  if (wantsRw) {
-    const quotaSupport = getQuotaRuntimeSupport()
-    const perBucketQuota = persistentStorage.getPerBucketQuotaBytes()
-    if (!quotaSupport?.ok || perBucketQuota <= 0) {
-      return failure(
-        400,
-        'Read-write bucket mounts require a kernel-enforced per-bucket disk quota: ' +
-          'set PERSISTENT_STORAGE_MAX_BUCKET_SIZE on a quota-capable node, or request mode "ro"'
-      )
-    }
-    // The hard cap also depends on the bucket-quota seccomp guard blocking an owner project-id
-    // re-tag. On Linux >= 6.17 that re-tag can go through file_setattr(2), which the guard denies by
-    // NAME — a deny the container runtime's libseccomp must resolve (>= 2.6.1) or runc silently skips
-    // it. The node cannot introspect the (possibly remote) runtime, so when the guard is relied upon
-    // it refuses the rw mount on such a kernel unless the operator asserts a capable runtime. Without
-    // this an admitted rw mount could silently escape its quota through file_setattr. (Moot on
-    // kernels < 6.17, where the syscall does not exist; and when the guard is explicitly disabled the
-    // operator has already accepted an escapable quota — see src/index.ts startup warning.)
-    const cfg = node.getConfig()
-    const guardRelied = isBucketQuotaSeccompEnabled(cfg?.c2dBucketSeccompGuard, true)
-    if (guardRelied && !fileSetattrGuardEffective(cfg?.c2dSeccompFileSetattrSupported)) {
-      return failure(
-        400,
-        'Read-write bucket mounts are refused on this Linux >= 6.17 host: the per-bucket quota ' +
-          'guard cannot confirm the container runtime blocks file_setattr(2) (needs libseccomp ' +
-          '>= 2.6.1). Set C2D_SECCOMP_FILE_SETATTR_SUPPORTED=true after confirming `runc --version`, ' +
-          'or request mode "ro"'
-      )
-    }
   }
 
   const seen = new Set<string>()

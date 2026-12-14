@@ -101,7 +101,12 @@ async function detectMountPoint(folder: string): Promise<string | undefined> {
 
 function classifyError(e: any): QuotaProbeReason {
   const code = e?.code
-  const msg = `${e?.stderr ?? ''} ${e?.message ?? ''}`.toLowerCase()
+  // execFile's error message echoes the whole command line, which includes the probe directory
+  // ".quota-probe-<uuid>" — whose name contains "quota". Strip that token before substring matching
+  // so a genuinely different failure is not misclassified as 'not-mounted' by the bare 'quota' match.
+  const msg = `${e?.stderr ?? ''} ${e?.message ?? ''}`
+    .toLowerCase()
+    .replace(/\.quota-probe-\S*/g, '')
   if (code === 'ENOENT') return 'tooling-missing'
   if (
     msg.includes('permission denied') ||

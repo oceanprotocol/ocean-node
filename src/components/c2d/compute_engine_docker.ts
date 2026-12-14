@@ -2963,7 +2963,10 @@ export class C2DEngineDocker extends C2DEngine {
             `Job ${job.jobId}: read-write bucket mounts require a kernel-enforced per-bucket ` +
               `disk quota, which is not available on this node; refusing to recreate the writable mount`
           )
-          await this.failJobDataProvisioning(job)
+          await this.failJobDataProvisioning(
+            job,
+            'read-write bucket mount requires a kernel-enforced per-bucket disk quota, unavailable on this node'
+          )
           return
         }
       }
@@ -2972,7 +2975,10 @@ export class C2DEngineDocker extends C2DEngine {
           CORE_LOGGER.info(
             `Job ${job.jobId}: persistent storage is not configured on this node`
           )
-          await this.failJobDataProvisioning(job)
+          await this.failJobDataProvisioning(
+            job,
+            'persistent storage is not configured on this node'
+          )
           return
         }
         try {
@@ -2992,7 +2998,10 @@ export class C2DEngineDocker extends C2DEngine {
           CORE_LOGGER.error(
             `Job ${job.jobId}: failed to mount bucket ${b.bucketId}: ${errMsg}`
           )
-          await this.failJobDataProvisioning(job)
+          await this.failJobDataProvisioning(
+            job,
+            `failed to mount bucket ${b.bucketId}: ${errMsg}`
+          )
           return
         }
       }
@@ -3040,7 +3049,10 @@ export class C2DEngineDocker extends C2DEngine {
             CORE_LOGGER.error(
               `Job ${job.jobId} asset ${i}: file ${fo.fileName} in whole-mounted bucket ${fo.bucketId} is missing/denied: ${errMsg}`
             )
-            await this.failJobDataProvisioning(job)
+            await this.failJobDataProvisioning(
+              job,
+              `file ${fo.fileName} in bucket ${fo.bucketId} is missing or access denied: ${errMsg}`
+            )
             return
           }
           continue
@@ -3391,9 +3403,16 @@ export class C2DEngineDocker extends C2DEngine {
     }
   }
 
-  private async failJobDataProvisioning(job: DBComputeJob): Promise<void> {
+  private async failJobDataProvisioning(
+    job: DBComputeJob,
+    detail?: string
+  ): Promise<void> {
     job.status = C2DStatusNumber.DataProvisioningFailed
-    job.statusText = C2DStatusText.DataProvisioningFailed
+    // Surface the specific reason (e.g. a refused rw bucket mount) in the job's status text, not
+    // only in the node log — otherwise the caller sees a bare "Data provisioning failed".
+    job.statusText = detail
+      ? `${C2DStatusText.DataProvisioningFailed}: ${detail}`
+      : C2DStatusText.DataProvisioningFailed
     job.isRunning = false
     job.dateFinished = String(Date.now() / 1000)
     this.recordJobFinished(job)

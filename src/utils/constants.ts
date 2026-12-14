@@ -669,7 +669,9 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
   C2D_BUCKET_SECCOMP_GUARD: {
     // When true, compute/service containers get a seccomp profile denying the project-id/flag
     // ioctls, so an rw-bucket workload cannot escape or forge its per-bucket kernel disk quota.
-    // Defaults ON when PERSISTENT_STORAGE_QUOTA_ENFORCED is set; set to false to opt out.
+    // Defaults ON whenever HARD per-bucket quotas are in effect (quota runtime available AND a
+    // positive PERSISTENT_STORAGE_MAX_BUCKET_SIZE) — independent of PERSISTENT_STORAGE_QUOTA_ENFORCED;
+    // set to false to opt out.
     name: 'C2D_BUCKET_SECCOMP_GUARD',
     value: process.env.C2D_BUCKET_SECCOMP_GUARD,
     required: false

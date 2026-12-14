@@ -372,6 +372,11 @@ describe('Persistent storage — user-mounted buckets', () => {
     })
 
     it('rejects a buckets[] entry that repeats the outputBucketId (400)', async () => {
+      // The output bucket is a writable mount, so the quota/file_setattr gate now runs first;
+      // configure a quota + assert the runtime so validation reaches the duplicate-output check.
+      setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType: 'xfs', mountPoint: '/' })
+      cfg.persistentStorage.maxBucketSizeBytes = 10 * 1024 * 1024
+      cfg.c2dSeccompFileSetattrSupported = 'true'
       const r = await validateBucketMounts(
         node,
         [{ bucketId, mode: 'ro' }],
@@ -381,6 +386,32 @@ describe('Persistent storage — user-mounted buckets', () => {
       )
       expect(r.status.httpStatus).to.equal(400)
       expect(r.status.error).to.contain('output bucket')
+    })
+
+    // The output bucket is ALWAYS mounted read-write, so the writable-mount protection gate (quota +
+    // file_setattr) must cover it too — even for an output-only job with no (or empty/ro) buckets[].
+    it('refuses an output-only job (no buckets[]) when no enforceable quota is configured (400)', async () => {
+      // default beforeEach: no runtime quota support + maxBucketSizeBytes 0
+      const r = await validateBucketMounts(node, undefined, bucketId, undefined, owner)
+      expect(r.status.httpStatus).to.equal(400)
+      expect(r.status.error).to.contain('Read-write bucket mounts require')
+    })
+
+    it('refuses an output-only job on a file_setattr-capable host without the runtime assertion', async () => {
+      setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType: 'xfs', mountPoint: '/' })
+      cfg.persistentStorage.maxBucketSizeBytes = 10 * 1024 * 1024
+      cfg.c2dSeccompFileSetattrSupported = undefined // clear the default assertion
+      const r = await validateBucketMounts(node, [], bucketId, undefined, owner)
+      if (kernelHasFileSetattr()) {
+        expect(r.status.httpStatus).to.equal(400)
+        expect(r.status.error).to.contain('file_setattr')
+      } else {
+        expect(r.status.httpStatus).to.equal(200)
+      }
+      // asserting a capable runtime admits the output-only job on any kernel
+      cfg.c2dSeccompFileSetattrSupported = 'true'
+      const r2 = await validateBucketMounts(node, [], bucketId, undefined, owner)
+      expect(r2.status.httpStatus).to.equal(200)
     })
 
     it('rejects more than MAX_BUCKET_MOUNTS entries (400)', async () => {

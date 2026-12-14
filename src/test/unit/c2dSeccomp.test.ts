@@ -74,7 +74,6 @@ describe('c2d bucket-quota seccomp guard', () => {
     for (const name of [
       'keyctl',
       'bpf',
-      'ptrace',
       'mount',
       'init_module',
       'userfaultfd',
@@ -84,8 +83,19 @@ describe('c2d bucket-quota seccomp guard', () => {
     ]) {
       expect(denied.has(name), `expected ${name} denied`).to.equal(true)
     }
-    // the denylist must never contain a syscall legit runtimes need (threads/fork)
-    for (const name of ['clone', 'clone3', 'fork', 'read', 'write'])
+    // the denylist must never contain a syscall legit runtimes need (threads/fork), nor the
+    // debugging/profiling syscalls Docker's own default allows (gdb/strace/py-spy) — denying those
+    // breaks legit tools and gives no quota bypass (a tracee keeps this inherited filter).
+    for (const name of [
+      'clone',
+      'clone3',
+      'fork',
+      'read',
+      'write',
+      'ptrace',
+      'process_vm_readv',
+      'process_vm_writev'
+    ])
       expect(DANGEROUS_SYSCALL_DENYLIST).to.not.include(name)
   })
 
@@ -156,20 +166,40 @@ describe('c2d bucket-quota seccomp guard', () => {
     ])
   })
 
-  it('emits no architectures when there is no base (native-arch only)', () => {
+  it('emits the native-ABI archMap when there is no base (covers 32-bit syscalls)', () => {
     const profile = buildBucketQuotaSeccompProfile() as any
+    // architectures is never set; archMap carries the native ABI family so a 32-bit binary cannot
+    // sidestep the ioctl/file_setattr denies under an undeclared ABI.
     expect(profile.architectures).to.equal(undefined)
-    expect(profile.archMap).to.equal(undefined)
+    if (process.arch === 'x64') {
+      expect(profile.archMap).to.deep.equal([
+        {
+          architecture: 'SCMP_ARCH_X86_64',
+          subArchitectures: ['SCMP_ARCH_X86', 'SCMP_ARCH_X32']
+        }
+      ])
+    } else if (process.arch === 'arm64') {
+      expect(profile.archMap).to.deep.equal([
+        { architecture: 'SCMP_ARCH_AARCH64', subArchitectures: ['SCMP_ARCH_ARM'] }
+      ])
+    } else {
+      expect(profile.archMap).to.equal(undefined)
+    }
   })
 
-  it('does not carry architectures from an ignored DENY-default base', () => {
+  it('does not carry architectures from an ignored DENY-default base (uses native archMap)', () => {
     const base = {
       defaultAction: 'SCMP_ACT_ERRNO',
       architectures: ['SCMP_ARCH_X86'],
       syscalls: [] as any[]
     }
     const profile = buildBucketQuotaSeccompProfile(base as any) as any
+    // the base is ignored; `architectures` is not carried over, and the built-in native archMap
+    // applies instead (the base supplied neither to the accepted path).
     expect(profile.architectures).to.equal(undefined)
+    if (process.arch === 'x64' || process.arch === 'arm64') {
+      expect(profile.archMap).to.not.equal(undefined)
+    }
   })
 
   it('bucketQuotaSeccompSecurityOpt: null when disabled, a seccomp= opt when enabled', () => {

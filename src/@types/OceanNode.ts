@@ -215,8 +215,9 @@ export interface OceanNodeConfig {
   // ON-18: extra token-realm hosts trusted to receive registry credentials, kept separate from
   // allowedDockerRegistries. Built-in realms (Docker Hub, GitLab) are always trusted.
   allowedDockerRegistryRealms?: string[]
-  // Bucket-quota seccomp guard (see components/c2d/seccomp.ts). When truthy — or by default when
-  // kernel disk quotas are enforced (quotaEnforced) and this is not explicitly false — a
+  // Bucket-quota seccomp guard (see components/c2d/seccomp.ts). When truthy — or by default
+  // whenever HARD per-bucket quotas are in effect (the quota runtime is available AND
+  // maxBucketSizeBytes > 0, independent of quotaEnforced) and this is not explicitly false — a
   // compute/service container THAT MOUNTS A WRITABLE BUCKET (rw buckets[] entry or an
   // outputBucketId) gets a seccomp profile denying the ioctls a workload could use to re-tag a
   // file's project id (escape / forge a per-bucket kernel disk quota). Not applied to containers
