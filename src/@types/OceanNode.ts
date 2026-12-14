@@ -227,6 +227,11 @@ export interface OceanNodeConfig {
   // bind). A DENY-default base (e.g. Docker's own default profile) cannot be layered and is ignored
   // with a warning — see the header comment in components/c2d/seccomp.ts.
   c2dSeccompBaseProfilePath?: string
+  // Operator assertion that the container runtime's libseccomp resolves file_setattr(2) (>= 2.6.1).
+  // On a Linux >= 6.17 host the guard denies file_setattr by name; an older libseccomp silently
+  // skips that deny, so without this assertion the node refuses read-write bucket mounts (they could
+  // otherwise escape their quota). Moot on kernels < 6.17. Env arrives as a string.
+  c2dSeccompFileSetattrSupported?: boolean | string
   // ON-07: operator-supplied extra request headers allowed through to the upstream when a
   // caller provides `file.headers`. EXTENDS the built-in default allow-list
   // (accept, accept-encoding, range, content-type). Everything else is dropped.

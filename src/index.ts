@@ -33,7 +33,11 @@ import {
   type QuotaSupport
 } from './components/persistentStorage/quotaSupport.js'
 import { PersistentStorageLocalFS } from './components/persistentStorage/PersistentStorageLocalFS.js'
-import { isExplicitlyFalse } from './components/c2d/seccomp.js'
+import {
+  isExplicitlyFalse,
+  isBucketQuotaSeccompEnabled,
+  fileSetattrGuardEffective
+} from './components/c2d/seccomp.js'
 import type { OceanNodeDBConfig } from './@types/OceanNode.js'
 // Telemetry gauge registration. These modules depend on `@opentelemetry/api` only (no SDK), so
 // importing them here does not pull the OTel SDK into the graph ahead of the `--import` bootstrap
@@ -209,6 +213,21 @@ async function checkAndApplyPersistentStorageQuota(
           `rw-bucket compute/service workload can re-tag its files' project id (ioctl ` +
           `FS_IOC_FSSETXATTR) to ESCAPE its own quota or FORGE another bucket's — CapDrop:[ALL] ` +
           `does not stop this. Remove C2D_BUCKET_SECCOMP_GUARD=false to restore the guard.`
+      )
+    } else if (
+      // Guard relied upon (not explicitly disabled), but on a Linux >= 6.17 host the guard's
+      // file_setattr(2) deny may be silently skipped by an older libseccomp. The node cannot verify
+      // the (possibly remote) runtime, so it will REFUSE rw bucket mounts until the operator confirms
+      // a capable runtime. Warn once at startup so this is not discovered only on the first job.
+      isBucketQuotaSeccompEnabled(cfg.c2dBucketSeccompGuard, true) &&
+      !fileSetattrGuardEffective(cfg.c2dSeccompFileSetattrSupported)
+    ) {
+      OCEAN_NODE_LOGGER.warn(
+        `Per-bucket quota guard: this host's kernel (>= 6.17) has file_setattr(2), a non-ioctl ` +
+          `path to re-tag a file's project id. The guard denies it by name, but the node cannot ` +
+          `confirm the container runtime's libseccomp resolves it (needs >= 2.6.1). Read-write ` +
+          `bucket mounts will be REFUSED until you set C2D_SECCOMP_FILE_SETATTR_SUPPORTED=true ` +
+          `(after confirming 'runc --version' reports libseccomp >= 2.6.1). ro mounts are unaffected.`
       )
     }
     return

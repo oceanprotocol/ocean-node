@@ -1,4 +1,5 @@
 import fs from 'fs'
+import os from 'os'
 import { CORE_LOGGER } from '../../utils/logging/common.js'
 
 /*
@@ -48,12 +49,16 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
  * that writes the inode's fsx_projid and flags directly, so NONE of the ioctl denies above see it —
  * on a >=6.17 kernel a workload can reset its files' project id to 0 (unaccounted → escape its own
  * cap) through file_setattr while every ioctl rule misses it. We ERRNO-deny it by NAME (it is in
- * DANGEROUS_SYSCALL_DENYLIST). CAVEAT, documented not fully solvable here: libseccomp only learned
- * the name "file_setattr" in 2.6.1, and an older libseccomp (hence an older runc/containerd)
- * silently SKIPS an unknown syscall name — on such a host that vector stays open. A per-container
- * allow-default profile cannot close that residual gap; only a deny-by-default profile or userns
- * id-remapping would. The denylist stays name-based (not a raw syscall number) because the OCI
- * seccomp schema is name-based and syscall numbers are not portable across architectures.
+ * DANGEROUS_SYSCALL_DENYLIST). CAVEAT: libseccomp only learned the name "file_setattr" in 2.6.1, and
+ * an older libseccomp (hence an older runc/containerd) silently SKIPS an unknown syscall name — on
+ * such a host that vector stays open even with the guard installed. A per-container allow-default
+ * profile cannot verify the deny bound, and the node cannot introspect the (possibly remote) runtime
+ * to confirm it. So this is ENFORCED at the mount gate, not just documented: on a kernel with
+ * file_setattr (>= 6.17) a writable bucket mount is REFUSED unless the operator asserts a capable
+ * runtime (C2D_SECCOMP_FILE_SETATTR_SUPPORTED, checked with `runc --version` >= libseccomp 2.6.1) —
+ * see fileSetattrGuardEffective() and components/core/compute/utils.ts. The denylist stays name-based
+ * (not a raw syscall number) because the OCI seccomp schema is name-based and syscall numbers are not
+ * portable across architectures.
  *
  * NOT additionally denied: namespace creation via clone(CLONE_NEWUSER|…) / clone3, and io_uring_*.
  * This guard's job is quota INTEGRITY, and neither reaches the quota-escape vectors here. seccomp
@@ -331,6 +336,39 @@ export function bucketQuotaSeccompSecurityOpt(
 // Test-only: drop the memoized profile so a test can exercise a different base path.
 export function _resetBucketQuotaSeccompCache(): void {
   cached = undefined
+}
+
+// Whether THIS host's kernel has the file_setattr(2) syscall (merged in Linux 6.17). On an older
+// kernel the syscall does not exist, so the project-id re-tag cannot go through it and the guard's
+// ioctl denies fully cover the vector regardless of the runtime's libseccomp. Containers share the
+// host kernel, so os.release() (the node's own kernel) is the kernel the workloads run under.
+// Fails CLOSED on an unparseable release string (assumes the vector is present).
+export function kernelHasFileSetattr(release: string = os.release()): boolean {
+  const m = /^(\d+)\.(\d+)/.exec((release ?? '').trim())
+  if (!m) return true
+  const major = Number(m[1])
+  const minor = Number(m[2])
+  return major > 6 || (major === 6 && minor >= 17)
+}
+
+/**
+ * Whether the bucket-quota seccomp guard can actually BLOCK the file_setattr(2) project-id re-tag on
+ * this host — the precondition for an rw bucket mount's quota to be a real hard cap on Linux >= 6.17.
+ *
+ * The guard denies file_setattr BY NAME, a deny the container runtime's libseccomp must resolve
+ * (>= 2.6.1); an older libseccomp makes runc silently skip the rule, so an admitted rw mount could
+ * escape its quota through file_setattr. The node cannot introspect the (possibly remote) runtime's
+ * libseccomp, so protection is considered confirmed only when EITHER the kernel is too old to have
+ * the syscall (no vector) OR the operator asserts a capable runtime via
+ * C2D_SECCOMP_FILE_SETATTR_SUPPORTED (checked once against `runc --version`). Otherwise rw mounts are
+ * refused (see components/core/compute/utils.ts) rather than silently admitted unprotected.
+ */
+export function fileSetattrGuardEffective(
+  operatorAssertsRuntimeSupport: boolean | string | undefined,
+  release: string = os.release()
+): boolean {
+  if (!kernelHasFileSetattr(release)) return true
+  return isTruthy(operatorAssertsRuntimeSupport)
 }
 
 // A compute/service job has a WRITABLE bucket mount when it declares an rw `buckets[]` entry or an

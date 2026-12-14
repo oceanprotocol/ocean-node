@@ -682,6 +682,16 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
     value: process.env.C2D_SECCOMP_BASE_PROFILE_PATH,
     required: false
   },
+  C2D_SECCOMP_FILE_SETATTR_SUPPORTED: {
+    // Operator assertion that the container runtime's libseccomp resolves file_setattr(2)
+    // (>= 2.6.1, confirm with `runc --version`). On a Linux >= 6.17 host the quota guard denies
+    // file_setattr by name; an older libseccomp silently skips that deny, so without this assertion
+    // the node REFUSES read-write bucket mounts (which could otherwise escape their quota). Moot on
+    // kernels < 6.17 (the syscall does not exist). See components/c2d/seccomp.ts.
+    name: 'C2D_SECCOMP_FILE_SETATTR_SUPPORTED',
+    value: process.env.C2D_SECCOMP_FILE_SETATTR_SUPPORTED,
+    required: false
+  },
   ALLOWED_DOCKER_REGISTRY_REALMS: {
     // ON-18: opt-in extra token-realm hosts trusted to receive registry credentials (JSON
     // array). Separate from ALLOWED_DOCKER_REGISTRIES so trusting a realm never enables the

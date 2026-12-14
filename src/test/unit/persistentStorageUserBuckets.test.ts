@@ -13,6 +13,7 @@ import {
   setQuotaRuntimeSupport,
   PROJECT_ID_BASE
 } from '../../components/persistentStorage/quotaSupport.js'
+import { kernelHasFileSetattr } from '../../components/c2d/seccomp.js'
 import type {
   BucketRegistry,
   BucketRow
@@ -112,7 +113,10 @@ class InMemoryBucketRegistry implements BucketRegistry {
 // A stable, MUTABLE config object so tests can toggle maxBucketSizeBytes at runtime (the
 // backend reads it live via getPerBucketQuotaBytes).
 function makeNode(folder: string, backendRef: { backend?: PersistentStorageLocalFS }) {
-  const cfg = {
+  const cfg: any = {
+    // Assert a file_setattr-capable runtime by default so the rw-mount quota gate is exercised for
+    // its quota concern, not the Linux >= 6.17 file_setattr guard (which has its own test below).
+    c2dSeccompFileSetattrSupported: 'true',
     persistentStorage: {
       enabled: true,
       type: 'localfs',
@@ -295,6 +299,39 @@ describe('Persistent storage — user-mounted buckets', () => {
         owner
       )
       expect(ok(r)).to.equal(true)
+    })
+
+    // On a Linux >= 6.17 host the quota guard's file_setattr(2) deny may be silently skipped by an
+    // older libseccomp, so an rw mount is refused unless the operator asserts a capable runtime. The
+    // gate reads the real kernel (os.release()), so assert kernel-dependent behaviour deterministically.
+    it('refuses a rw mount on a file_setattr-capable host without the runtime assertion', async () => {
+      setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType: 'xfs', mountPoint: '/' })
+      cfg.persistentStorage.maxBucketSizeBytes = 10 * 1024 * 1024
+      cfg.c2dSeccompFileSetattrSupported = undefined // clear the default assertion
+      const r = await validateBucketMounts(
+        node,
+        [{ bucketId, mode: 'rw' }],
+        undefined,
+        undefined,
+        owner
+      )
+      if (kernelHasFileSetattr()) {
+        expect(r.status.httpStatus).to.equal(400)
+        expect(r.status.error).to.contain('file_setattr')
+      } else {
+        // kernel < 6.17: no vector, the mount is admitted
+        expect(r.status.httpStatus).to.equal(200)
+      }
+      // asserting a capable runtime admits it on any kernel
+      cfg.c2dSeccompFileSetattrSupported = 'true'
+      const r2 = await validateBucketMounts(
+        node,
+        [{ bucketId, mode: 'rw' }],
+        undefined,
+        undefined,
+        owner
+      )
+      expect(r2.status.httpStatus).to.equal(200)
     })
 
     it('rejects a path-unsafe bucketId (400)', async () => {

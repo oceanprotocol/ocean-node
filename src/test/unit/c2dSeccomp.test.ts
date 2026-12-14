@@ -7,6 +7,8 @@ import {
   FS_IOC_SETFLAGS,
   FS_IOC32_SETFLAGS,
   DANGEROUS_SYSCALL_DENYLIST,
+  kernelHasFileSetattr,
+  fileSetattrGuardEffective,
   buildBucketQuotaSeccompProfile,
   bucketQuotaSeccompSecurityOpt,
   hasWritableBucketMount,
@@ -234,6 +236,31 @@ describe('c2d bucket-quota seccomp guard', () => {
     expect(isExplicitlyFalse(false)).to.equal(true)
     expect(isExplicitlyFalse('true')).to.equal(false)
     expect(isExplicitlyFalse(true)).to.equal(false)
+  })
+
+  it('kernelHasFileSetattr: true only on Linux >= 6.17 (fails closed on junk)', () => {
+    // file_setattr(2) merged in 6.17 — absent below it (ioctl denies fully cover the vector).
+    expect(kernelHasFileSetattr('6.16.0-generic')).to.equal(false)
+    expect(kernelHasFileSetattr('5.15.0-generic')).to.equal(false)
+    expect(kernelHasFileSetattr('4.18.0-553.el8.x86_64')).to.equal(false) // RHEL 8
+    // present at / above 6.17
+    expect(kernelHasFileSetattr('6.17.0-generic')).to.equal(true)
+    expect(kernelHasFileSetattr('6.18.58.1-microsoft-standard-WSL2')).to.equal(true)
+    expect(kernelHasFileSetattr('7.0.0')).to.equal(true)
+    // unparseable → assume the vector is present (fail closed)
+    expect(kernelHasFileSetattr('')).to.equal(true)
+    expect(kernelHasFileSetattr('not-a-version')).to.equal(true)
+  })
+
+  it('fileSetattrGuardEffective: kernel < 6.17 OK without assertion; >= 6.17 needs the opt-in', () => {
+    // No file_setattr vector → effective regardless of the operator flag.
+    expect(fileSetattrGuardEffective(undefined, '6.16.0')).to.equal(true)
+    expect(fileSetattrGuardEffective('false', '6.16.0')).to.equal(true)
+    // Vector present → effective ONLY when the operator asserts a capable runtime.
+    expect(fileSetattrGuardEffective(undefined, '6.17.0')).to.equal(false)
+    expect(fileSetattrGuardEffective('false', '6.18.0')).to.equal(false)
+    expect(fileSetattrGuardEffective('true', '6.18.0')).to.equal(true)
+    expect(fileSetattrGuardEffective(true, '6.17.0')).to.equal(true)
   })
 
   it('hasWritableBucketMount: only an rw buckets[] entry or an outputBucketId counts', () => {
