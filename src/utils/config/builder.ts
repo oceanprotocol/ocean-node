@@ -274,7 +274,26 @@ export function loadConfigFromFile(configPath?: string): OceanNodeConfig {
 }
 
 export function buildMergedConfig(): OceanNodeConfig {
-  const baseConfig = loadConfigFromFile()
+  return buildConfigFromBaseConfig(loadConfigFromFile(), true)
+}
+
+// Build the effective, normalized config from an IN-MEMORY base-config object — the same
+// transformation getConfiguration/buildMergedConfig apply to the on-disk file + env overrides — but
+// WITHOUT publishing anything: it neither reads nor writes the config file, does not update the
+// getConfiguration() cache (previousConfiguration), and does not re-register the P2P budget config.
+// pushConfig uses this to validate a PROPOSED configuration (e.g. the Docker volume-plugin gate)
+// before committing it, so a rejected push leaves the on-disk file, the live config, the cache and
+// the P2P budget registration all untouched — nothing to roll back.
+export function buildEffectiveConfigFromBase(
+  baseConfig: OceanNodeConfig
+): OceanNodeConfig {
+  return buildConfigFromBaseConfig(baseConfig, false)
+}
+
+function buildConfigFromBaseConfig(
+  baseConfig: OceanNodeConfig,
+  registerBudget: boolean
+): OceanNodeConfig {
   const privateKey = process.env.PRIVATE_KEY
   if (!privateKey || privateKey.length !== 66) {
     CONFIG_LOGGER.error(
@@ -346,8 +365,12 @@ export function buildMergedConfig(): OceanNodeConfig {
   config.isPSConfigured = isPolicyServerConfigured()
 
   // Let the P2P budget getters fall back to values set only in config.json (env still wins).
-  // Runs on every (re)build, so a forced reload re-registers the fresh p2pConfig.
-  registerP2PBudgetConfig(config.p2pConfig as Record<string, unknown> | null)
+  // Runs on every publishing (re)build, so a forced reload re-registers the fresh p2pConfig. Skipped
+  // for a non-publishing preview build (buildEffectiveConfigFromBase) so that validating a PROPOSED
+  // config does not mutate the live P2P budget registration.
+  if (registerBudget) {
+    registerP2PBudgetConfig(config.p2pConfig as Record<string, unknown> | null)
+  }
 
   return config as OceanNodeConfig
 }

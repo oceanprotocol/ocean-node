@@ -16,7 +16,10 @@ import {
   restorePersistentStorageSecrets
 } from '../../../utils/config/index.js'
 import { OceanNodeConfigSchema } from '../../../utils/config/schemas.js'
-import { assertNoOverlappingServiceHostPortRanges } from '../../../utils/config/builder.js'
+import {
+  assertNoOverlappingServiceHostPortRanges,
+  buildEffectiveConfigFromBase
+} from '../../../utils/config/builder.js'
 import {
   buildVolumePluginDaemonsFromConfig,
   checkVolumePluginForConfig
@@ -126,32 +129,37 @@ export class PushConfigHandler extends AdminCommandHandler {
       // a client that echoed an older pushConfig response back may have saved `over` - a
       // copy of the raw private key - into the file; this write drops it
       delete mergedConfig.over
-      await this.saveConfigToFile(mergedConfig)
 
       const previousConfig = this.getOceanNode().getConfig()
-      const newConfig = await getConfiguration(true, false)
-      this.getOceanNode().setConfig(newConfig)
 
-      // Diffs are computed on the EFFECTIVE, normalized config (getConfiguration has applied env
-      // overrides such as PERSISTENT_STORAGE / DOCKER_COMPUTE_ENVIRONMENTS), not the raw file merge,
-      // so a change that only takes effect through an env var is still seen here.
+      // Compute the EFFECTIVE config the push would produce (env overrides such as
+      // PERSISTENT_STORAGE / DOCKER_COMPUTE_ENVIRONMENTS applied, normalized) WITHOUT publishing it:
+      // no file write, no getConfiguration() cache update, no P2P budget re-registration. We validate
+      // this candidate FIRST and only write + activate it once every pre-commit gate passes, so a
+      // rejected push leaves the on-disk file, the live OceanNode config, the getConfiguration() cache
+      // and the P2P budget registration all untouched — there is nothing to roll back, and no window
+      // in which a concurrent request observes an unvalidated configuration.
+      const candidateConfig = buildEffectiveConfigFromBase(mergedConfig)
+
+      // Diffs are computed on the EFFECTIVE, normalized candidate (not the raw file merge), so a
+      // change that only takes effect through an env var is still seen here.
       const persistentStorageChanged =
         JSON.stringify(previousConfig?.persistentStorage ?? null) !==
-        JSON.stringify(newConfig?.persistentStorage ?? null)
+        JSON.stringify(candidateConfig?.persistentStorage ?? null)
       const dockerEnvsChanged =
         JSON.stringify(previousConfig?.dockerComputeEnvironments ?? null) !==
-        JSON.stringify(newConfig?.dockerComputeEnvironments ?? null)
+        JSON.stringify(candidateConfig?.dockerComputeEnvironments ?? null)
 
       // Gate the Docker volume plugin that S3 persistent storage needs to mount buckets into compute,
       // as the startup path does (src/index.ts). The reload below runs init()/HeadBucket, which proves
       // only that S3 is reachable, not that the plugin is present. Validate the PROPOSED daemons built
-      // from the effective newConfig.dockerComputeEnvironments (NOT the outgoing engines), so a newly
-      // added or migrated daemon is covered, and key it off the EFFECTIVE S3-enabled state so that S3
-      // enabled only through the PERSISTENT_STORAGE env var is still gated. Run it whenever S3 is
-      // enabled and either the storage settings or the compute daemons changed. This runs before the
-      // backend swap and addC2DEngines, so on failure restoring the file + live config is a complete
-      // rollback and the previous configuration stays active.
-      const newPS = newConfig?.persistentStorage as any
+      // from the effective candidateConfig.dockerComputeEnvironments (NOT the outgoing engines), so a
+      // newly added or migrated daemon is covered, and key it off the EFFECTIVE S3-enabled state so
+      // that S3 enabled only through the PERSISTENT_STORAGE env var is still gated. Run it whenever S3
+      // is enabled and either the storage settings or the compute daemons changed. This runs BEFORE
+      // anything is published, so on failure we simply reject — nothing was written or activated and
+      // the previous configuration stays fully in place.
+      const newPS = candidateConfig?.persistentStorage as any
       if (
         newPS?.enabled === true &&
         newPS?.type === 's3' &&
@@ -159,17 +167,15 @@ export class PushConfigHandler extends AdminCommandHandler {
       ) {
         try {
           await checkVolumePluginForConfig(
-            newConfig,
+            candidateConfig,
             buildVolumePluginDaemonsFromConfig(
-              (newConfig as any).dockerComputeEnvironments
+              (candidateConfig as any).dockerComputeEnvironments
             )
           )
         } catch (error) {
           CORE_LOGGER.error(
-            `Admin pushConfig: Docker volume plugin check failed, rolling back: ${error.message}`
+            `Admin pushConfig: Docker volume plugin check failed, rejecting: ${error.message}`
           )
-          await this.saveConfigToFile(currentConfig)
-          this.getOceanNode().setConfig(previousConfig)
           return new Promise<P2PCommandResponse>((resolve) => {
             resolve({
               status: {
@@ -185,13 +191,21 @@ export class PushConfigHandler extends AdminCommandHandler {
         }
       }
 
+      // All pre-commit gates passed — publish the configuration now: write the file, then rebuild the
+      // live config from it (this updates the getConfiguration() cache and re-registers the P2P budget
+      // config) and set it on the node.
+      await this.saveConfigToFile(mergedConfig)
+      const newConfig = await getConfiguration(true, false)
+      this.getOceanNode().setConfig(newConfig)
+
       // Reload the persistent-storage backend when its config changed, so new S3 credentials/endpoint
       // take effect immediately. The running backend captured the old options at construction (and
       // caches its S3 client), so without this the handler would return 200 while bucket ops and new
       // compute jobs keep using the OLD credentials until a restart. Validate eagerly: if the new
-      // backend cannot authenticate / reach its bucket, roll the push back (on-disk file + live
-      // config) and reject, rather than go live with a broken storage backend. addC2DEngines runs
-      // AFTER this so a failed reload has nothing else to undo.
+      // backend cannot authenticate / reach its bucket, roll the push back COMPLETELY — restore the
+      // file AND rebuild the live config from it (getConfiguration(true) resyncs both the cache and
+      // the P2P budget registration) — and reject, rather than go live with a broken storage backend.
+      // addC2DEngines runs AFTER this so a failed reload has nothing else to undo.
       if (persistentStorageChanged) {
         try {
           await this.getOceanNode().reloadPersistentStorage()
@@ -200,7 +214,8 @@ export class PushConfigHandler extends AdminCommandHandler {
             `Admin pushConfig: persistent storage reload failed, rolling back: ${error.message}`
           )
           await this.saveConfigToFile(currentConfig)
-          this.getOceanNode().setConfig(previousConfig)
+          const restoredConfig = await getConfiguration(true, false)
+          this.getOceanNode().setConfig(restoredConfig)
           return new Promise<P2PCommandResponse>((resolve) => {
             resolve({
               status: {
