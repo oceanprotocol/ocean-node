@@ -15,6 +15,7 @@ import {
   type PersistentStorageFactory
 } from '../../persistentStorage/PersistentStorageFactory.js'
 import type { P2PCommandResponse } from '../../../@types/OceanNode.js'
+import type { AccessList } from '../../../@types/AccessList.js'
 import { getAddress } from 'ethers'
 import { checkAddressOnAccessList } from '../../../utils/accessList.js'
 
@@ -168,6 +169,19 @@ export class PersistentStorageUpdateBucketHandler extends CommandHandler {
     }
     const labelError = validateOptionalLabel(command.label)
     if (labelError) return labelError
+    if (command.accessLists !== undefined && !Array.isArray(command.accessLists)) {
+      return buildInvalidRequestMessage(
+        'Invalid parameter: "accessLists" must be an array of objects'
+      )
+    }
+    if (
+      command.writeAccessLists !== undefined &&
+      !Array.isArray(command.writeAccessLists)
+    ) {
+      return buildInvalidRequestMessage(
+        'Invalid parameter: "writeAccessLists" must be an array of objects'
+      )
+    }
     return { valid: true }
   }
 
@@ -192,8 +206,25 @@ export class PersistentStorageUpdateBucketHandler extends CommandHandler {
         task.label,
         ownerNormalized
       )
+      const result: {
+        bucketId: string
+        label: string | null
+        accessLists?: AccessList[]
+        writeAccessLists?: AccessList[]
+      } = { bucketId: task.bucketId, label }
+      // Owner-only read/write access-list update (PATCH): only touched when a list is provided.
+      if (task.accessLists !== undefined || task.writeAccessLists !== undefined) {
+        const lists = await storage.updateBucketAccessLists(
+          task.bucketId,
+          task.accessLists,
+          task.writeAccessLists,
+          ownerNormalized
+        )
+        result.accessLists = lists.accessLists
+        result.writeAccessLists = lists.writeAccessLists
+      }
       return {
-        stream: Readable.from(JSON.stringify({ bucketId: task.bucketId, label })),
+        stream: Readable.from(JSON.stringify(result)),
         status: { httpStatus: 200, error: null }
       }
     } catch (e) {
@@ -203,6 +234,9 @@ export class PersistentStorageUpdateBucketHandler extends CommandHandler {
       const message = e instanceof Error ? e.message : String(e)
       if (message.toLowerCase().includes('not found')) {
         return { stream: null, status: { httpStatus: 404, error: message } }
+      }
+      if (message.toLowerCase().includes('sharing is disabled')) {
+        return { stream: null, status: { httpStatus: 400, error: message } }
       }
       logHandlerError('PersistentStorageUpdateBucketHandler', message)
       return { stream: null, status: { httpStatus: 500, error: message } }

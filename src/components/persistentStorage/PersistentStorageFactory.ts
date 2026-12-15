@@ -415,6 +415,20 @@ export abstract class PersistentStorageFactory {
     return this.buckets.updateBucketLabel(bucketId, owner, label)
   }
 
+  dbUpdateBucketAccessLists(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    writeAccessListJson: string | null
+  ): Promise<boolean> {
+    return this.buckets.updateBucketAccessLists(
+      bucketId,
+      owner,
+      accessListJson,
+      writeAccessListJson
+    )
+  }
+
   isAllowed(
     consumerAddress: string,
     accessLists: AccessList[],
@@ -507,6 +521,48 @@ export abstract class PersistentStorageFactory {
       throw new Error(`Bucket not found: ${bucketId}`)
     }
     return normalized
+  }
+
+  /**
+   * Owner-only: replace a bucket's read and/or write access lists after creation. PATCH semantics —
+   * an omitted list is left unchanged; an empty array clears it. A non-empty resulting list requires
+   * bucket sharing to be enabled (same rule as creation), evaluated on the MERGED lists so you cannot
+   * keep a non-empty list while leaving sharing off. Throws PersistentStorageAccessDeniedError when
+   * the caller is not the owner; throws with 'sharing is disabled' when a non-empty list is set while
+   * sharing is off. Returns the resulting lists.
+   */
+  public async updateBucketAccessLists(
+    bucketId: string,
+    accessLists: AccessList[] | undefined,
+    writeAccessLists: AccessList[] | undefined,
+    owner: string
+  ): Promise<{ accessLists: AccessList[]; writeAccessLists: AccessList[] }> {
+    this.validateBucket(bucketId)
+    const bucket = await this.getBucket(bucketId)
+    if (!bucket) {
+      throw new Error(`Bucket not found: ${bucketId}`)
+    }
+    if (normalizeWeb3Address(owner) !== normalizeWeb3Address(bucket.owner)) {
+      throw new PersistentStorageAccessDeniedError()
+    }
+    const nextRead = accessLists ?? parseBucketAccessListsJson(bucket.accessListJson)
+    const nextWrite =
+      writeAccessLists ?? parseBucketAccessListsJson(bucket.writeAccessListJson ?? '[]')
+    if ((nextRead.length > 0 || nextWrite.length > 0) && !this.isBucketSharingAllowed()) {
+      throw new Error(
+        'Bucket sharing is disabled on this node: "accessLists" and "writeAccessLists" must be empty'
+      )
+    }
+    const updated = await this.dbUpdateBucketAccessLists(
+      bucketId,
+      normalizeWeb3Address(bucket.owner),
+      JSON.stringify(nextRead),
+      JSON.stringify(nextWrite)
+    )
+    if (!updated) {
+      throw new Error(`Bucket not found: ${bucketId}`)
+    }
+    return { accessLists: nextRead, writeAccessLists: nextWrite }
   }
 }
 

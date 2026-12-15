@@ -150,6 +150,24 @@ export class ElasticsearchBucketRegistry implements BucketRegistry {
     return true
   }
 
+  async updateBucketAccessLists(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    writeAccessListJson: string | null
+  ): Promise<boolean> {
+    const client = await this.client()
+    const row = await getOrNull<BucketDoc>(client, INDEX, bucketId)
+    if (!row || row.source.owner !== owner) return false
+    await client.update({
+      index: INDEX,
+      id: bucketId,
+      doc: { accessListJson, writeAccessListJson },
+      refresh: 'wait_for'
+    })
+    return true
+  }
+
   async updateBucketQuota(
     bucketId: string,
     owner: string | null,

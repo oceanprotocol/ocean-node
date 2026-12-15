@@ -121,6 +121,20 @@ export class SqlBucketRegistry implements BucketRegistry {
     return changes === 1
   }
 
+  async updateBucketAccessLists(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    writeAccessListJson: string | null
+  ): Promise<boolean> {
+    const { changes } = await this.db.run(
+      `UPDATE persistent_storage_buckets SET "accessListJson" = ?, "writeAccessListJson" = ?
+       WHERE "bucketId" = ? AND "owner" = ?`,
+      [accessListJson, writeAccessListJson, bucketId, owner]
+    )
+    return changes === 1
+  }
+
   async updateBucketQuota(
     bucketId: string,
     owner: string | null,

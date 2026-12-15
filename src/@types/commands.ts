@@ -448,6 +448,12 @@ export interface PersistentStorageUpdateBucketCommand extends Command {
   nonce: string
   bucketId: string
   label?: string
+  // Owner-only: replace the bucket's READ access lists (members may read / mount ro). Omitted =
+  // unchanged; [] clears sharing. A non-empty list requires bucket sharing to be enabled.
+  accessLists?: AccessList[]
+  // Owner-only: replace the bucket's WRITE access lists (members may upload/delete / mount rw; write
+  // implies read). Omitted = unchanged; [] clears it. A non-empty list requires sharing enabled.
+  writeAccessLists?: AccessList[]
 }
 
 export interface PersistentStorageGetBucketsCommand extends Command {

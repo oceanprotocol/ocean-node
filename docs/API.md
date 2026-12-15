@@ -2839,26 +2839,38 @@ The node applies its configured [per-bucket disk quota](persistentStorage.md#per
 
 #### Description
 
-Owner-gated update of a bucket's `label`. `consumerAddress`, `signature` and `nonce` are passed as **query parameters**; `label` in the JSON body.
+Owner-gated update of a bucket's `label` and/or its read/write **access lists**. `consumerAddress`, `signature` and `nonce` are passed as **query parameters**; the fields to change go in the JSON body. Every field is optional and uses PATCH semantics — an omitted field is left unchanged; an empty array clears a list. `accessLists` are the **read** lists (members may read / mount `ro`); `writeAccessLists` are the **write** lists (members may upload/delete / mount `rw`; write implies read). Setting a non-empty list requires bucket sharing to be enabled on the node. Removing a member takes effect on running compute/service mounts on the next bucket-policy tick.
 
 #### Request Body
 
 ```json
 {
-  "label": "renamed"
+  "label": "renamed",
+  "accessLists": [{ "8996": ["0x<read-access-list-contract>"] }],
+  "writeAccessLists": [{ "8996": ["0x<write-access-list-contract>"] }]
 }
 ```
+
+| field            | type     | required | description                                                              |
+| ---------------- | -------- | -------- | ------------------------------------------------------------------------ |
+| label            | string   |          | New label (≤256 chars); omitted = unchanged                              |
+| accessLists      | object[] |          | Replace the read access lists; omitted = unchanged, `[]` clears          |
+| writeAccessLists | object[] |          | Replace the write access lists; omitted = unchanged, `[]` clears         |
 
 #### Response (200)
 
 ```json
 {
   "bucketId": "uuid",
-  "label": "renamed"
+  "label": "renamed",
+  "accessLists": [{ "8996": ["0x<read-access-list-contract>"] }],
+  "writeAccessLists": [{ "8996": ["0x<write-access-list-contract>"] }]
 }
 ```
 
-Errors: `403` not the owner, `404` unknown bucket.
+`accessLists`/`writeAccessLists` are returned only when an access-list update was requested.
+
+Errors: `400` a non-empty list while sharing is disabled; `403` not the owner; `404` unknown bucket.
 
 ---
 

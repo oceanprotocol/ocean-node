@@ -77,6 +77,8 @@ persistentStorageRoutes.patch(
         nonce: req.query.nonce as string,
         bucketId: req.params.bucketId,
         label: req.body?.label,
+        accessLists: req.body?.accessLists,
+        writeAccessLists: req.body?.writeAccessLists,
         authorization: req.headers?.authorization,
         caller: req.caller
       } as any)

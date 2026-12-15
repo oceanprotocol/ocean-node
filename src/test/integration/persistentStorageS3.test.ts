@@ -165,6 +165,19 @@ class MemoryBucketRegistry implements BucketRegistry {
     return true
   }
 
+  updateBucketAccessLists(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    writeAccessListJson: string | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row || row.owner !== owner) return Promise.resolve(false)
+    row.accessListJson = accessListJson
+    row.writeAccessListJson = writeAccessListJson
+    return Promise.resolve(true)
+  }
+
   async updateBucketQuota(
     bucketId: string,
     owner: string | null,

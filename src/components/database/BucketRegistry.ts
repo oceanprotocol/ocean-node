@@ -47,6 +47,15 @@ export interface BucketRegistry {
     owner: string,
     label: string | null
   ): Promise<boolean>
+  // Replace both access-list columns (read + write JSON). Owner-scoped: false when the bucket is
+  // unknown or the owner does not match. The caller resolves PATCH (omitted = keep) semantics and
+  // passes the final JSON for each column.
+  updateBucketAccessLists(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    writeAccessListJson: string | null
+  ): Promise<boolean>
   // Update the per-bucket quota (bytes) and the applied project id. false when unknown/owner
   // mismatch. Pass owner null to reconcile internally (startup) without an owner check.
   updateBucketQuota(

@@ -85,6 +85,19 @@ class MemoryBucketRegistry implements BucketRegistry {
     return true
   }
 
+  updateBucketAccessLists(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    writeAccessListJson: string | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row || row.owner !== owner) return Promise.resolve(false)
+    row.accessListJson = accessListJson
+    row.writeAccessListJson = writeAccessListJson
+    return Promise.resolve(true)
+  }
+
   async updateBucketQuota(
     bucketId: string,
     owner: string | null,
@@ -445,6 +458,64 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
       expect(res.label).to.equal('my-label')
       const row = await registry.getBucket(res.bucketId)
       expect(row?.owner).to.equal(OWNER)
+    })
+  })
+
+  describe('updateBucketAccessLists (owner-only sharing update)', () => {
+    const READ = [{ '8996': ['0x1111111111111111111111111111111111111111'] }]
+    const WRITE = [{ '8996': ['0x2222222222222222222222222222222222222222'] }]
+
+    it('owner replaces read + write lists; round-trips via getBucket', async () => {
+      const { backend, registry } = makeBackend({ allowBucketSharing: true })
+      const bucketId = await seedBucket(registry)
+      const out = await backend.updateBucketAccessLists(bucketId, READ, WRITE, OWNER)
+      expect(out.accessLists).to.deep.equal(READ)
+      expect(out.writeAccessLists).to.deep.equal(WRITE)
+      const row = await registry.getBucket(bucketId)
+      expect(JSON.parse(row!.accessListJson)).to.deep.equal(READ)
+      expect(JSON.parse(row!.writeAccessListJson!)).to.deep.equal(WRITE)
+    })
+
+    it('PATCH semantics: omitting a list leaves it unchanged', async () => {
+      const { backend, registry } = makeBackend({ allowBucketSharing: true })
+      const bucketId = await seedBucket(registry)
+      await backend.updateBucketAccessLists(bucketId, READ, WRITE, OWNER)
+      // update only the write list (to empty); the read list must survive
+      await backend.updateBucketAccessLists(bucketId, undefined, [], OWNER)
+      const row = await registry.getBucket(bucketId)
+      expect(JSON.parse(row!.accessListJson)).to.deep.equal(READ)
+      expect(JSON.parse(row!.writeAccessListJson!)).to.deep.equal([])
+    })
+
+    it('denies a non-owner (AccessDenied)', async () => {
+      const { backend, registry } = makeBackend({ allowBucketSharing: true })
+      const bucketId = await seedBucket(registry)
+      const other = getAddress(Wallet.createRandom().address)
+      try {
+        await backend.updateBucketAccessLists(bucketId, READ, undefined, other)
+        expect.fail('should have denied a non-owner')
+      } catch (e) {
+        expect(e).to.be.instanceOf(PersistentStorageAccessDeniedError)
+      }
+    })
+
+    it('rejects a non-empty list when sharing is disabled', async () => {
+      const { backend, registry } = makeBackend({ allowBucketSharing: false })
+      const bucketId = await seedBucket(registry)
+      try {
+        await backend.updateBucketAccessLists(bucketId, READ, undefined, OWNER)
+        expect.fail('should have rejected a non-empty list with sharing off')
+      } catch (e: any) {
+        expect(e.message.toLowerCase()).to.contain('sharing is disabled')
+      }
+    })
+
+    it('allows clearing lists to empty even when sharing is disabled', async () => {
+      const { backend, registry } = makeBackend({ allowBucketSharing: false })
+      const bucketId = await seedBucket(registry)
+      const out = await backend.updateBucketAccessLists(bucketId, [], [], OWNER)
+      expect(out.accessLists).to.deep.equal([])
+      expect(out.writeAccessLists).to.deep.equal([])
     })
   })
 
