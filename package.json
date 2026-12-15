@@ -55,7 +55,7 @@
     "@aws-sdk/lib-storage": "^3.1185.0",
     "@chainsafe/libp2p-noise": "^17.0.0",
     "@chainsafe/libp2p-yamux": "^8.0.1",
-    "@elastic/elasticsearch": "^8.19.2",
+    "@elastic/elasticsearch": "^9.6.0",
     "@ipshipyard/libp2p-auto-tls": "^2.0.2",
     "@libp2p/autonat": "^3.0.28",
     "@libp2p/bootstrap": "^12.0.36",
