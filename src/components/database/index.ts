@@ -12,6 +12,8 @@ import {
   AbstractDdoDatabase,
   AbstractDdoStateDatabase,
   AbstractEscrowDatabase,
+  AbstractSubsidyEventDatabase,
+  AbstractSubsidyProviderDatabase,
   AbstractIndexerDatabase,
   AbstractLogDatabase,
   AbstractNonceDatabase,
@@ -48,6 +50,8 @@ export class Database implements DatabaseStores {
   ddoState: AbstractDdoStateDatabase
   accessList: AbstractAccessListDatabase
   escrow: AbstractEscrowDatabase
+  subsidyEvents: AbstractSubsidyEventDatabase
+  subsidyProviders: AbstractSubsidyProviderDatabase
   config: ConfigDatabase
   c2d: C2DDatabase
   authToken: AuthTokenDatabase

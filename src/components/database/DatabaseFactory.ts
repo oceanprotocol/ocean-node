@@ -5,6 +5,8 @@ import type {
   AbstractDdoDatabase,
   AbstractDdoStateDatabase,
   AbstractEscrowDatabase,
+  AbstractSubsidyEventDatabase,
+  AbstractSubsidyProviderDatabase,
   AbstractIndexerDatabase,
   AbstractLogDatabase,
   AbstractNonceDatabase,
@@ -28,6 +30,8 @@ export interface DatabaseStores {
   ddoState: AbstractDdoStateDatabase
   accessList: AbstractAccessListDatabase
   escrow: AbstractEscrowDatabase
+  subsidyEvents: AbstractSubsidyEventDatabase
+  subsidyProviders: AbstractSubsidyProviderDatabase
   config: ConfigDatabase
   c2d: C2DDatabase
   authToken: AuthTokenDatabase

@@ -148,6 +148,14 @@ export const MAX_SERVICE_PORTS = 64
 // and is clear of the ports the node itself binds (HTTP 8000, P2P 9000-9005, DB 5432/9200).
 export const DEFAULT_SERVICE_HOST_PORT_RANGE: [number, number] = [30000, 32767]
 
+// Container path of the per-service persistent cache. Backed by a Docker named volume
+// (ocean-svc-cache-<serviceId>) that survives container recreation across restarts, so a
+// service (e.g. a model server) does not re-download its weights every restart. Counted
+// against the rented `disk` resource (it is an RW volume, already sized by the disk-quota
+// code) and deleted only when the reservation expires. Mounted RW. Operators can disable
+// it per environment via the `serviceCache` feature flag.
+export const SERVICE_CACHE_PATH = '/tmp/cache_bucket'
+
 export interface ServiceOnDemandConfig {
   enabled: boolean
   nodeHost: string // host (or IP) clients use to reach forwarded service ports; e.g. 'localhost'
@@ -350,6 +358,12 @@ export interface ServiceJob {
   // /data/outputs has been carried over into the new one (orphan recovery archives and
   // removes it if the node dies before that). Never returned to clients.
   previousContainerId?: string
+  // True when the service's writable areas are hard-capped by filesystem quota (container root
+  // via HostConfig.StorageOpt AND the /tmp/cache_bucket volume via DriverOpts size), so the
+  // du/df disk monitor is turned OFF for it. Set only after the container + capped cache volume
+  // were created and the caps actually took (not stripped by a fallback). Persisted so the
+  // monitor re-reads it after a restart/reboot. Absent/false ⇒ the sampling monitor enforces.
+  diskHardCapped?: boolean
   resources: ComputeResourceRequestWithPrice[]
   payment: DBComputeJobPayment // initial start payment
   extendPayments?: DBComputeJobPayment[] // one entry per successful SERVICE_EXTEND

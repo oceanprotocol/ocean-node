@@ -37,7 +37,7 @@ and `signature` as query parameters (or an auth-token `Authorization` header).
 | `SERVICE_GET_STATUS` | `/api/services/serviceStatus` | GET | Read job status / endpoints — authenticated, owner-scoped (see notice below); poll this to follow a starting service |
 | `SERVICE_LIST` | `/api/services/serviceList` | GET | Node-wide service listing — authenticated, **not** owner-scoped. Default: only services currently holding a resource reservation; `status=<n>` filters to one specific status, `includeAllStatuses=true` returns everything, `fromTimestamp` keeps services created at/after that moment. Output is listing-sanitized (no `userData`, no `dockerCmd`/`dockerEntrypoint`, no Dockerfile) but keeps user `metadata` |
 | `SERVICE_EXTEND` | `/api/services/serviceExtend` | POST | Pay to push the expiry further out |
-| `SERVICE_RESTART` | `/api/services/serviceRestart` | POST | Recreate the container (no extra charge); asynchronous like start — returns once the job is `Restarting`, poll `serviceStatus`. Optionally restart on a **new image spec** (bug-fix flow) — see below |
+| `SERVICE_RESTART` | `/api/services/serviceRestart` | POST | Recreate the container (no extra charge); asynchronous like start — returns once the job is `Restarting`, poll `serviceStatus`. Optionally restart on a **new image spec** (bug-fix flow) — see below. Optional `wipeCache: true` deletes the persistent `/tmp/cache_bucket` cache before re-create (fresh cache; default keeps it) |
 | `SERVICE_STOP` | `/api/services/serviceStop` | POST | Tear down the container; the paid resource reservation (cpu/ram/gpu + host ports) is kept until `expiresAt`, so the service can be restarted anytime on the same endpoints. `release: true` ends the paid window now and frees it instead (no refund, no restart) |
 | `SERVICE_GET_TEMPLATES` | `/api/services/serviceTemplates` | GET | List operator-published service templates |
 | `SERVICE_GET_STREAMABLE_LOGS` | `/api/services/serviceStreamableLogs` | GET | Stream the container's stdout/stderr logs — authenticated, owner-scoped; followed live while the service has a container (`Running`, `Error` before teardown, or `Stopping`), otherwise the logs saved when its containers were removed, until storage expiry; optional `since` to skip history. See [Service logs](#service-logs) |
@@ -197,7 +197,9 @@ delay detection, and a sudden write burst can exceed the quota before the next c
 The node measures what each `Running`
 service has written to its disk: the container's writable layer, plus the volumes its image
 declares (e.g. `VOLUME /root` in `yanwk/comfyui-boot`, where ComfyUI keeps its models), any
-other writable mount (`/data/outputs` of a bucket service is billed by the bucket, not here).
+other writable mount — including the persistent `/tmp/cache_bucket` cache
+([below](#persistent-cache-tmpcache_bucket)) — (`/data/outputs` of a bucket service is billed
+by the bucket, not here).
 Usage above `disk` GB (1024³ bytes, as for compute jobs) stops the service through the
 normal stop path: outputs archived, container and anonymous volumes removed. Status
 `DiskQuotaExceeded` (`76`) explains the stop and behaves like `Stopped` (`70`): payment,
@@ -213,6 +215,20 @@ Retained output archives are excluded from live disk checks: they can be downloa
 restarts in repeated quota stops. Archives retain normal storageExpiry cleanup. When the
 environment has a `disk` resource, `SERVICE_START` rejects a service whose resolved `disk`
 amount (requested, or filled from the env min) is not greater than 0.
+
+**On a quota-capable host the disk is hard-capped and this monitor is off.** When the host
+filesystem supports project quotas (see [diskQuota.md](diskQuota.md)), a service's two writable
+areas are each capped at the full rented `disk` by a real filesystem quota — the container
+**root** via `HostConfig.StorageOpt` and the **`/tmp/cache_bucket`** cache volume via the local
+driver's `size` option — and the `du`/`df` monitor above is turned **off** for that service
+(`diskHardCapped` on the job). In this mode an over-quota write fails inside the container with
+`ENOSPC` and the service keeps running (it may crash on its own, like any process on a full
+disk); there is **no** `DiskQuotaExceeded` stop, so the disk-quota restart-wipe below does not
+apply. Because each area carries the full `disk` quota, a service can use up to ~2× its rented
+`disk` across root + cache; pricing is unchanged. The node only hard-caps when a startup probe
+confirms the quota actually enforces (otherwise it falls back to the monitor), and operators can
+force the monitor on with `DISK_HARD_CAP=false`. Full details and host setup:
+[diskQuota.md](diskQuota.md).
 
 **`Running` is monitored too.** The same background loop that advances a starting service also
 checks every `Running` service's container on each tick (~every few seconds). If the container
@@ -383,6 +399,52 @@ compute job's outputs:
   the stop time, and `serviceExtend` moves it later. The service record is kept, with
   `outputArchives: []`.
 - There is no size cap on archives beyond the node's free disk.
+
+## Persistent cache (`/tmp/cache_bucket`)
+
+Every service gets a persistent cache directory mounted read-write at `/tmp/cache_bucket`.
+It is meant for data a service would otherwise re-download on every restart — model weights
+above all — so a model server or fine-tuning job fetches them once and keeps them.
+
+- **It survives restarts.** The cache is backed by a Docker named volume
+  (`ocean-svc-cache-<serviceId>`), not the container's writable layer, so a normal
+  `serviceRestart` (REUSE or RESPEC) re-attaches the same volume with its contents intact and
+  no copy. A `serviceStop` (explicit, or a `DiskQuotaExceeded` stop) keeps it too: the
+  reservation stays restartable until `expiresAt`, and the cache is there when the service
+  comes back. The volume is `chmod 777`'d (so a non-root container user can write) on every
+  start, so a chmod that failed or was interrupted on an earlier start is retried.
+- **A disk-quota restart starts the cache EMPTY.** The one automatic exception to "survives
+  restarts": when you restart a service that is in `DiskQuotaExceeded` (monitor mode only), the
+  cache volume is **wiped first** so the new container starts with an empty `/tmp/cache_bucket`.
+  Without this, a cache that is itself already at/over the rented `disk` would re-trip the quota
+  immediately on every restart. A restart from any other state (Running, Stopped, a non-disk
+  Error) keeps the cache by default.
+- **Recover a full cache with `wipeCache`.** `serviceRestart` accepts an optional `wipeCache`
+  boolean (default `false`). When `true`, the cache volume is deleted before the new container
+  is created, giving a fresh empty `/tmp/cache_bucket` — regardless of status or hard-cap mode.
+  This is the recovery path under a **disk hard cap**, where a full cache surfaces as an
+  in-container `ENOSPC` with **no** `DiskQuotaExceeded` stop, so the automatic wipe above never
+  fires. See `serviceRestart` in [API.md](API.md).
+- **It counts against your rented `disk`.** The cache is an ordinary writable volume. Under the
+  **sampling monitor** its contents are sized together with the rest of the service, and a cache
+  that fills the `disk` trips the `DiskQuotaExceeded` stop like any other disk use. Under a
+  **disk hard cap** (see [diskQuota.md](diskQuota.md)) the cache is instead bounded by its own
+  filesystem quota set at the full rented `disk`: a full cache fails writes with `ENOSPC` and the
+  service keeps running (no stop) — use a `wipeCache` restart to recover. Either way there is
+  **no separate pricing or accounting** — size the service's `disk` to fit your model plus its
+  runtime writes.
+- **It is wiped at expiry.** The volume is deleted only when the reservation expires (status
+  `Expired`), after the container is removed. A stop or disk-stop never deletes it. A boot /
+  cron backstop (`CRON_CLEANUP_C2D_STORAGE`) removes any orphaned `ocean-svc-cache-*` volume
+  whose service is gone or `Expired`, in case an expiry delete failed or the node crashed.
+- **Operators can turn it off per environment.** Set `features.serviceCache: false` on a
+  compute environment to skip the mount entirely for services there (see
+  [compute.md](compute.md)). Left unset (or `true`) the cache is enabled. Environments
+  advertise the flag through `GET_COMPUTE_ENVIRONMENTS` alongside the other `features`.
+
+This cache is distinct from a persistent-storage output bucket: it is node-local, scoped to
+the reservation, ephemeral (deleted at expiry), and has no billing of its own beyond the
+rented `disk` it occupies.
 
 ## Service logs
 

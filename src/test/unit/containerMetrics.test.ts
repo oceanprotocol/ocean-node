@@ -19,6 +19,7 @@ import {
   toPublicServiceJob,
   toListedServiceJob
 } from '../../components/core/service/utils.js'
+import { jobToBody } from '../../components/database/computeJobs.js'
 import type {
   ContainerMetricsSnapshot,
   DBComputeJob,
@@ -574,6 +575,29 @@ describe('runtimeMetrics is stripped from every public shape (default)', () => {
     const listed = toListedServiceJob(svc)
     expect('runtimeMetrics' in (pub as any)).to.equal(false)
     expect('runtimeMetrics' in (listed as any)).to.equal(false)
+  })
+
+  // diskHardCapped is declared "persisted" on DBComputeJob but is node-internal: it must survive
+  // the jobToBody round-trip (so the monitor re-reads it after a reload) yet never surface in the
+  // status response or the escrow proof.
+  it('jobToBody persists diskHardCapped (survives reload); legacy rows read back undefined', () => {
+    const capped = { jobId: 'j1', diskHardCapped: true } as unknown as DBComputeJob
+    expect(jobToBody(capped).diskHardCapped).to.equal(true)
+    const legacy = { jobId: 'j2' } as unknown as DBComputeJob
+    expect(jobToBody(legacy).diskHardCapped).to.equal(undefined) // ⇒ monitor mode, the safe default
+  })
+
+  it('omitDBComputeFieldsFromComputeJob strips diskHardCapped (status + escrow proof)', () => {
+    const dbJob = {
+      jobId: 'job-1',
+      owner: '0xabc',
+      diskHardCapped: true,
+      clusterHash: 'h',
+      resources: []
+    } as unknown as DBComputeJob
+    const pub = omitDBComputeFieldsFromComputeJob(dbJob)
+    expect('diskHardCapped' in (pub as any)).to.equal(false)
+    expect(JSON.stringify(pub)).to.not.contain('diskHardCapped')
   })
 })
 

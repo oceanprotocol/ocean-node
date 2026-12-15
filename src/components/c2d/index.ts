@@ -106,7 +106,10 @@ export function omitDBComputeFieldsFromComputeJob(
     'containerImage',
     'encryptedDockerRegistryAuth',
     'output',
-    'outputBucketId'
+    'outputBucketId',
+    // node-internal disk-cap enforcement detail: must never leak into the status response or the
+    // escrow claim proof (and must not make the proof vary with reload state — see jobToBody)
+    'diskHardCapped'
   ]
   if (!opts.includeMetrics) keysToOmit.push('runtimeMetrics')
   const job = deleteKeysFromObject(dbCompute, keysToOmit) as PublicComputeJob

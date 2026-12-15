@@ -1,9 +1,12 @@
 import { Client } from '@elastic/elasticsearch'
+import type { estypes } from '@elastic/elasticsearch'
 import {
   AbstractAccessListDatabase,
   AbstractDdoDatabase,
   AbstractDdoStateDatabase,
   AbstractEscrowDatabase,
+  AbstractSubsidyEventDatabase,
+  AbstractSubsidyProviderDatabase,
   AbstractIndexerDatabase,
   AbstractLogDatabase,
   AbstractNonceDatabase,
@@ -15,14 +18,17 @@ import {
   OrderOwner,
   Page,
   SortSpec,
+  Group,
   TagCount
 } from './BaseDatabase.js'
 import { DDO_FIELDS } from './assetQuery.js'
-import { esQuery, esSort, totalOf } from './esConditions.js'
+import { esQuery, esSort, groupValues, totalOf } from './esConditions.js'
 import { AccessListUser } from '../../@types/AccessList.js'
 import { EscrowEvent } from '../../@types/Escrow.js'
+import { SubsidyEvent, SubsidyProvider } from '../../@types/Subsidy.js'
 import { buildElasticQuery, escrowPage } from './escrowSearch.js'
 import {
+  assertCompleteSearch,
   createElasticsearchClientWithRetry,
   deleteMatching,
   ensureIndex,
@@ -232,6 +238,52 @@ export class ElasticsearchIndexerDatabase extends AbstractIndexerDatabase {
     }
   }
 
+  // The subsidy sweep cursor is stored as an ordinary indexer doc under a derived, non-numeric id
+  // (`subsidy-<chainId>`) in the SAME index — no mapping change, and it never collides with a
+  // chain's own numeric-string id. Nothing scans this index (only keyed gets), so the extra doc is
+  // invisible to the rest of the indexer.
+  private subsidyId(network: number): string {
+    return `subsidy-${network}`
+  }
+
+  async retrieveSubsidyCursor(network: number): Promise<number | null> {
+    try {
+      const client = await this.client()
+      const result = await client.get({ index: this.index, id: this.subsidyId(network) })
+      const block = (result._source as { lastIndexedBlock?: number })?.lastIndexedBlock
+      return typeof block === 'number' ? block : null
+    } catch (error) {
+      // 404 = no cursor stored yet (normal → null, anchor to the core resume point). Any OTHER
+      // error must NOT look like "no cursor" (which would skip an un-swept range): rethrow it so
+      // the caller (the subsidy sweep) leaves the cursor unset and retries on the next tick.
+      if (isStatus(error, 404)) return null
+      DATABASE_LOGGER.error(
+        `Error when reading the subsidy cursor on network ${network}: ${error.message}`
+      )
+      throw error
+    }
+  }
+
+  // Returns true only when the write persisted, so the caller can establish the baseline before
+  // advancing and not adopt it in memory when it did not store (the write error is swallowed here).
+  async updateSubsidyCursor(network: number, lastIndexedBlock: number): Promise<boolean> {
+    try {
+      const client = await this.client()
+      await client.index({
+        index: this.index,
+        id: this.subsidyId(network),
+        body: { lastIndexedBlock },
+        refresh: 'wait_for'
+      })
+      return true
+    } catch (error) {
+      DATABASE_LOGGER.error(
+        `Error when writing the subsidy cursor on network ${network}: ${error.message}`
+      )
+      return false
+    }
+  }
+
   async delete(network: number) {
     try {
       const client = await this.client()
@@ -407,12 +459,17 @@ export class ElasticsearchOrderDatabase extends AbstractOrderDatabase {
       from: page.offset,
       size: page.limit
     })
-    return {
-      results: result.hits.hits.map((hit: any) =>
-        normalizeDocumentId(hit._source, hit._id)
-      ),
-      totalResults: totalOf(result.hits.total)
-    }
+    return foundOf(result)
+  }
+
+  // orders of one second: by id, for a stable page
+  async query(conditions: Condition[], page: Page): Promise<Found> {
+    const sort: estypes.Sort = [
+      { timestamp: { order: 'desc' } },
+      { 'orderId.keyword': { order: 'asc', unmapped_type: 'keyword' } }
+    ]
+    const request = { index: this.index, query: esQuery(conditions), sort }
+    return searchPage(await this.client(), request, page)
   }
 
   async create(
@@ -439,10 +496,12 @@ export class ElasticsearchOrderDatabase extends AbstractOrderDatabase {
         did,
         startOrderId
       }
+      // the indexer counts the orders right after a create
       await client.index({
         index: this.index,
         id: orderId,
-        body: document
+        body: document,
+        refresh: true
       })
       return document
     } catch (error) {
@@ -592,6 +651,15 @@ export class ElasticsearchEscrowDatabase extends AbstractEscrowDatabase {
     }
   }
 
+  async query(conditions: Condition[], sort: SortSpec[], page: Page): Promise<Found> {
+    const request = {
+      index: this.index,
+      query: esQuery(conditions),
+      sort: esSort(sort, 'id')
+    }
+    return searchPage(await this.client(), request, page)
+  }
+
   async delete(id: string) {
     try {
       const client = await this.client()
@@ -602,6 +670,209 @@ export class ElasticsearchEscrowDatabase extends AbstractEscrowDatabase {
       return { id }
     } catch (error) {
       const errorMsg = `Error when deleting escrow event ${id}: ` + error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+}
+
+export class ElasticsearchSubsidyEventDatabase extends AbstractSubsidyEventDatabase {
+  private readonly index = elasticSchemas.subsidyEventSchema.index
+
+  private constructor(config: OceanNodeDBConfig) {
+    super(config)
+  }
+
+  static async create(
+    config: OceanNodeDBConfig
+  ): Promise<ElasticsearchSubsidyEventDatabase> {
+    await ensureIndex(config, elasticSchemas.subsidyEventSchema)
+    return new ElasticsearchSubsidyEventDatabase(config)
+  }
+
+  private client(): Promise<Client> {
+    return createElasticsearchClientWithRetry(this.config)
+  }
+
+  async create(event: SubsidyEvent) {
+    try {
+      const client = await this.client()
+      await client.index({
+        index: this.index,
+        id: event.id,
+        body: event
+      })
+      return event
+    } catch (error) {
+      const errorMsg = `Error when creating subsidy event ${event.id}: ` + error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+
+  async retrieve(id: string) {
+    try {
+      const client = await this.client()
+      const result = await client.get({
+        index: this.index,
+        id
+      })
+      return normalizeDocumentId(result._source, result._id)
+    } catch (error) {
+      const errorMsg = `Error when retrieving subsidy event ${id}: ` + error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+
+  async search(filters: Record<string, any>, offset?: number, size?: number) {
+    try {
+      const client = await this.client()
+      const { from, limit } = escrowPage(offset, size)
+      // A page past Elasticsearch's result window (from + size > 10000) makes client.search throw;
+      // that would surface as a 503 ("query failed"). It is a paging limit, not an outage, so
+      // return an empty page instead (mirrors the log store's fetchLogPage guard). SQL stores have
+      // no such window and are left unchanged.
+      if (from + limit > MAX_RESULT_WINDOW) {
+        DATABASE_LOGGER.debug(
+          `Subsidy events page past the ${MAX_RESULT_WINDOW}-row result window (from=${from}, size=${limit}); returning an empty page.`
+        )
+        return []
+      }
+      const query = buildElasticQuery(filters)
+      // Sort by the unique keyword `id` so from/size paging is deterministic across calls
+      // (ES's default _score order ties every doc for a filter-only query). It stabilizes the
+      // order but does not make a multi-page scan immune to concurrent inserts.
+      const searchParams = {
+        index: this.index,
+        body: { query, from, size: limit, sort: [{ id: 'asc' }] }
+      }
+      const result = await client.search(searchParams)
+      return result.hits.hits.map((hit: any) => normalizeDocumentId(hit._source, hit._id))
+    } catch (error) {
+      const errorMsg =
+        `Error when searching subsidy events (filters ${safeStringify(filters, { maxLength: 200 })}): ` +
+        error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+
+  async delete(id: string) {
+    try {
+      const client = await this.client()
+      await client.delete({
+        index: this.index,
+        id
+      })
+      return { id }
+    } catch (error) {
+      const errorMsg = `Error when deleting subsidy event ${id}: ` + error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+}
+
+export class ElasticsearchSubsidyProviderDatabase extends AbstractSubsidyProviderDatabase {
+  private readonly index = elasticSchemas.subsidyProviderSchema.index
+
+  private constructor(config: OceanNodeDBConfig) {
+    super(config)
+  }
+
+  static async create(
+    config: OceanNodeDBConfig
+  ): Promise<ElasticsearchSubsidyProviderDatabase> {
+    await ensureIndex(config, elasticSchemas.subsidyProviderSchema)
+    return new ElasticsearchSubsidyProviderDatabase(config)
+  }
+
+  private client(): Promise<Client> {
+    return createElasticsearchClientWithRetry(this.config)
+  }
+
+  // ES `index` by id creates or overwrites → upsert semantics (the processor merges first).
+  async upsert(providerRow: SubsidyProvider) {
+    try {
+      const client = await this.client()
+      await client.index({
+        index: this.index,
+        id: providerRow.id,
+        body: providerRow
+      })
+      return providerRow
+    } catch (error) {
+      const errorMsg =
+        `Error when upserting subsidy provider ${providerRow.id}: ` + error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+
+  async retrieve(id: string) {
+    try {
+      const client = await this.client()
+      const result = await client.get({
+        index: this.index,
+        id
+      })
+      return normalizeDocumentId(result._source, result._id)
+    } catch (error) {
+      // A 404 is the normal first-sight case: no row yet → null. Any OTHER error (transport /
+      // cluster) must NOT look like "no row": the processor merges onto the retrieved row and
+      // upserts, so a false null here would overwrite the stored characteristics with a reset
+      // row. Throw so the caller (best-effort) skips the upsert and preserves the stored row.
+      if (isStatus(error, 404)) return null
+      DATABASE_LOGGER.error(
+        `Error when retrieving subsidy provider ${id}: ` + error.message
+      )
+      throw error
+    }
+  }
+
+  async search(filters: Record<string, any>, offset?: number, size?: number) {
+    try {
+      const client = await this.client()
+      const { from, limit } = escrowPage(offset, size)
+      // Past Elasticsearch's result window (from + size > 10000) client.search throws; return an
+      // empty page rather than letting it surface as a 503 (a paging limit, not an outage). SQL
+      // stores have no such window and are left unchanged.
+      if (from + limit > MAX_RESULT_WINDOW) {
+        DATABASE_LOGGER.debug(
+          `Subsidy providers page past the ${MAX_RESULT_WINDOW}-row result window (from=${from}, size=${limit}); returning an empty page.`
+        )
+        return []
+      }
+      const query = buildElasticQuery(filters)
+      // Sort by the unique keyword `id` so from/size paging is deterministic across calls
+      // (notably hydrateDiscoveredSubsidyProviders, which pages through every provider). It
+      // stabilizes the order but does not make a multi-page scan immune to concurrent inserts.
+      const searchParams = {
+        index: this.index,
+        body: { query, from, size: limit, sort: [{ id: 'asc' }] }
+      }
+      const result = await client.search(searchParams)
+      return result.hits.hits.map((hit: any) => normalizeDocumentId(hit._source, hit._id))
+    } catch (error) {
+      const errorMsg =
+        `Error when searching subsidy providers (filters ${safeStringify(filters, { maxLength: 200 })}): ` +
+        error.message
+      DATABASE_LOGGER.error(errorMsg)
+      return null
+    }
+  }
+
+  async delete(id: string) {
+    try {
+      const client = await this.client()
+      await client.delete({
+        index: this.index,
+        id
+      })
+      return { id }
+    } catch (error) {
+      const errorMsg = `Error when deleting subsidy provider ${id}: ` + error.message
       DATABASE_LOGGER.error(errorMsg)
       return null
     }
@@ -681,19 +952,27 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
       from: page.offset,
       size: page.limit
     })
-    return {
-      results: result.hits.hits.map((hit: any) =>
-        normalizeDocumentId(hit._source, hit._id)
-      ),
-      totalResults: totalOf(result.hits.total)
+    return foundOf(result)
+  }
+
+  async query(conditions: Condition[], sort: SortSpec[], page: Page): Promise<Found> {
+    const request = {
+      index: this.indices(),
+      ignore_unavailable: true,
+      query: esQuery(conditions, true),
+      sort: esSort(sort, 'id')
     }
+    return searchPage(await this.client(), request, page)
   }
 
   // one terms aggregation for each place of the tags (v4 and v5), added together
   async tags(conditions: Condition[], limit: number): Promise<TagCount[]> {
     const client = await this.client()
     const aggs = Object.fromEntries(
-      DDO_FIELDS.tags.map((field, i) => [`tags${i}`, { terms: { field, size: limit } }])
+      DDO_FIELDS.tags.map((field, i) => [
+        `tags${i}`,
+        { terms: { ...groupValues(field), size: limit } }
+      ])
     )
     const result = await client.search({
       index: this.indices(),
@@ -711,6 +990,52 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
     return [...counts]
       .map(([tag, count]) => ({ tag, count }))
       .sort((a, b) => b.count - a.count || (a.tag < b.tag ? -1 : 1))
+      .slice(0, limit)
+  }
+
+  // one terms aggregation for each place of the field (v4, v5), merged in lower case
+  async groups(
+    paths: string[],
+    conditions: Condition[],
+    limit: number,
+    by: 'assets' | 'orders'
+  ): Promise<Group[]> {
+    const client = await this.client()
+    const orders = { sum: { field: DDO_FIELDS.orders[0] } }
+    // each aggregation keeps the top values of the rank
+    const order =
+      by === 'orders' ? { orders: 'desc' as const } : { _count: 'desc' as const }
+    const aggs = Object.fromEntries(
+      paths.map((path, i) => [
+        `values${i}`,
+        {
+          terms: { ...groupValues(path), size: MAX_RESULT_WINDOW, order },
+          aggs: { orders }
+        }
+      ])
+    )
+    const result = await client.search({
+      index: this.indices(),
+      ignore_unavailable: true,
+      query: esQuery(conditions),
+      size: 0,
+      aggs
+    })
+    // a failed index must not give low counts
+    assertCompleteSearch(result, this.indices())
+    const groups = new Map<string, Group>()
+    for (const agg of Object.values(result.aggregations ?? {}) as any[]) {
+      for (const bucket of agg.buckets ?? []) {
+        const value = String(bucket.key).toLowerCase()
+        const group = groups.get(value) ?? { value, count: 0, orders: 0 }
+        group.count += bucket.doc_count
+        group.orders += bucket.orders?.value ?? 0
+        groups.set(value, group)
+      }
+    }
+    const rank = by === 'orders' ? 'orders' : 'count'
+    return [...groups.values()]
+      .sort((a, b) => b[rank] - a[rank] || (a.value < b.value ? -1 : 1))
       .slice(0, limit)
   }
 
@@ -1251,6 +1576,16 @@ export class ElasticsearchAccessListDatabase extends AbstractAccessListDatabase 
     }
   }
 
+  async query(conditions: Condition[], page: Page): Promise<Found> {
+    const sort: estypes.Sort = [
+      { deploymentBlock: { order: 'desc' } },
+      { chainId: { order: 'asc' } },
+      { contractAddress: { order: 'asc' } }
+    ]
+    const request = { index: this.index, query: esQuery(conditions), sort }
+    return searchPage(await this.client(), request, page)
+  }
+
   async delete(chainId: number, contractAddress: string) {
     const id = this.docId(chainId, contractAddress)
     try {
@@ -1280,4 +1615,29 @@ export function normalizeDocumentId(dbResult: any, _id?: any): any {
     dbResult.id = _id
   }
   return dbResult
+}
+
+function foundOf(result: estypes.SearchResponse): Found {
+  return {
+    results: result.hits.hits.map((hit: any) =>
+      normalizeDocumentId(hit._source, hit._id)
+    ),
+    totalResults: totalOf(result.hits.total)
+  }
+}
+
+// one page and the total of the matches; a partial answer fails, so no total is low
+async function searchPage(
+  client: Client,
+  request: estypes.SearchRequest & { index: estypes.Indices },
+  page: Page
+): Promise<Found> {
+  const result = await client.search({
+    ...request,
+    track_total_hits: true,
+    from: page.offset,
+    size: page.limit
+  })
+  assertCompleteSearch(result, request.index)
+  return foundOf(result)
 }

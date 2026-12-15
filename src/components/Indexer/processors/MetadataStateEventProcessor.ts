@@ -68,6 +68,7 @@ export class MetadataStateEventProcessor extends BaseEventProcessor {
       // But it should update ONLY if the first condition is met.
       // Check https://github.com/oceanprotocol/aquarius/blob/84a560ea972485e46dd3c2cfc3cdb298b65d18fa/aquarius/events/processors.py#L663
       ddoInstance.getDDOData().indexedMetadata.nft = {
+        ...ddoInstance.getDDOData().indexedMetadata.nft,
         state: metadataState
       }
       INDEXER_LOGGER.debug(`Found did ${did} for state updating on network ${chainId}`)

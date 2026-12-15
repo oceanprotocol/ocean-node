@@ -1,6 +1,12 @@
 import lodash from 'lodash'
 import type { OceanNodeDBConfig } from '../../../@types/OceanNode.js'
-import { AbstractOrderDatabase, Found, OrderOwner, Page } from '../BaseDatabase.js'
+import {
+  AbstractOrderDatabase,
+  Condition,
+  Found,
+  OrderOwner,
+  Page
+} from '../BaseDatabase.js'
 import type { SqlClient } from './SqlClient.js'
 import { SqlDocuments } from './SqlDocuments.js'
 import { orNull } from './orNull.js'
@@ -26,6 +32,10 @@ export class SqlOrderDatabase extends AbstractOrderDatabase {
       [{ paths: ['timestamp'], order: 'desc' }],
       page
     )
+  }
+
+  query(conditions: Condition[], page: Page): Promise<Found> {
+    return this.orders.find(conditions, [{ paths: ['timestamp'], order: 'desc' }], page)
   }
 
   create(

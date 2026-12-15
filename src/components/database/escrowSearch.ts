@@ -1,5 +1,9 @@
 import { RangeFilter } from '../../@types/commands.js'
-import { Condition, DEFAULT_PAGE_SIZE } from './BaseDatabase.js'
+import { MAX_ESCROW_CLIENT_SCAN, ESCROW_SCAN_PAGE_SIZE } from '../../utils/constants.js'
+import type { AbstractEscrowDatabase, Found, Page, SortSpec } from './BaseDatabase.js'
+import { Condition, DEFAULT_PAGE_SIZE, QueryError } from './BaseDatabase.js'
+import type { EscrowEventsFilter } from '../../@types/Query.js'
+import { CORE_LOGGER } from '../../utils/logging/common.js'
 
 // Fields stored as native numeric types (ES long).
 // Range filters on these are pushed down to the store's query DSL.
@@ -150,7 +154,7 @@ export function passesClientRanges(
   return true
 }
 
-const MAX_PAGE_SIZE = 250
+export const MAX_PAGE_SIZE = 250
 
 // the page of an escrow search; the size has a limit so that one request cannot read all
 export function escrowPage(
@@ -212,4 +216,112 @@ export function buildElasticQuery(filters: Record<string, any>): Record<string, 
     else emit(field, value)
   }
   return must.length ? { bool: { must } } : { match_all: {} }
+}
+
+// the equality filters as store conditions; the addresses are stored in lower case
+function equalityConditions(filter: EscrowEventsFilter): Condition[] {
+  return escrowConditions({
+    chainId: filter.chainId,
+    eventType: filter.eventType,
+    payer: filter.payer?.toLowerCase(),
+    payee: filter.payee?.toLowerCase(),
+    token: filter.token?.toLowerCase(),
+    provider: filter.provider?.toLowerCase(),
+    contract: filter.contract?.toLowerCase(),
+    jobId: filter.jobId,
+    txHash: filter.txId?.toLowerCase(),
+    reclaimable: filter.reclaimable
+  })
+}
+
+// One page of the escrow events that match the filter, and their number. The uint256
+// ranges (stored as text) run here, on MAX_ESCROW_CLIENT_SCAN store rows at most; when more
+// events match the other filters, a total from part of them would look exact: QueryError.
+export async function searchEscrowEvents(
+  store: AbstractEscrowDatabase,
+  filter: EscrowEventsFilter,
+  sort: SortSpec[],
+  page: Page
+): Promise<Found> {
+  const { nativeRanges, clientRanges } = splitRanges(filter.ranges)
+  const conditions = [...equalityConditions(filter), ...escrowConditions(nativeRanges)]
+  if (Object.keys(clientRanges).length === 0) return store.query(conditions, sort, page)
+  // one row more than the scan: the rows of one statement show that more events match
+  const { results } = await store.query(conditions, sort, {
+    offset: 0,
+    limit: MAX_ESCROW_CLIENT_SCAN + 1
+  })
+  if (results.length > MAX_ESCROW_CLIENT_SCAN) {
+    throw new QueryError(
+      `More than ${MAX_ESCROW_CLIENT_SCAN} escrow events match the other filters, so the ` +
+        `node cannot check the amount range on all of them. Narrow the filter: chainId, ` +
+        `eventType or a block range.`
+    )
+  }
+  const matched = results.filter((record) => passesClientRanges(record, clientRanges))
+  return {
+    results: matched.slice(page.offset, page.offset + page.limit),
+    totalResults: matched.length
+  }
+}
+
+// Range filters on uint256 fields (stored as strings) can't be pushed to the store, so we page
+// through the store-side matches (equality + native ranges) and apply the BigInt range predicate
+// client-side, then slice to the requested offset/size. Bounded by MAX_ESCROW_CLIENT_SCAN so a
+// selective filter can't trigger unbounded deep pagination. Shared by the escrow and subsidy
+// event handlers; `searchFn` is the collection's `search(filters, offset, size)` method and
+// `commandName` only labels the "scan cap reached" warning.
+export async function searchWithClientRanges(
+  searchFn: (
+    filters: Record<string, any>,
+    offset?: number,
+    size?: number
+  ) => Promise<Record<string, any>[] | null>,
+  filters: Record<string, any>,
+  clientRanges: Record<string, RangeFilter>,
+  offset?: number,
+  size?: number,
+  commandName: string = 'getEvents'
+): Promise<Record<string, any>[] | null> {
+  const wantOffset = offset && offset > 0 ? offset : 0
+  const wantSize = size && size > 0 ? size : 100
+  const needed = wantOffset + wantSize
+  const pageSize = ESCROW_SCAN_PAGE_SIZE
+
+  const matched: Record<string, any>[] = []
+  let scanned = 0
+  let from = 0
+  let exhausted = false
+  while (scanned < MAX_ESCROW_CLIENT_SCAN) {
+    const page = await searchFn(filters, from, pageSize)
+    // null = the store query FAILED (both stores return null on error, [] on no match).
+    // Treating it as exhaustion would return the rows gathered so far as a COMPLETE result,
+    // hiding the failure; return null so the caller reports the error instead.
+    if (page === null) return null
+    if (page.length === 0) {
+      exhausted = true
+      break
+    }
+    scanned += page.length
+    for (const record of page) {
+      if (passesClientRanges(record, clientRanges)) matched.push(record)
+    }
+    if (matched.length >= needed) break
+    if (page.length < pageSize) {
+      exhausted = true // store has no more rows for this filter
+      break
+    }
+    from += pageSize
+  }
+  // We stopped at the scan cap (not the store's end) without filling the requested page: the
+  // result is a partial window, not the complete set. Report it instead of returning it as if it
+  // were complete, so the caller can narrow the filter.
+  if (!exhausted && matched.length < needed) {
+    CORE_LOGGER.warn(
+      `${commandName}: client-side range scan reached the ${MAX_ESCROW_CLIENT_SCAN}-row cap ` +
+        `before filling the requested page (offset=${wantOffset}, size=${wantSize}); results ` +
+        `may be incomplete. Narrow the filter (e.g. chainId, eventType or a block range).`
+    )
+  }
+  return matched.slice(wantOffset, wantOffset + wantSize)
 }

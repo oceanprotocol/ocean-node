@@ -6,15 +6,20 @@ import { isDefined, sleep } from '../../utils/util.js'
 import { EVENTS, INDEXER_CRAWLING_EVENTS } from '../../utils/index.js'
 import { INDEXER_LOGGER } from '../../utils/logging/common.js'
 import { errorSummary } from '../../utils/logging/redact.js'
-import { DEVELOPMENT_CHAIN_ID } from '../../utils/address.js'
-import { processBlocks, processChunkLogs } from './processor.js'
+import {
+  DEVELOPMENT_CHAIN_ID,
+  addDiscoveredSubsidyProvider,
+  getSubsidyAddressesForChain
+} from '../../utils/address.js'
+import { processBlocks, processChunkLogs, processSubsidyLogs } from './processor.js'
 import { Blockchain } from '../../utils/blockchain.js'
 import {
   getCrawlingInterval,
   getDeployedContractBlock,
   getNetworkHeight,
   isProviderError,
-  retrieveChunkEvents
+  retrieveChunkEvents,
+  retrieveSubsidyChunkEvents
 } from './utils.js'
 import { OceanNodeConfig } from '../../@types/OceanNode.js'
 import { Database } from '../database/index.js'
@@ -64,6 +69,20 @@ export class ChainIndexer {
   // but stalled, e.g. on a bad RPC, is never advertised. Reset to false at the top of each crawl
   // run, so a chain-indexer restart re-emits and re-advertises.
   private crawlingStarted: boolean = false
+  // Independent sweep cursor for subsidy-provider events, decoupled from the core cursor
+  // (lastIndexedBlock). Each tick the subsidy sweep advances this toward the core cursor; on a
+  // failed subsidy getLogs or a failed subsidy write it is held back so the range is re-swept on a
+  // later tick instead of being skipped — WITHOUT holding core indexing (see sweepSubsidyEvents,
+  // and findings #2/#6). It is DURABLE: persisted after each advance (indexer store, under a
+  // `subsidy-<chainId>` key) and reloaded on the first sweep of a run, so a range the sweep had not
+  // yet covered when the process stopped is resumed rather than skipped — closing the mid-chunk
+  // discovery gap across a restart. In memory it is null until the first sweep loads/anchors it.
+  private subsidyCursor: number | null = null
+  // The resume point this run will use as the subsidy baseline when NO cursor is stored yet, pinned
+  // the first time a baseline is needed. Pinning it means a failed baseline write does not let the
+  // target drift up to the (meanwhile advanced) core cursor on a later tick — which would skip the
+  // un-swept range. null until first needed; reset each run (see loadOrInitSubsidyCursor).
+  private subsidyBaselineTarget: number | null = null
 
   constructor(
     blockchain: Blockchain,
@@ -201,7 +220,59 @@ export class ChainIndexer {
   /**
    * Main indexing loop - runs continuously until stopped
    */
+  // Re-seed the in-memory discovered-subsidy-provider set from the durable `subsidy_providers`
+  // collection before crawling. The discovered set is process-local and forward-only, so without
+  // this a provider learned via discovery in a previous run (and not in config / the address book)
+  // would be dropped on restart until another escrow event names it again. The collection is the
+  // durable record of every provider that has emitted a subsidy event, so hydrating from it keeps
+  // the forward crawl address-filtering for those providers immediately. Best-effort.
+  private async hydrateDiscoveredSubsidyProviders(): Promise<void> {
+    const chainId = this.blockchain.getSupportedChain()
+    try {
+      if (!this.db?.subsidyProviders) return
+      // The store caps a single search page (escrowPage ≤ 250), so a chain with more providers
+      // than one page would be only partially hydrated. Page through until a short/empty page.
+      const pageSize = 250
+      let offset = 0
+      let count = 0
+      for (;;) {
+        // Don't keep working (or populate the registry) once a stop has been requested.
+        if (this.stopSignal) return
+        // Raced against stop like every other loop DB read: a stalled provider search must not
+        // hold up stop() (which busy-waits on isRunning). The stop check after still guards against
+        // a stopped run populating the registry.
+        const rows = await this.raceStop(
+          this.db.subsidyProviders.search({ chainId }, offset, pageSize),
+          'hydrateDiscoveredSubsidyProviders'
+        )
+        if (this.stopSignal) return
+        if (!rows || rows.length === 0) break
+        for (const row of rows) {
+          if (row?.address) {
+            // Pass config so a configured / address-book provider is not stored in (and does not
+            // consume a capped slot of) the discovery-only set during startup hydration.
+            addDiscoveredSubsidyProvider(chainId, String(row.address), this.config)
+            count++
+          }
+        }
+        if (rows.length < pageSize) break
+        offset += pageSize
+      }
+      if (count > 0) {
+        INDEXER_LOGGER.debug(
+          `Chain ${chainId}: hydrated ${count} subsidy provider(s) from subsidy_providers`
+        )
+      }
+    } catch (err) {
+      INDEXER_LOGGER.debug(
+        `Chain ${chainId}: could not hydrate discovered subsidy providers: ${errorSummary(err)}`
+      )
+    }
+  }
+
   private async indexLoop(): Promise<void> {
+    await this.hydrateDiscoveredSubsidyProviders()
+
     let contractDeploymentBlock = getDeployedContractBlock(
       this.blockchain.getSupportedChain()
     )
@@ -254,6 +325,10 @@ export class ChainIndexer {
     let lockProcessing = false
     // Reset per run so a chain-indexer restart re-emits CRAWLING_STARTED and re-advertises.
     this.crawlingStarted = false
+    // Clear the in-memory subsidy cursor and its pinned baseline target; loadOrInitSubsidyCursor
+    // reloads the cursor from the store (or anchors it to the core resume point) — see below.
+    this.subsidyCursor = null
+    this.subsidyBaselineTarget = null
 
     while (!this.stopSignal) {
       if (!lockProcessing) {
@@ -284,6 +359,21 @@ export class ChainIndexer {
             `Indexing network '${this.rpcDetails.network}', Last indexed block: ${lastIndexedBlock}, Start block: ${startBlock}, Network height: ${networkHeight}`
           )
 
+          // Load/establish the subsidy cursor BEFORE the core cursor can advance this tick (first
+          // tick, and retried each tick until it succeeds). This persists a durable baseline ahead
+          // of the core-cursor write, so a crash between that write and the subsidy sweep cannot
+          // leave the restart with no subsidy cursor (which would re-anchor to the advanced core
+          // cursor and skip this chunk's subsidy events). Isolated from core indexing: a failure
+          // just leaves the cursor unset to retry.
+          if (this.subsidyCursor === null) {
+            await this.loadOrInitSubsidyCursor(startBlock)
+          }
+
+          // The block the subsidy sweep may advance to this tick: the newly confirmed core cursor
+          // after a successful chunk, otherwise the current core cursor (startBlock) — so it never
+          // sweeps past confirmed core blocks, and still retries a held range on an idle tick.
+          let subsidyTarget = startBlock
+
           if (networkHeight > startBlock) {
             // Emit one-shot event (once per crawl run) when crawling actually starts
             if (!this.crawlingStarted) {
@@ -311,7 +401,8 @@ export class ChainIndexer {
                   this.blockchain.getSupportedChain(),
                   startBlock,
                   blocksToProcess,
-                  this.config.isEnterprise
+                  this.config.isEnterprise,
+                  this.config
                 ),
                 'retrieveChunkEvents'
               )
@@ -381,8 +472,21 @@ export class ChainIndexer {
               // so we will try to process the same chunk again after some sleep
               await sleep(interval)
             }
+
+            // Only a successful core chunk confirms new blocks the subsidy sweep may advance over.
+            if (!iterationFailed) subsidyTarget = startBlock + blocksToProcess
           } else {
             await sleep(interval)
+          }
+
+          // Independent subsidy sweep — runs EVERY tick, including idle ticks when the chain is
+          // caught up (subsidyTarget === startBlock), so a range held back by an earlier subsidy
+          // getLogs/write failure is retried as soon as the DB/RPC recovers, not only when a fresh
+          // core chunk arrives. Isolated from the core cursor: a subsidy failure holds only the
+          // subsidy cursor, never the core range. A stop surfaces as IndexerStoppedError, handled
+          // by the outer catch below.
+          if (!this.stopSignal) {
+            await this.sweepSubsidyEvents(signer, provider, subsidyTarget)
           }
 
           // Process reindex queue. NOT raced: it writes to the DB and emits queue-pop events, so it
@@ -434,6 +538,177 @@ export class ChainIndexer {
     INDEXER_LOGGER.debug(
       `Exiting indexer loop for chain ${this.blockchain.getSupportedChain()}`
     )
+  }
+
+  /**
+   * Load the durable subsidy cursor, or establish a baseline when none is stored — called BEFORE the
+   * core cursor can advance this tick, so a crash between the core-cursor write and the first subsidy
+   * write cannot leave the restart with no subsidy cursor (which would re-anchor to the advanced core
+   * cursor and skip an un-swept range). A stored value behind the resume point is resumed from (that
+   * range is re-swept idempotently rather than skipped); otherwise we anchor to the resume point. When
+   * nothing is stored, the baseline (the resume point) is PERSISTED first and adopted in memory ONLY if
+   * the write persisted — so a swallowed write failure is retried next tick instead of masking an
+   * unpersisted cursor. The baseline target (subsidyBaselineTarget) is PINNED on the first call this
+   * run, before the read, and every retry uses it rather than the live core cursor — so neither a
+   * failed read nor a failed write, followed by core advancing, can drift the baseline forward and
+   * skip the earlier range. The read is raced against stop(); a genuine read failure leaves the
+   * cursor unset to retry. The baseline is the resume point, so an upgraded node does not re-sweep
+   * pre-upgrade history. (Residual, by design: if the baseline is NEVER persisted for an entire run AND
+   * the process restarts, the pin is lost and the next run re-pins to the then-current resume point.
+   * This needs at least one successful write to the same store the core cursor uses — for SQL the very
+   * same `indexer` table — so when core writes are succeeding this is effectively unreachable; blocking
+   * core on a subsidy write instead would break the required core/subsidy isolation.)
+   */
+  private async loadOrInitSubsidyCursor(coreStartBlock: number): Promise<void> {
+    const chainId = this.blockchain.getSupportedChain()
+    // Pin the baseline target the FIRST time this run reaches here — BEFORE the read. Doing it ahead
+    // of the read means even a failed read (which returns early, below) still captures the earliest
+    // resume point, so a later tick cannot drift the baseline up to the meanwhile-advanced core
+    // cursor and skip the earlier range. It is only consumed when nothing is stored; a successful
+    // read of a stored cursor takes the resume branch and ignores it.
+    if (this.subsidyBaselineTarget === null) {
+      this.subsidyBaselineTarget = coreStartBlock
+    }
+    let persisted: number | null
+    try {
+      persisted = await this.raceStop(
+        this.db.indexer.retrieveSubsidyCursor(chainId),
+        'retrieveSubsidyCursor'
+      )
+    } catch (error) {
+      if (error instanceof IndexerStoppedError) throw error
+      INDEXER_LOGGER.throttled(
+        `indexer-subsidy-cursor-read-${chainId}`,
+        LOG_LEVELS_STR.LEVEL_WARN,
+        `Chain ${chainId}: could not read the subsidy cursor (${errorSummary(error)}); ` +
+          `leaving it unset, will retry (core indexing unaffected).`
+      )
+      return
+    }
+    if (persisted !== null) {
+      this.subsidyCursor = persisted < coreStartBlock ? persisted : coreStartBlock
+      return
+    }
+    // Nothing stored: persist the pinned baseline (captured above, before the read) and adopt it in
+    // memory only if the write succeeded. A failed write leaves the cursor unset to retry next tick,
+    // from this SAME pinned block — never the meanwhile-advanced core cursor.
+    const target = this.subsidyBaselineTarget
+    const stored = await this.db.indexer.updateSubsidyCursor(chainId, target)
+    if (stored) {
+      this.subsidyCursor = target
+    } else {
+      INDEXER_LOGGER.throttled(
+        `indexer-subsidy-cursor-init-${chainId}`,
+        LOG_LEVELS_STR.LEVEL_WARN,
+        `Chain ${chainId}: could not persist the initial subsidy baseline (${target}); ` +
+          `leaving it unset, will retry from that same block (core indexing unaffected).`
+      )
+    }
+  }
+
+  /**
+   * Sweep subsidy-provider events over the blocks the core crawl has already confirmed, advancing
+   * an INDEPENDENT subsidy cursor. Decoupled from the core cursor on purpose: a failed subsidy
+   * getLogs (#2) or a failed subsidy write (#6) holds only `subsidyCursor` and is re-swept on a
+   * later tick, instead of being skipped — and NEVER holds the shared core cursor (which would
+   * stall indexing of every other event type). create() is idempotent on `txHash-logIndex`, so a
+   * re-sweep of a partially-processed range does not duplicate events.
+   *
+   * Advances at most one core chunk per tick. In steady state that keeps the subsidy cursor in
+   * lockstep with the core cursor; after an outage the subsidy cursor lags and catches up once the
+   * failing condition clears. A data/RPC failure just leaves the cursor unadvanced (logged); the
+   * only throw is IndexerStoppedError when stop() interrupts a raced read, which the caller's loop
+   * handler turns into a clean break.
+   */
+  private async sweepSubsidyEvents(
+    signer: Signer,
+    provider: FallbackProvider,
+    coreCursor: number
+  ): Promise<void> {
+    const chainId = this.blockchain.getSupportedChain()
+    // The cursor is loaded/established by loadOrInitSubsidyCursor BEFORE the core cursor advances
+    // this tick. If that has not succeeded yet (DB read/write still failing), skip this tick: the
+    // loop retries loadOrInit next tick. Core indexing is unaffected either way.
+    if (this.subsidyCursor === null) return
+    // Core did not advance, or the subsidy cursor has already caught up — nothing to do.
+    if (this.subsidyCursor >= coreCursor) return
+    // No providers known on this chain → keep the cursor in lockstep so a provider added later is
+    // swept from that point on (its pre-registration events are covered by discovery backfill),
+    // and we never try a getLogs with an empty address set.
+    if (getSubsidyAddressesForChain(chainId, this.config).length === 0) {
+      this.subsidyCursor = coreCursor
+      await this.db.indexer.updateSubsidyCursor(chainId, coreCursor)
+      return
+    }
+
+    const from = this.subsidyCursor + 1
+    const span = Math.min(this.rpcDetails.chunkSize || 1, coreCursor - this.subsidyCursor)
+    const toBlock = this.subsidyCursor + span
+
+    let logs: Log[]
+    try {
+      logs = await this.raceStop(
+        retrieveSubsidyChunkEvents(
+          provider,
+          chainId,
+          this.subsidyCursor,
+          span,
+          this.config
+        ),
+        'retrieveSubsidyChunkEvents'
+      )
+    } catch (error) {
+      if (error instanceof IndexerStoppedError || this.stopSignal) return
+      // getLogs failed (#2): hold the cursor and retry the range on a later tick. The address set
+      // may exceed an RPC's filter/body limit, or the RPC may be flaky — either way core indexing
+      // is unaffected (separate cursor).
+      INDEXER_LOGGER.throttled(
+        `indexer-subsidy-getlogs-${chainId}`,
+        LOG_LEVELS_STR.LEVEL_WARN,
+        `Chain ${chainId}: subsidy getLogs ${from}-${toBlock} failed (${errorSummary(error)}); ` +
+          `subsidy cursor held at ${this.subsidyCursor}, will retry (core indexing unaffected). ` +
+          `The subsidy provider address set may be too large for the RPC's filter limit.`
+      )
+      return
+    }
+
+    try {
+      // processSubsidyLogs returns false ONLY when a subsidy write failed (a skip is silent); a
+      // provider/RPC error is rethrown and caught below. Either way we do NOT advance the cursor,
+      // so the range is re-swept (idempotently) on a later tick.
+      const allWritten = await processSubsidyLogs(
+        logs,
+        signer,
+        provider,
+        chainId,
+        this.config
+      )
+      if (!allWritten) {
+        INDEXER_LOGGER.throttled(
+          `indexer-subsidy-write-${chainId}`,
+          LOG_LEVELS_STR.LEVEL_WARN,
+          `Chain ${chainId}: a subsidy event write failed in ${from}-${toBlock}; subsidy cursor ` +
+            `held at ${this.subsidyCursor}, will re-sweep (core indexing unaffected).`
+        )
+        return
+      }
+    } catch (error) {
+      // A provider error (or anything unexpected) mid-processing: hold the cursor and retry.
+      INDEXER_LOGGER.throttled(
+        `indexer-subsidy-process-${chainId}`,
+        LOG_LEVELS_STR.LEVEL_WARN,
+        `Chain ${chainId}: subsidy processing ${from}-${toBlock} failed (${errorSummary(error)}); ` +
+          `subsidy cursor held at ${this.subsidyCursor}, will retry (core indexing unaffected).`
+      )
+      return
+    }
+
+    // Whole span fetched and written (or idempotently skipped): advance the subsidy cursor and
+    // persist it, so a restart resumes here instead of re-anchoring to the core cursor and skipping
+    // this range. updateSubsidyCursor never throws (a persist failure just means the next run may
+    // re-sweep from the last persisted point — safe, since writes are idempotent).
+    this.subsidyCursor = toBlock
+    await this.db.indexer.updateSubsidyCursor(chainId, toBlock)
   }
 
   /**
@@ -560,6 +835,24 @@ export class ChainIndexer {
       }
       return false
     }
+
+    // Re-anchor the subsidy sweep to the reset point too, so it re-sweeps the re-crawled range
+    // (idempotently) rather than staying ahead of the rewound core cursor. Persist the rewind so a
+    // crash right after the reindex does not reload a stale cursor that is ahead of the reset core
+    // cursor (which would skip the re-crawled range). Clear the in-memory value so the next sweep
+    // re-anchors from this point.
+    await this.db.indexer.updateSubsidyCursor(
+      this.blockchain.getSupportedChain(),
+      targetBlock
+    )
+    this.subsidyCursor = null
+    // Also drop this run's PINNED baseline target so the next loadOrInitSubsidyCursor re-pins it to
+    // the rewound resume point (the reset core cursor), not the run's original (higher) pin. This
+    // matters only when nothing is stored (the baseline branch) — e.g. if the updateSubsidyCursor
+    // above did not persist: without the reset, a stale pin ahead of the rewound cursor could skip
+    // the re-crawled range. A normal forward tick never touches the pin, so forward progress keeps
+    // its pin; only a reindex rewind lowers it.
+    this.subsidyBaselineTarget = null
 
     // Success — including when zero assets were deleted (res === 0).
     return true

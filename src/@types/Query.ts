@@ -1,0 +1,79 @@
+import type { RangeFilter } from './commands.js'
+
+// The filters of POST /api/query/{item}, one for each item. See "Query items" in
+// docs/database.md.
+
+// assets: the 6.0.0 asset filters and the order and price filters
+export interface AssetsFilter {
+  chainIds?: number[]
+  versions?: string[]
+  ids?: string[]
+  excludeIds?: string[]
+  excludeNftAddresses?: string[]
+  owners?: string[]
+  anyOf?: { ids?: string[]; owners?: string[]; datatokenAddresses?: string[] }[]
+  types?: ('dataset' | 'algorithm')[]
+  serviceTypes?: ('access' | 'compute')[]
+  datatokenAddresses?: string[]
+  tags?: string[]
+  text?: string
+  nftStates?: number[]
+  includeUnlisted?: boolean
+  includePurgatory?: boolean
+  priceTypes?: string[]
+  excludePriceTypes?: string[]
+  // ISO date
+  createdAfter?: string
+  serviceEndpoints?: string[]
+  dataspace?: string
+  trustedAlgorithm?: { did: string; serviceId: string }
+  trustedAlgorithmPublisher?: string
+  indexedOnly?: boolean
+  ordersMin?: number
+  priceMin?: number
+  priceMax?: number
+}
+
+// tags: the top tags of the market
+export type TagsFilter = Pick<AssetsFilter, 'chainIds' | 'owners' | 'types' | 'ordersMin'>
+
+// owners: the publishers with most sales
+export type OwnersFilter = Pick<AssetsFilter, 'chainIds' | 'types' | 'ordersMin'>
+
+// stats: the totals of the market footer and of a profile
+export type StatsFilter = Pick<AssetsFilter, 'chainIds' | 'owners' | 'types'>
+
+// orders: it names an account or an asset (consumer, payer, dids or datatokenAddresses)
+export interface OrdersFilter {
+  consumer?: string
+  payer?: string
+  dids?: string[]
+  datatokenAddresses?: string[]
+  nftAddresses?: string[]
+  types?: ('startOrder' | 'reuseOrder')[]
+  // Unix seconds
+  after?: number
+}
+
+// escrowEvents: the filters of getEscrowEvents, the ranges in one object
+export interface EscrowEventsFilter {
+  chainId?: number
+  eventType?: string
+  payer?: string
+  payee?: string
+  token?: string
+  provider?: string
+  contract?: string
+  jobId?: string
+  txId?: string
+  reclaimable?: boolean
+  ranges?: Record<string, RangeFilter>
+}
+
+// accessLists: the access list contracts
+export interface AccessListsFilter {
+  // the lists that hold this wallet
+  wallet?: string
+  chainIds?: number[]
+  contractAddresses?: string[]
+}

@@ -16,6 +16,7 @@ export * from './NewAccessListEventProcessor.js'
 export * from './AddressAddedEventProcessor.js'
 export * from './AddressRemovedEventProcessor.js'
 export * from './EscrowEventProcessor.js'
+export * from './SubsidyEventProcessor.js'
 export * from './BaseProcessor.js'
 
 export type ProcessorConstructor = new (

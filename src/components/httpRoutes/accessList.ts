@@ -10,6 +10,7 @@ import { streamToString } from '../../utils/util.js'
 
 export const accessListRoutes = express.Router()
 
+// deprecated; kept as in 6.0.0: POST /api/query/accessLists replaces both routes
 accessListRoutes.get(
   '/api/services/accesslists',
   async (req: Request, res: Response): Promise<void> => {
