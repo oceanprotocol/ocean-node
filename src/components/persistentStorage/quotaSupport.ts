@@ -2,6 +2,7 @@ import fsp from 'fs/promises'
 import type { FileHandle } from 'fs/promises'
 import path from 'path'
 import { execFile } from 'node:child_process'
+import { constants as OS_CONSTANTS } from 'node:os'
 import { randomUUID } from 'crypto'
 import { CORE_LOGGER } from '../../utils/logging/common.js'
 
@@ -331,8 +332,19 @@ export async function applyProjectQuota(
     // leaving pre-existing files outside the project and writes to them uncounted. On a freshly
     // created (empty) bucket `-R` is a cheap no-op. Skipped when the root is already tagged (the
     // one-time walk already ran and new files inherit the id).
+    //
+    // The project id and the project-inherit flag (+P) MUST be applied in two steps: +P is a
+    // DIRECTORY-ONLY attribute, and `chattr +P` on a regular file errors ("Operation not
+    // supported"). A combined `chattr -R -p <id> +P` therefore exits non-zero on any bucket that
+    // already holds a regular file (a bucket populated before quotas were enabled), failing the
+    // apply and quarantining the bucket forever. So: (1) set the project id on EVERY inode in the
+    // subtree (valid on files and dirs), then (2) set +P only on DIRECTORIES, found with `find`.
+    // New files created afterwards inherit the id from their +P-tagged parent dir. On a freshly
+    // created empty bucket step (2) still tags the single root dir. argv only (no shell); `find`'s
+    // own -exec runs chattr directly, so bucket ids / paths cannot inject commands.
     if (!alreadyTagged) {
-      await run('chattr', ['-R', '-p', String(projectId), '+P', absolute])
+      await run('chattr', ['-R', '-p', String(projectId), absolute])
+      await run('find', [absolute, '-type', 'd', '-exec', 'chattr', '+P', '{}', '+'])
     }
     // setquota -P <projid> <blockSoft> <blockHard> <inodeSoft> <inodeHard> <filesystem>
     // block units are 1K blocks. The inode hard limit (derived from the block limit) caps the
@@ -380,7 +392,20 @@ async function probeQuotaEnforced(dir: string, limitBytes: number): Promise<bool
     // The entire over-limit write was accepted ⇒ the limit is not enforced.
     return false
   } catch (e: any) {
-    if (e?.code === 'EDQUOT' || e?.code === 'ENOSPC') return true
+    // The over-limit write was rejected ⇒ enforcement is on. EDQUOT is the signal, but libuv/Node
+    // does NOT map errno 122 (EDQUOT on Linux) to a named code: on ext4 the rejected write surfaces
+    // with e.errno === -122 and e.code 'UNKNOWN' ("Unknown system error -122"), NOT 'EDQUOT'. Match
+    // the numeric errno too, otherwise the probe misreads real enforcement as "not enforced" and a
+    // node configured to require quotas refuses to start. ENOSPC (a genuinely full host disk during
+    // the probe) likewise counts as "write stopped".
+    if (
+      e?.code === 'EDQUOT' ||
+      e?.code === 'ENOSPC' ||
+      e?.errno === -OS_CONSTANTS.errno.EDQUOT ||
+      e?.errno === -OS_CONSTANTS.errno.ENOSPC
+    ) {
+      return true
+    }
     throw e
   } finally {
     await handle?.close().catch(() => {})

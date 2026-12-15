@@ -391,8 +391,12 @@ export abstract class PersistentStorageFactory {
     return this.buckets.updateBucketLabel(bucketId, owner, label)
   }
 
-  isAllowed(consumerAddress: string, accessLists: AccessList[]): Promise<boolean> {
-    return checkAddressOnAccessList(consumerAddress, accessLists, this.node)
+  isAllowed(
+    consumerAddress: string,
+    accessLists: AccessList[],
+    throwOnError = false
+  ): Promise<boolean> {
+    return checkAddressOnAccessList(consumerAddress, accessLists, this.node, throwOnError)
   }
 
   /** Whether bucket access lists are honoured (off by default). When off, only the bucket owner can use a bucket. */
@@ -414,7 +418,12 @@ export abstract class PersistentStorageFactory {
   public async assertConsumerAllowedForBucket(
     consumerAddress: string,
     bucketId: string,
-    mode: BucketMountMode = 'ro'
+    mode: BucketMountMode = 'ro',
+    // When true, a transient on-chain ACL lookup failure propagates (as a non-AccessDenied error)
+    // rather than being collapsed into access-denied. The running-time bucket re-check (C10) passes
+    // true so an RPC blip does not look like a revocation and stop a healthy workload; admission
+    // callers keep the default false (fail-closed: deny on error).
+    throwOnError = false
   ): Promise<void> {
     const bucket = await this.getBucket(bucketId)
     if (!bucket) {
@@ -430,7 +439,7 @@ export abstract class PersistentStorageFactory {
     const writeLists = parseBucketAccessListsJson(bucket.writeAccessListJson ?? '[]')
     if (mode === 'rw') {
       // write access only — a read-only member cannot write/mount rw
-      if (!(await this.isAllowed(consumerAddress, writeLists))) {
+      if (!(await this.isAllowed(consumerAddress, writeLists, throwOnError))) {
         throw new PersistentStorageAccessDeniedError(
           'You are not allowed to write to this bucket'
         )
@@ -439,8 +448,8 @@ export abstract class PersistentStorageFactory {
     }
     // read access: a member of EITHER list may read (write implies read)
     if (
-      (await this.isAllowed(consumerAddress, readLists)) ||
-      (await this.isAllowed(consumerAddress, writeLists))
+      (await this.isAllowed(consumerAddress, readLists, throwOnError)) ||
+      (await this.isAllowed(consumerAddress, writeLists, throwOnError))
     ) {
       return
     }

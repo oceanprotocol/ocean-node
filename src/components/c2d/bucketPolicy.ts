@@ -81,7 +81,11 @@ export async function bucketPolicyStopReason(
     aclThrottle.set(id, now)
     for (const m of mounts) {
       try {
-        await ps.assertConsumerAllowedForBucket(owner, m.bucketId, m.mode)
+        // throwOnError=true: a transient RPC/lookup failure must surface as a NON-AccessDenied
+        // error, not be collapsed into access-denied — otherwise an RPC blip would look like a
+        // revocation and stop a healthy service. Only a definite on-chain denial throws
+        // PersistentStorageAccessDeniedError and stops the workload.
+        await ps.assertConsumerAllowedForBucket(owner, m.bucketId, m.mode, true)
       } catch (e) {
         if (e instanceof PersistentStorageAccessDeniedError) {
           return `access to bucket ${m.bucketId} (${m.mode}) was revoked for ${owner}`
