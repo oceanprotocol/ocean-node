@@ -98,6 +98,31 @@ describe('Indexer relay: METADATA_UNADVERTISE emission', () => {
   let unadvertised: string[]
   let listener: (did: string) => void
 
+  // These assertions count emits on the shared module-level INDEXER_* emitters, so any relay
+  // handler leaked by an earlier suite (e.g. an OceanIndexer constructed and only
+  // stopAllChainIndexers()'d, not stop()'d) would double-fire and break the counts. Snapshot the
+  // crawling emitter's listeners, run each test on a clean slate, and restore them afterwards so
+  // this suite is hermetic regardless of test order.
+  let savedCrawlingListeners: Array<{
+    event: string | symbol
+    handler: (...a: any[]) => void
+  }>
+  before(() => {
+    savedCrawlingListeners = []
+    for (const event of INDEXER_CRAWLING_EVENT_EMITTER.eventNames()) {
+      for (const handler of INDEXER_CRAWLING_EVENT_EMITTER.rawListeners(event)) {
+        savedCrawlingListeners.push({ event, handler: handler as (...a: any[]) => void })
+      }
+    }
+    INDEXER_CRAWLING_EVENT_EMITTER.removeAllListeners()
+  })
+  after(() => {
+    INDEXER_CRAWLING_EVENT_EMITTER.removeAllListeners()
+    for (const { event, handler } of savedCrawlingListeners) {
+      INDEXER_CRAWLING_EVENT_EMITTER.on(event, handler)
+    }
+  })
+
   beforeEach(() => {
     indexer = Object.create(OceanIndexer.prototype)
     indexer.crawlingEventHandlers = []
