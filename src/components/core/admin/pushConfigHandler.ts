@@ -8,17 +8,14 @@ import {
 } from '../../httpRoutes/validateCommands.js'
 import { CORE_LOGGER } from '../../../utils/logging/common.js'
 import { ReadableString } from '../../P2P/handleProtocolCommands.js'
-import {
-  getConfiguration,
-  getConfigFilePath,
-  hasUnresolvedPersistentStorageSecret,
-  redactPersistentStorageSecrets,
-  restorePersistentStorageSecrets
-} from '../../../utils/config/index.js'
+import { getConfiguration, getConfigFilePath } from '../../../utils/config/index.js'
 import { OceanNodeConfigSchema } from '../../../utils/config/schemas.js'
 import {
   assertNoOverlappingServiceHostPortRanges,
-  buildEffectiveConfigFromBase
+  buildEffectiveConfigFromBase,
+  configContainsRedactedPlaceholder,
+  redactConfigSecrets,
+  restoreRedactedConfigValues
 } from '../../../utils/config/builder.js'
 import {
   buildVolumePluginDaemonsFromConfig,
@@ -47,7 +44,13 @@ export class PushConfigHandler extends AdminCommandHandler {
     // Pre-validate the config fields using Zod schema
     try {
       const currentConfig = this.getOceanNode().getConfig()
-      const mergedConfig = { ...currentConfig, ...command.config }
+      // The dashboard fetches a config (secrets redacted, credentialed URLs stripped), edits a
+      // few fields and pushes the whole thing back. Restore every still-redacted field from the
+      // running config before validating, so the Zod check sees the real values rather than the
+      // placeholder literals the client could not fill in. handle() does the same against the
+      // on-disk file before it merges and saves.
+      const restoredConfig = restoreRedactedConfigValues(command.config, currentConfig)
+      const mergedConfig = { ...currentConfig, ...restoredConfig }
 
       const parsedConfig = OceanNodeConfigSchema.parse(mergedConfig)
 
@@ -103,29 +106,32 @@ export class PushConfigHandler extends AdminCommandHandler {
       const configContent = await fs.promises.readFile(configPath, 'utf-8')
       const currentConfig = JSON.parse(configContent)
 
-      const mergedConfig = { ...currentConfig, ...task.config }
-      mergedConfig.isEnterprise = this.getOceanNode().getConfig().isEnterprise
-      // a client that echoed an older pushConfig/fetchConfig response back may push the masked S3
-      // credential placeholders; restore the real values from the on-disk config so the write does
-      // not clobber them (explicitly changed credentials are not the placeholder and pass through).
-      restorePersistentStorageSecrets(mergedConfig, currentConfig)
-      // If a placeholder could not be restored (no stored credential to restore from, e.g. S3 set
-      // only via the PERSISTENT_STORAGE env var), refuse the push rather than persist the mask as a
-      // credential — which would break S3 auth on the next restart.
-      if (hasUnresolvedPersistentStorageSecret(mergedConfig)) {
-        return new Promise<P2PCommandResponse>((resolve) => {
-          resolve({
-            status: {
-              httpStatus: 400,
-              error:
-                'persistentStorage S3 credentials are redacted placeholders and could not be ' +
-                'restored from the current config; resend the real accessKeyId/secretAccessKey, ' +
-                'or omit persistentStorage from the pushed config'
-            },
-            stream: null
-          })
-        })
+      // Restore every field the client pushed back still in its redacted form (placeholder
+      // secrets, credential-stripped URLs) from the real on-disk config, so the fetch -> push
+      // round-trip keeps the live secrets instead of blanking them. A genuinely changed value is
+      // left as pushed. This is done against the file (not the in-memory config) because that is
+      // the exact source fetchConfig redacted.
+      const restoredPush = restoreRedactedConfigValues(task.config, currentConfig)
+
+      // Safety net: after restoring, no placeholder should remain. One that survives maps to no
+      // real value (an unknown path, or a literal the client invented) - refuse rather than write
+      // the public placeholder over a secret.
+      if (configContainsRedactedPlaceholder(restoredPush)) {
+        return buildInvalidParametersResponse(
+          buildInvalidRequestMessage(
+            'Config still contains redacted placeholder values after restoring known secrets; ' +
+              'replace them with the real values or omit those keys before pushing.'
+          )
+        )
       }
+
+      // restoreRedactedConfigValues + configContainsRedactedPlaceholder above already restore the
+      // masked S3 persistentStorage credentials (accessKeyId/secretAccessKey) from the on-disk
+      // config and reject any placeholder that could not be mapped to a real value (e.g. S3 set
+      // only via the PERSISTENT_STORAGE env var), so no persistentStorage-specific restore is
+      // needed here.
+      const mergedConfig = { ...currentConfig, ...restoredPush }
+      mergedConfig.isEnterprise = this.getOceanNode().getConfig().isEnterprise
       // a client that echoed an older pushConfig response back may have saved `over` - a
       // copy of the raw private key - into the file; this write drops it
       delete mergedConfig.over
@@ -232,10 +238,10 @@ export class PushConfigHandler extends AdminCommandHandler {
 
       await this.getOceanNode().addC2DEngines()
 
-      const responseConfig = structuredClone(newConfig)
-      responseConfig.keys.privateKey = '[*** HIDDEN CONTENT ***]'
-      // Never echo persistent-storage S3 credentials back (parity with privateKey).
-      redactPersistentStorageSecrets(responseConfig)
+      // Redact ALL secrets from the echoed-back config, not just privateKey. The reloaded
+      // config carries env-sourced secrets too (jwtSecret, DB credentials, S3 persistent-storage
+      // accessKeyId/secretAccessKey), so a one-field denylist would leak them in the response.
+      const responseConfig = redactConfigSecrets(newConfig)
       CORE_LOGGER.info(`Admin pushed config: saved to ${configPath} and reloaded`)
       CORE_LOGGER.debug(`Pushed config keys: ${Object.keys(task.config).join(', ')}`)
 
