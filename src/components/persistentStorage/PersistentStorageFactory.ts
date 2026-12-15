@@ -80,6 +80,16 @@ export abstract class PersistentStorageFactory {
     }
   }
 
+  /**
+   * Eagerly initialize and validate the backend (e.g. verify S3 credentials + bucket reachability).
+   * Called when the backend is (re)loaded so a bad configuration surfaces immediately instead of on
+   * the first bucket operation. Backends that need no async setup (localfs validates in its
+   * constructor) keep this no-op default; S3 overrides it with a HeadBucket probe.
+   */
+  public init(): Promise<void> {
+    return Promise.resolve()
+  }
+
   public abstract createNewBucket(
     accessList: AccessList[],
     owner: string,

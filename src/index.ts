@@ -8,6 +8,10 @@ import { KeyManager } from './components/KeyManager/index.js'
 import { BlockchainRegistry } from './components/BlockchainRegistry/index.js'
 import { httpRoutes } from './components/httpRoutes/index.js'
 import { getConfiguration, computeCodebaseHash } from './utils/index.js'
+import {
+  checkVolumePluginForConfig,
+  dockerDaemonEndpoint
+} from './components/persistentStorage/volumePlugin.js'
 
 import {
   enableFileLoggingFallback,
@@ -155,6 +159,7 @@ OCEAN_NODE_LOGGER.info(`Codebase hash: ${config.codeHash}`)
 if (!config) {
   process.exit(1)
 }
+
 let node: OceanP2P = null
 let indexer = null
 const dbconn: Database | null = await initDatabaseWithRetry(
@@ -214,6 +219,34 @@ await oceanNode.addC2DEngines()
 // Attach the compute observable-gauge callbacks. No-ops cleanly when C2D is disabled
 // (getC2DEngines() is undefined) or when telemetry is unconfigured.
 registerComputeGauges(oceanNode.getC2DEngines())
+
+// Startup gate: S3 persistent storage mounts buckets into compute via a Docker volume plugin
+// (Phase 3). Check it on every built Docker engine's own live client, so each daemon (unix socket
+// OR TCP/TLS) that could mount a bucket is verified with the exact client it mounts through. If the
+// plugin is missing/disabled or a daemon is unreachable, refuse to start rather than run a backend
+// that cannot mount. (With no Docker engines it falls back to a one-off socket probe.)
+if (config.persistentStorage?.enabled && config.persistentStorage.type === 's3') {
+  const dockerDaemons = (oceanNode.getC2DEngines()?.getAllEngines() ?? [])
+    .map((engine: any, i: number) => {
+      if (!engine?.docker) return null
+      // Label the daemon by the endpoint its client actually uses (TCP host:port when configured,
+      // since that overwrites a socket client; else the socket path) so a multi-daemon failure
+      // names the daemon the operator must fix, not just an index.
+      const endpoint =
+        dockerDaemonEndpoint(engine.getC2DConfig?.()?.connection) || `#${i}`
+      return { docker: engine.docker, label: `docker engine ${endpoint}` }
+    })
+    .filter((d: any): d is { docker: any; label: string } => d !== null)
+  try {
+    await checkVolumePluginForConfig(config, dockerDaemons)
+  } catch (e) {
+    OCEAN_NODE_LOGGER.error(
+      `S3 persistent storage cannot be enabled: ${e instanceof Error ? e.message : String(e)}`
+    )
+    await flushLogs()
+    process.exit(1)
+  }
+}
 
 function removeExtraSlashes(req: any, res: any, next: any) {
   req.url = req.url.replace(/\/{2,}/g, '/')
