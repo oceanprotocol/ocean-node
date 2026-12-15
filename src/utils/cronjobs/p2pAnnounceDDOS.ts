@@ -78,8 +78,17 @@ export async function p2pAnnounceDDOS(node: OceanNode) {
                   advertised++
                 }
               } else {
-                await p2pNode.cancelAdvertiseString(ddo.id)
-                cancelled++
+                try {
+                  await p2pNode.cancelAdvertiseString(ddo.id)
+                  cancelled++
+                } catch (e) {
+                  // This walk runs once at startup, never on an interval, so a dropped cancel
+                  // here would leave the stale provider record with nothing to retry it. Hand it
+                  // to the P2P flush queue so the 60s tick retries the local delete (issue #1658
+                  // S2), then rethrow to the per-DDO catch below - failures stay isolated per DDO.
+                  p2pNode.queueCancelRetry(ddo.id)
+                  throw e
+                }
               }
             } catch (e) {
               // timeouts are normal in a sparse DHT: only other failures count towards the summary

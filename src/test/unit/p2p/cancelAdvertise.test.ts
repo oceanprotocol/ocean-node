@@ -93,6 +93,32 @@ describe('OceanP2P.cancelAdvertiseString', () => {
   })
 })
 
+describe('OceanP2P.advertiseString supersedes a stale pending cancel', () => {
+  afterEach(() => sinon.restore())
+
+  // A successful provide is the latest expressed intent, so it must drop any earlier withdrawal
+  // still queued in _pendingCancel - otherwise a later flush would cancel the record we just
+  // wrote (chain-stop cancel fails -> queued -> admin restarts the chain -> this re-advertise
+  // succeeds -> stale retry deletes it). Symmetric to cancelAdvertiseString dropping _pendingAdvertise.
+  it('drops the content from _pendingCancel, keeping others', async () => {
+    const node = p2pWith({ provide: sinon.stub().resolves() })
+    node._pendingCancel = ['did:op:abc', 'did:op:keep']
+    const result = await node.advertiseString('did:op:abc')
+    expect(result).to.equal(true)
+    expect(node._pendingCancel).to.deep.equal(['did:op:keep'])
+  })
+
+  it('does not touch _pendingCancel when it could not provide (no peers)', async () => {
+    const node = p2pWith({ provide: sinon.stub().resolves() })
+    node._libp2p.services.dht.routingTable.size = 0
+    node._libp2p.getConnections = (): any[] => []
+    node._pendingCancel = ['did:op:abc']
+    const result = await node.advertiseString('did:op:abc')
+    expect(result).to.equal(false)
+    expect(node._pendingCancel).to.deep.equal(['did:op:abc'])
+  })
+})
+
 describe('Indexer relay: METADATA_UNADVERTISE emission', () => {
   let indexer: any
   let unadvertised: string[]

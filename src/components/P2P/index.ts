@@ -2146,6 +2146,15 @@ export class OceanP2P extends EventEmitter {
       }
       return false
     }
+    // This provide is the latest expressed intent for `did`, so it supersedes any earlier
+    // withdrawal still waiting in the cancel-retry queue (issue #1658). Without this, a failed
+    // chain-stop cancel left in `_pendingCancel` would be retried by a later flush and delete
+    // the record we just wrote (e.g. stop fails -> queued -> admin restarts the chain -> this
+    // re-advertise succeeds -> stale retry cancels it). Symmetric to `cancelAdvertiseString`
+    // dropping `content` from `_pendingAdvertise`.
+    if (this._pendingCancel?.length) {
+      this._pendingCancel = this._pendingCancel.filter((c) => c !== did)
+    }
     return true
   }
 
@@ -2373,7 +2382,16 @@ export class OceanP2P extends EventEmitter {
               if (isDiscoverableState(ddo.indexedMetadata?.nft?.state)) {
                 await this.advertiseString(ddo.id)
               } else {
-                await this.cancelAdvertiseString(ddo.id)
+                try {
+                  await this.cancelAdvertiseString(ddo.id)
+                } catch (e) {
+                  // This caller ignores the return value, so a dropped cancel would leak the
+                  // provider record with nothing to retry it. Hand it to the flush queue so the
+                  // 60s tick retries the local delete (issue #1658 S2), then rethrow to the
+                  // per-DDO catch below for logging - failures stay isolated per DDO.
+                  this.queueCancelRetry(ddo.id)
+                  throw e
+                }
               }
               // populate hash table
               this.cacheDDO(ddo)
