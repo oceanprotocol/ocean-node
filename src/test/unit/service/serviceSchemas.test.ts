@@ -577,6 +577,25 @@ describe('C2DEnvironmentConfigSchema features', () => {
         .success
     ).to.equal(false)
   })
+  it('serviceCache omitted → absent from parsed features (runtime treats as enabled)', () => {
+    const parsed: any = C2DEnvironmentConfigSchema.parse(base)
+    expect(parsed.features).to.not.have.property('serviceCache')
+  })
+  it('serviceCache:false → preserved so the operator opt-out reaches runtime', () => {
+    const parsed: any = C2DEnvironmentConfigSchema.parse({
+      ...base,
+      features: { serviceCache: false }
+    })
+    expect(parsed.features.serviceCache).to.equal(false)
+    expect(parsed.features).to.include({ computeJobs: true, services: true })
+  })
+  it('serviceCache:true → parses and is preserved', () => {
+    const parsed: any = C2DEnvironmentConfigSchema.parse({
+      ...base,
+      features: { serviceCache: true }
+    })
+    expect(parsed.features.serviceCache).to.equal(true)
+  })
 })
 
 describe('buildTimeoutSeconds schema field', () => {

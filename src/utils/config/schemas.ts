@@ -521,7 +521,10 @@ export const EnvironmentResourceRefSchema = z
 const ComputeEnvFeaturesSchema = z
   .object({
     computeJobs: z.boolean().optional().default(true),
-    services: z.boolean().optional().default(true)
+    services: z.boolean().optional().default(true),
+    // Per-service persistent cache volume (SERVICE_CACHE_PATH). Enabled unless explicitly
+    // set to false; left undefined, the runtime treats it as enabled.
+    serviceCache: z.boolean().optional()
   })
   .strict() // reject unknown feature keys (catches typos like "computejobs")
 

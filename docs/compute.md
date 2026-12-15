@@ -520,6 +520,32 @@ These fields go in each environment's `resources` array (lightweight refs to the
 
 ---
 
+## Environment features
+
+Each environment can carry an optional `features` object of per-environment capability flags.
+All default to enabled — set a flag to `false` to turn its capability off for that
+environment. They are advertised to clients through `GET_COMPUTE_ENVIRONMENTS`.
+
+| Flag | Default | Effect when `false` |
+|---|---|---|
+| `computeJobs` | `true` | `COMPUTE_START` / `FREE_COMPUTE_START` are rejected for this environment. |
+| `services` | `true` | `SERVICE_START` is rejected and the environment is hidden from service matching. |
+| `serviceCache` | `true` | The persistent per-service cache volume at `/tmp/cache_bucket` is **not** mounted for services on this environment. See [services.md](services.md#persistent-cache-tmpcache_bucket). |
+
+```json
+"environments": [
+  {
+    "id": "no-cache-env",
+    "features": { "serviceCache": false }
+  }
+]
+```
+
+> `secureTls` also appears under `features` in `GET_COMPUTE_ENVIRONMENTS`, but it is set by
+> the node at runtime (whether Caddy holds a cert for `nodeHost`), not in config.
+
+---
+
 ## Resource constraints
 
 A **constraint** ties one resource's requested amount to another's. Constraints are declared
@@ -757,6 +783,40 @@ Tracking rules:
   block allocation.
 
 Running on-demand **services** occupy the same pool and are counted in the same accounting.
+
+---
+
+## Disk enforcement: hard cap vs. sampling monitor
+
+How the rented `disk` is enforced depends on the host filesystem, decided automatically per
+Docker daemon at startup. Full setup and verification live in
+[diskQuota.md](diskQuota.md); in brief:
+
+- **Hard cap (when host project quotas are available).** Both of a job/service's writable areas
+  are capped at the FULL rented `disk` each by a real filesystem quota — the container **root**
+  via `HostConfig.StorageOpt` and the **data volume** (`/data` for jobs, `/tmp/cache_bucket` for
+  services) via the local volume driver's `size` option — and the `du`/`df` sampling monitor is
+  turned **off** for that job. Because each area is capped at the full amount, a job can use up
+  to **~2× its rented `disk`** across both; there is no combined accounting and **pricing is
+  unchanged**. Overflow surfaces as an in-container `ENOSPC` (xfs) / `EDQUOT` (ext4): the write
+  fails and the workload keeps running (and may crash on its own) — there is **no**
+  `DiskQuotaExceeded` stop in this mode. An image that declares an extra `VOLUME` outside the
+  capped set is auto-excluded from hard-cap (the monitor is kept, so nothing is left uncapped).
+- **Sampling monitor (fallback, historical).** When quotas are not available the node measures
+  usage periodically and stops a job that exceeds `disk` with `DiskQuotaExceeded`. No host
+  setup required.
+
+The node confirms real enforcement with a **probe** (a small write under a tiny cap must
+succeed, then a write past it must be blocked with ENOSPC/EDQUOT) rather than trusting that a
+size option was accepted — so a daemon that accepts but ignores the option is correctly treated
+as unsupported and keeps the monitor (fail-safe). It is re-probed periodically, so a change in
+the **host's** capability (project quotas gained or lost) is reflected without a restart. The
+resolved mode is logged (`[disk] … hard-cap ENABLED/DISABLED …`).
+
+Operators can force monitor-only mode with `DISK_HARD_CAP=false` (see [env.md](env.md)). That
+variable is read from the process environment at startup, so changing it requires restarting the
+node — the periodic re-probe reacts to host capability changes, not to an edited env var. To
+enable host quotas so hard-cap activates, follow [diskQuota.md](diskQuota.md).
 
 ---
 
