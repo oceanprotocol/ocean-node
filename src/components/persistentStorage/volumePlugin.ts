@@ -12,6 +12,13 @@ import { CORE_LOGGER } from '../../utils/logging/common.js'
  */
 export const DEFAULT_VOLUME_PLUGIN = 'rclone'
 
+/**
+ * Transport (socket) timeout for the temporary probe clients that gate a PROPOSED config's daemons.
+ * Matches assertVolumePluginAvailable's default listPlugins deadline so a stalled daemon's request
+ * is cancelled rather than left pending (the Promise.race deadline alone cannot cancel it).
+ */
+const VOLUME_PLUGIN_PROBE_TIMEOUT_MS = 15000
+
 /** The install image + command we point operators at when the plugin is missing. */
 const VOLUME_PLUGIN_INSTALL_HINT =
   'docker plugin install rclone/docker-volume-rclone:amd64 --alias rclone ' +
@@ -176,15 +183,22 @@ export function buildVolumePluginDaemonsFromConfig(
   for (const env of dockerComputeEnvironments ?? []) {
     if (!env) continue
     let docker: DockerLikePluginClient | undefined
+    // Finite socket timeout so a daemon that accepts the connection but never responds does not
+    // leave listPlugins() requests/sockets pending: assertVolumePluginAvailable's withTimeout race
+    // rejects but cannot cancel the underlying request, and the admin pushConfig caller keeps the
+    // node running — so without this, repeated rejected pushes would retain pending requests. The
+    // transport timeout lets docker-modem destroy the stalled socket, cancelling the request.
     if (env.protocol && env.host && env.port) {
       docker = new Dockerode({
         protocol: env.protocol as 'https' | 'http' | 'ssh',
         host: env.host,
-        port: env.port
+        port: env.port,
+        timeout: VOLUME_PLUGIN_PROBE_TIMEOUT_MS
       }) as unknown as DockerLikePluginClient
     } else if (env.socketPath) {
       docker = new Dockerode({
-        socketPath: env.socketPath
+        socketPath: env.socketPath,
+        timeout: VOLUME_PLUGIN_PROBE_TIMEOUT_MS
       }) as unknown as DockerLikePluginClient
     }
     if (!docker) continue
