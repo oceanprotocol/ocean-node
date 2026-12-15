@@ -2030,6 +2030,17 @@ export class OceanP2P extends EventEmitter {
       const cancelList = [...this._pendingCancel]
       P2P_LOGGER.debug(`Retrying ${cancelList.length} failed cancel(s)`)
       for (const content of cancelList) {
+        // Re-check against the live queue, not the snapshot (issue #1658). Membership in
+        // _pendingCancel is the authoritative latest intent: a successful advertiseString removes
+        // content from it (a newer advertisement supersedes this stale withdrawal), and
+        // queueCancelRetry re-adds it (a newer withdrawal). Because this loop awaits each entry,
+        // an advertise can land while we process an earlier one and remove a later entry from
+        // _pendingCancel - but that entry is still in `cancelList`. Honouring only the snapshot
+        // would then delete the record that fresh advertise just wrote. Skip anything no longer
+        // in the live queue, exactly as the advertise flush above re-checks _pendingAdvertise.
+        if (!this._pendingCancel.includes(content)) {
+          continue
+        }
         try {
           await this.cancelAdvertiseString(content)
           this._pendingCancel = this._pendingCancel.filter((c) => c !== content)

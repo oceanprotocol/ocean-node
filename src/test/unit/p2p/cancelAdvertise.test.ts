@@ -117,6 +117,29 @@ describe('OceanP2P.advertiseString supersedes a stale pending cancel', () => {
     expect(result).to.equal(false)
     expect(node._pendingCancel).to.deep.equal(['did:op:abc'])
   })
+
+  // The flush iterates a snapshot (cancelList) but awaits each cancel. If a concurrent advertise
+  // lands while an earlier entry is cancelling and removes a LATER entry from the live
+  // _pendingCancel, the loop must honour the live queue, not the stale snapshot, or it deletes the
+  // record that fresh advertise just wrote. (The interleaving CodeRabbit flagged on PR #1685.)
+  it('_flushAdvertiseQueue skips a snapshot entry an advertise superseded mid-flush', async () => {
+    const node: any = Object.create(OceanP2P.prototype)
+    node._pendingAdvertise = []
+    node._pendingCancel = ['did:op:a', 'did:op:b']
+    const cancelAdvertiseString = sinon.stub().callsFake((content: string) => {
+      if (content === 'did:op:a') {
+        // a concurrent advertiseString for did:op:b completes while we await did:op:a's cancel:
+        // it supersedes b's withdrawal and drops it from the live queue (per the advertiseString fix)
+        node._pendingCancel = node._pendingCancel.filter((c: string) => c !== 'did:op:b')
+      }
+      return Promise.resolve()
+    })
+    node.cancelAdvertiseString = cancelAdvertiseString
+    await node._flushAdvertiseQueue()
+    // did:op:b must NOT be cancelled from the stale snapshot
+    expect(cancelAdvertiseString.calledOnceWithExactly('did:op:a')).to.equal(true)
+    expect(node._pendingCancel).to.deep.equal([])
+  })
 })
 
 describe('Indexer relay: METADATA_UNADVERTISE emission', () => {
