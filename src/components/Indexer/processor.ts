@@ -21,9 +21,11 @@ import {
   AddressAddedEventProcessor,
   AddressRemovedEventProcessor,
   EscrowEventProcessor,
+  SubsidyEventProcessor,
   ProcessorConstructor
 } from './processors/index.js'
 import { findEventByKey } from './utils.js'
+import { getSubsidyAddressesForChain } from '../../utils/address.js'
 import ERC721Template from '@oceanprotocol/contracts/artifacts/contracts/templates/ERC721Template.sol/ERC721Template.json' with { type: 'json' }
 import AccessListContract from '@oceanprotocol/contracts/artifacts/contracts/accesslists/AccessList.sol/AccessList.json' with { type: 'json' }
 import { OceanNodeConfig } from '../../@types/OceanNode.js'
@@ -53,7 +55,11 @@ export const EVENT_PROCESSOR_MAP: Record<string, ProcessorConstructor> = {
   [EVENTS.ESCROW_WITHDRAW]: EscrowEventProcessor,
   [EVENTS.ESCROW_SUBSIDIZED]: EscrowEventProcessor,
   [EVENTS.ESCROW_LOCK_SPONSORED]: EscrowEventProcessor,
-  [EVENTS.ESCROW_SPONSOR_REFUNDED]: EscrowEventProcessor
+  [EVENTS.ESCROW_SPONSOR_REFUNDED]: EscrowEventProcessor,
+  // Single logical type for ALL subsidy-provider events. It is reached by the address
+  // short-circuit in processChunkLogs (dispatch-by-address), NOT by a topic0 lookup — no
+  // subsidy topic0 is registered in EVENT_HASHES. One processor handles every subsidy event.
+  [EVENTS.SUBSIDY]: SubsidyEventProcessor
 }
 
 const processorInstances = new Map<string, BaseEventProcessor>()
@@ -96,7 +102,41 @@ export const processChunkLogs = async (
     const checkMetadataValidated =
       allowedValidators.length > 0 ||
       (allowedValidatorsList && Object.keys(allowedValidatorsList).length > 0)
+
+    // Subsidy-provider addresses this node knows on this chain (config + address book +
+    // discovered), lower-cased, resolved once per chunk. Used for the address-first dispatch
+    // below; empty when the node indexes no subsidy providers here (then the short-circuit is
+    // a no-op and nothing changes).
+    const subsidyAddressSet = new Set(getSubsidyAddressesForChain(chainId, config))
+
     for (const log of logs) {
+      // SUBSIDY ROUTING (address-first, NOT topic0): a log emitted by a known subsidy-provider
+      // contract is owned by the SubsidyEventProcessor regardless of its event name. This is
+      // intentional — subsidy events may share a signature (and thus topics[0]) with escrow
+      // events (e.g. `Withdraw(address,address,uint256)`, emitted by BOTH the Escrow and the
+      // subsidy providers); routing by the emitting address instead of topics[0] means those
+      // collisions are harmless and we never fan one log out to two processors. Subsidy
+      // addresses are disjoint from Escrow/datatoken/NFT addresses, so this short-circuit can
+      // never steal a non-subsidy log. It runs BEFORE findEventByKey so a colliding topic0 is
+      // never resolved to the escrow mapping for a subsidy-emitted log.
+      if (
+        subsidyAddressSet.size > 0 &&
+        subsidyAddressSet.has(log.address.toLowerCase())
+      ) {
+        INDEXER_LOGGER.debug(
+          `-- ${EVENTS.SUBSIDY} -- (address-routed) triggered for ${log.transactionHash}`
+        )
+        const subsidyProcessor = getEventProcessor(EVENTS.SUBSIDY, chainId, config)
+        storeEvents[EVENTS.SUBSIDY] = await subsidyProcessor.processEvent(
+          log,
+          chainId,
+          signer,
+          provider,
+          EVENTS.SUBSIDY
+        )
+        continue // do NOT fall through to the topic0 dispatch
+      }
+
       const event = findEventByKey(log.topics[0])
 
       if (event && Object.values(EVENTS).includes(event.type)) {
@@ -210,6 +250,36 @@ export const processChunkLogs = async (
   }
 
   return {}
+}
+
+/**
+ * Process a batch of subsidy-provider logs (already address-filtered to known providers) through
+ * the SubsidyEventProcessor. Returns false if a subsidy WRITE failed (processEvent returns false
+ * only in that case; a skip returns null), so the caller — the ChainIndexer subsidy sweep — can
+ * hold its cursor and re-sweep the range (idempotently) instead of advancing past a lost event.
+ * A provider/RPC error is rethrown by processEvent and propagates here, which the caller also
+ * treats as "do not advance". Driven by ChainIndexer's independent subsidy cursor, so a failure
+ * here never touches the core cursor.
+ */
+export const processSubsidyLogs = async (
+  logs: readonly ethers.Log[],
+  signer: Signer,
+  provider: FallbackProvider,
+  chainId: number,
+  config: OceanNodeConfig
+): Promise<boolean> => {
+  const processor = getEventProcessor(EVENTS.SUBSIDY, chainId, config)
+  for (const log of logs) {
+    const outcome = await processor.processEvent(
+      log,
+      chainId,
+      signer,
+      provider,
+      EVENTS.SUBSIDY
+    )
+    if (outcome === false) return false
+  }
+  return true
 }
 
 export const processBlocks = async (

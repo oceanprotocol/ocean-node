@@ -16,6 +16,7 @@ import type { DdoStateKey } from '../database/BaseDatabase.js'
 export const ddoRoutes = express.Router()
 
 // the query of the node: { type, filter, sort, page, size }
+// deprecated; kept as in 6.0.0: POST /api/query/{item} replaces it
 ddoRoutes.post(QUERY_API_PATH, async (req, res) => {
   try {
     if (!req.body) {

@@ -9,7 +9,8 @@ import {
   getFilesObjectFromConfidentialEVM,
   isConfidentialChainDDO,
   isDataTokenTemplate4,
-  isERC20Template4Active
+  isERC20Template4Active,
+  validateFilesStructure
 } from '../../../utils/asset.js'
 import { Storage } from '../../storage/index.js'
 import { isPolicyServerConfigured } from '../../../utils/index.js'
@@ -27,7 +28,7 @@ import {
 import { sanitizeServiceFiles } from '../../../utils/util.js'
 import { OrdableAssetResponse } from '../../../@types/Asset.js'
 import { PolicyServer } from '../../policyServer/index.js'
-import { Asset, Credentials, DDO, DDOManager, Service } from '@oceanprotocol/ddo-js'
+import { Asset, Credentials, DDOManager, Service } from '@oceanprotocol/ddo-js'
 export const FILE_ENCRYPTION_ALGORITHM = 'aes-256-cbc'
 
 export function isOrderingAllowedForAsset(asset: Asset): OrdableAssetResponse {
@@ -162,21 +163,6 @@ export async function handleDownloadUrlCommand(
       status: { httpStatus: 501, error: 'Unknown error: ' + err.message }
     }
   }
-}
-
-export function validateFilesStructure(
-  ddo: DDO,
-  service: Service,
-  decriptedFileObject: any
-): boolean {
-  if (
-    decriptedFileObject.nftAddress?.toLowerCase() !== ddo.nftAddress?.toLowerCase() ||
-    decriptedFileObject.datatokenAddress?.toLowerCase() !==
-      service.datatokenAddress?.toLowerCase()
-  ) {
-    return false
-  }
-  return true
 }
 
 export class DownloadHandler extends CommandHandler {

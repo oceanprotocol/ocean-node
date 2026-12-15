@@ -349,7 +349,7 @@ export const PersistentStorageConfigSchema = z
         })
         return
       }
-      const required = ['endpoint', 'objectKey', 'accessKeyId', 'secretAccessKey']
+      const required = ['endpoint', 'bucket', 'accessKeyId', 'secretAccessKey']
       for (const key of required) {
         if (
           typeof (data.options as any)[key] !== 'string' ||
@@ -361,6 +361,35 @@ export const PersistentStorageConfigSchema = z
             path: ['options', key]
           })
         }
+      }
+      // objectKey is an optional key prefix; when present it must be a string.
+      const { objectKey } = data.options as any
+      if (objectKey !== undefined && typeof objectKey !== 'string') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'persistentStorage.options.objectKey must be a string when provided',
+          path: ['options', 'objectKey']
+        })
+      }
+      // volumePlugin is the optional Docker volume plugin name (Phase 3 mounting); a string.
+      const { volumePlugin } = data.options as any
+      if (volumePlugin !== undefined && typeof volumePlugin !== 'string') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'persistentStorage.options.volumePlugin must be a string when provided',
+          path: ['options', 'volumePlugin']
+        })
+      }
+      // vfsCacheMaxSize is the optional fallback cap for the compute-mount VFS cache; a string.
+      const { vfsCacheMaxSize } = data.options as any
+      if (vfsCacheMaxSize !== undefined && typeof vfsCacheMaxSize !== 'string') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'persistentStorage.options.vfsCacheMaxSize must be a string when provided',
+          path: ['options', 'vfsCacheMaxSize']
+        })
       }
     }
   })
@@ -550,7 +579,10 @@ export const EnvironmentResourceRefSchema = z
 const ComputeEnvFeaturesSchema = z
   .object({
     computeJobs: z.boolean().optional().default(true),
-    services: z.boolean().optional().default(true)
+    services: z.boolean().optional().default(true),
+    // Per-service persistent cache volume (SERVICE_CACHE_PATH). Enabled unless explicitly
+    // set to false; left undefined, the runtime treats it as enabled.
+    serviceCache: z.boolean().optional()
   })
   .strict() // reject unknown feature keys (catches typos like "computejobs")
 

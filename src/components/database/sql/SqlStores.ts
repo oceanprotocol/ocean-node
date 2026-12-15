@@ -13,6 +13,8 @@ import { SqlAccessListDatabase } from './SqlAccessList.js'
 import { SqlDdoDatabase } from './SqlDdo.js'
 import { SqlDdoStateDatabase } from './SqlDdoState.js'
 import { SqlEscrowDatabase } from './SqlEscrow.js'
+import { SqlSubsidyEventDatabase } from './SqlSubsidyEvents.js'
+import { SqlSubsidyProviderDatabase } from './SqlSubsidyProviders.js'
 import { SqlIndexerDatabase } from './SqlIndexer.js'
 import { SqlLogDatabase } from './SqlLog.js'
 import { SqlOrderDatabase } from './SqlOrder.js'
@@ -64,7 +66,9 @@ export async function buildSqlIndexStores(
     order: await ready(new SqlOrderDatabase(config, db)),
     ddoState: await ready(new SqlDdoStateDatabase(config, db)),
     accessList: await ready(new SqlAccessListDatabase(config, db)),
-    escrow: await ready(new SqlEscrowDatabase(config, db))
+    escrow: await ready(new SqlEscrowDatabase(config, db)),
+    subsidyEvents: await ready(new SqlSubsidyEventDatabase(config, db)),
+    subsidyProviders: await ready(new SqlSubsidyProviderDatabase(config, db))
   }
 }
 

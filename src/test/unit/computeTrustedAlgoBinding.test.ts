@@ -502,7 +502,8 @@ describe('Start handlers bind the DDO container end-to-end (handler-level regres
         getMinLockTime: sinon.stub().returns(1),
         cancelExpiredLock: sinon.stub().resolves(undefined)
       },
-      startComputeJob: sinon.stub().resolves({ jobId: 'job-xyz' })
+      // startComputeJob returns ComputeJob[] (an empty array means "no job created")
+      startComputeJob: sinon.stub().resolves([{ jobId: 'job-xyz' }])
     }
     const node: any = {
       isInMaintenance: () => false,
@@ -529,6 +530,9 @@ describe('Start handlers bind the DDO container end-to-end (handler-level regres
     sinon.stub(handler, 'checkPersistentStorageAcl').resolves(null)
     sinon.stub(handler, 'validateOutputs').resolves(null)
     sinon.stub(handler, 'validateAssets').resolves(null)
+    // checkAlgorithmResolvable would 400 on the intentionally undecryptable test algorithm
+    // (makeNodeAndEngine disables decrypt); stub it to null so this suite can focus on the bind.
+    sinon.stub(handler, 'checkAlgorithmResolvable').resolves(null)
     // bindAndChecksumAlgorithm is intentionally NOT stubbed - it performs the bind.
   }
 
@@ -586,6 +590,30 @@ describe('Start handlers bind the DDO container end-to-end (handler-level regres
     assertBoundContainer(engine)
   })
 
+  it('PaidComputeStartHandler rejects an unresolvable algorithm BEFORE locking funds', async () => {
+    const { node, engine } = makeNodeAndEngine()
+    const handler: any = new PaidComputeStartHandler(node)
+    const env: any = {
+      id: 'enginehash-env0',
+      maxJobDuration: 3600,
+      consumerAddress: '0xenv',
+      access: undefined
+    }
+    stubCommonHandlerSteps(handler, env)
+    sinon.stub(handler, 'enforceAlgoChecksums').returns(null)
+    // Exercise the REAL guard: makeNodeAndEngine disables decrypt, so the documentId-based
+    // algorithm cannot be resolved/bound and the job must be rejected before any escrow lock.
+    ;(handler.checkAlgorithmResolvable as sinon.SinonStub).restore()
+
+    const task = attackTask({ payment: { chainId: 8996, token: '0xtoken' } })
+    const response = await handler.handle(task)
+
+    expect(response.status.httpStatus).to.equal(400)
+    // crucially, no funds were locked and no job was started
+    expect(engine.escrow.createLock.called).to.equal(false)
+    expect(engine.startComputeJob.called).to.equal(false)
+  })
+
   it('FreeComputeStartHandler runs the DDO container, not the client meta.container', async () => {
     const { node, engine } = makeNodeAndEngine()
     const handler: any = new FreeComputeStartHandler(node)
@@ -641,6 +669,33 @@ describe('Start handlers bind the DDO container end-to-end (handler-level regres
 
     expect(response.status.httpStatus).to.equal(400)
     expect(response.status.error).to.contain('is not a valid algorithm asset')
+    expect(engine.startComputeJob.called).to.equal(false)
+  })
+
+  // Escrow lock-leak regression: output validation must happen BEFORE escrow.createLock, so an
+  // invalid output short-circuits with no lock stranded on-chain (and no job started).
+  it('PaidComputeStartHandler validates outputs before locking escrow (no stranded lock)', async () => {
+    const { node, engine } = makeNodeAndEngine()
+    const handler: any = new PaidComputeStartHandler(node)
+    const env: any = {
+      id: 'enginehash-env0',
+      maxJobDuration: 3600,
+      consumerAddress: '0xenv',
+      access: undefined
+    }
+    stubCommonHandlerSteps(handler, env)
+    sinon.stub(handler, 'enforceAlgoChecksums').returns(null)
+    // an invalid output must short-circuit before any lock is created
+    ;(handler.validateOutputs as sinon.SinonStub).resolves({
+      status: { httpStatus: 400, error: 'Invalid output' }
+    })
+
+    const task = attackTask({ payment: { chainId: 8996, token: '0xtoken' } })
+    const response = await handler.handle(task)
+
+    expect(response.status.httpStatus).to.equal(400)
+    expect(response.status.error).to.contain('Invalid output')
+    expect(engine.escrow.createLock.called).to.equal(false)
     expect(engine.startComputeJob.called).to.equal(false)
   })
 })

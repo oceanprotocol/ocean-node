@@ -1,6 +1,12 @@
 import type { EscrowEvent } from '../../../@types/Escrow.js'
 import type { OceanNodeDBConfig } from '../../../@types/OceanNode.js'
-import { AbstractEscrowDatabase } from '../BaseDatabase.js'
+import {
+  AbstractEscrowDatabase,
+  Condition,
+  Found,
+  Page,
+  SortSpec
+} from '../BaseDatabase.js'
 import { escrowConditions, escrowPage } from '../escrowSearch.js'
 import type { SqlClient } from './SqlClient.js'
 import { SqlDocuments } from './SqlDocuments.js'
@@ -40,6 +46,10 @@ export class SqlEscrowDatabase extends AbstractEscrowDatabase {
       })
       return results
     })
+  }
+
+  query(conditions: Condition[], sort: SortSpec[], page: Page): Promise<Found> {
+    return this.events.find(conditions, sort, page)
   }
 
   delete(id: string) {

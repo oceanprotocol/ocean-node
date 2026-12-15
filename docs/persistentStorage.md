@@ -8,6 +8,8 @@ This document describes Ocean Node **Persistent Storage** at a high level: what 
 
 Persistent Storage is a simple bucket + file store intended for **long-lived artifacts** that Ocean Node needs to keep across requests and across restarts, and to reference later (e.g. as file objects for compute).
 
+> **Not the same as a service's `/tmp/cache_bucket`.** A Service-on-Demand container also gets a persistent cache volume mounted at `/tmp/cache_bucket` (see [services.md](services.md#persistent-cache-tmpcache_bucket)). That cache is **node-local**, scoped to the service reservation, **ephemeral** (deleted when the reservation expires), and has **no separate billing** — it counts only against the service's rented `disk`. Persistent Storage buckets, in contrast, are addressable artifacts with their own lifecycle and access control. The two are unrelated despite the similar name.
+
 Key primitives:
 
 - **Bucket**: a logical container for files.
@@ -27,7 +29,7 @@ Key primitives:
 - **Persistent storage backends (storage layer)**: `src/components/persistentStorage/*`
   - `PersistentStorageFactory`: shared functionality (bucket registry, access list checks).
   - `PersistentStorageLocalFS`: local filesystem backend.
-  - `PersistentStorageS3`: stub for future S3-compatible backend.
+  - `PersistentStorageS3`: S3-compatible object-store backend (AWS S3, Ceph RGW, MinIO, …) — file-store operations implemented; see [S3 backend](#s3-backend) for the current scope.
 
 - **HTTP routes (HTTP interface)**: `src/components/httpRoutes/persistentStorage.ts`
   - Exposes REST-ish endpoints under `/api/services/persistentStorage/...` that call the same handlers.
@@ -51,7 +53,9 @@ Persistent Storage uses two stores:
 2. **Backend data**
 
 - `localfs`: writes file bytes to the configured folder under `buckets/<bucketId>/<fileName>`.
-- `s3`: not implemented yet.
+- `s3`: stores file bytes in one real S3 bucket (`options.bucket`); each logical `bucketId` is a
+  key prefix, so an object's key is `<objectKey>/buckets/<bucketId>/<fileName>` (`objectKey` is an
+  optional prefix, trimmed of surrounding slashes). Bucket metadata still lives in the registry.
 
 ---
 
@@ -121,13 +125,13 @@ Access checks happen at two levels:
 ### Supported today
 
 - **Create bucket**
-  - Creates a bucket id (UUID), persists it in the `buckets` index with `owner` and `accessListJson`, and creates a local directory (localfs). The node applies its configured [per-bucket disk quota](#per-bucket-disk-quotas) automatically.
+  - Creates a bucket id (UUID), persists it in the `buckets` index with `owner` and `accessListJson`. On localfs it also creates a local directory and the node applies its configured [per-bucket disk quota](#per-bucket-disk-quotas) automatically; on s3 no object is created (the key prefix is implicit) but S3 reachability is verified first.
 
 - **Update bucket**
   - Owner-gated change of a bucket's `label`.
 
 - **Mount whole buckets into compute/services**
-  - Declare `buckets: [{ bucketId, mode }]` on compute/service start — see [Mounting whole buckets](#mounting-whole-buckets-into-compute-jobs-and-services).
+  - Declare `buckets: [{ bucketId, mode }]` on compute/service start — see [Mounting whole buckets](#mounting-whole-buckets-into-compute-jobs-and-services). Supported on the localfs backend; not on s3.
 
 - **List buckets (by owner)**
   - Returns buckets from the registry filtered by `owner` (mandatory arg).
@@ -153,10 +157,74 @@ Access checks happen at two levels:
   - Returns fileObject format for c2d use
   - Enforces bucket ACL.
 
-### Not implemented yet
+### S3 backend
 
-- **S3 backend**
-  - `PersistentStorageS3` exists as a placeholder and currently throws “not implemented”.
+The `s3` backend implements the full file-store surface above (create bucket, list buckets, upload,
+list files, download incl. byte-range, delete, getFileObject, checksum/info) against any
+S3-compatible endpoint (AWS S3, Ceph RGW, MinIO). It behaves identically to localfs at the handler
+level — same ACL, same UUID `bucketId` and `fileName` validation (no path separators), same bucket
+registry. The S3 client is SSRF-guarded: the operator-supplied `endpoint` is validated against
+`ALLOWED_PRIVATE_URL_RANGES` at startup and every connection is resolved through a validating
+`dns.lookup`. A private/loopback endpoint (e.g. MinIO on `localhost`) must be listed in
+`ALLOWED_PRIVATE_URL_RANGES`.
+
+### S3 + compute mounting (Phase 3)
+
+The `s3` backend **can** be mounted into C2D compute jobs and on-demand services, via a Docker
+**volume plugin** (default driver name `rclone`). A managed v2 plugin performs the FUSE
+mount in its own privileged plugin container and Docker bind-mounts the result into the job
+container, so the untrusted job container does **not** need `CAP_SYS_ADMIN`.
+
+- **Input buckets** are mounted **read-only** at `/data/persistentStorage/<bucketId>/` (the requested
+  file resolves at `/data/persistentStorage/<bucketId>/<fileName>`, same path as the localfs backend).
+- **Output buckets** are mounted **read-write** at `/data/outputs`.
+- The node creates one Docker volume per job/service per bucket (driven by the plugin + rclone S3
+  options derived from the backend config), and removes it on job/service cleanup.
+- **VFS cache mode:** mounts use rclone `vfs-cache-mode: minimal`, so read-only and write-only files
+  are streamed straight to/from S3 with no local cache. A write-only output therefore uploads as it
+  is written and an over-quota write is rejected **live** by the object store (see the note below).
+  Only a file opened **read+write** falls back to an on-disk cache in the plugin container; because
+  that cache is not counted against the C2D disk quota, the node caps it per job/service with
+  `vfs-cache-max-size`, sized from the job's **disk reservation** (falling back to
+  `options.vfsCacheMaxSize` when there is no reservation, e.g. a service with no disk resource). A
+  write-only output that is not written strictly sequentially (needs seek — e.g. SQLite/HDF5) is the
+  case that opens read+write and thus uses that bounded cache.
+- **Startup requirement:** when the `s3` backend is enabled, the node **requires** the configured
+  volume plugin to be installed and enabled on the Docker daemon. If it is missing/disabled (or the
+  Docker socket is unreachable), the node **refuses to start with S3 persistent storage enabled**.
+  Install it with, e.g.:
+  ```
+  docker plugin install rclone/docker-volume-rclone:amd64 --alias rclone \
+    --grant-all-permissions args="-v --allow-other"
+  ```
+  The plugin name is configurable via `options.volumePlugin`. Detection is an **exact** match of the
+  configured name against an installed plugin, tolerating only the arch `:tag` suffix that
+  `docker plugin ls` appends (so the documented `--alias rclone` install, shown as `rclone:latest`,
+  satisfies the default `rclone`). An install **without** `--alias` (shown as
+  `rclone/docker-volume-rclone:…`) does **not** satisfy the default `rclone` — Docker resolves the
+  exact driver name, not a repository-path segment — so set `volumePlugin` to the exact installed
+  name (as `docker plugin ls` shows it) in that case.
+
+> **Size enforcement is the object store's job, and may be eventual.** A plugin live-mount is a FUSE
+> view of the remote, not a fixed-size filesystem. With `vfs-cache-mode: minimal` a write-only output
+> streams to the object store as it is written, so an over-quota write is rejected roughly when it
+> happens — but that still depends on how the store accounts quota: e.g. Ceph RGW checks bucket quota
+> against cached usage stats (`rgw_bucket_quota_ttl`, default 600 s), so a write that pushes a bucket
+> over quota can still be accepted, with rejection only on later writes once usage stats catch up. Do
+> not rely on the mount for exact, immediate quota enforcement. The `vfs-cache-max-size` cap above
+> bounds only the **local** read+write cache (host disk), not the object store's total usage.
+>
+> **Plan for local cache disk, and note the cap is not a hard limit.** A file opened **read+write**
+> on a writable mount is buffered to the volume plugin's local cache before upload, so the daemon
+> host needs free disk for it independently of the S3 bucket's own quota — a full cache filesystem
+> can fail writes **even when the bucket is below quota**. `vfs-cache-max-size` is a target rclone
+> works toward by evicting already-uploaded data, **not a hard ceiling**: it can be exceeded, in
+> particular by files that are still open (rclone cannot evict dirty or open files). Size the cap
+> below the daemon's free disk and leave headroom.
+
+> **Concurrent read-write of one bucket across containers is unsafe on S3** (no locking;
+> last-writer-wins at `PUT`; no cross-mount cache coherence). Mount a bucket read-write in at most
+> one container at a time.
 
 ---
 
@@ -174,7 +242,32 @@ Key fields:
 - `maxBucketSizeBytes`: number (bytes), default `0` (no quota) — the node-defined disk quota applied to every bucket. Env override: `PERSISTENT_STORAGE_MAX_BUCKET_SIZE`.
 - `options`:
   - localfs: `{ "folder": "/path/to/storage" }`
-  - s3: `{ endpoint, objectKey, accessKeyId, secretAccessKey, ... }` (future)
+  - s3: `{ endpoint, bucket, accessKeyId, secretAccessKey, objectKey?, region?, forcePathStyle?, volumePlugin?, vfsCacheMaxSize? }`
+    - `endpoint` (required): S3 endpoint URL (a scheme-less value is treated as `https://`).
+    - `bucket` (required): the real S3 bucket all logical buckets live in.
+    - `accessKeyId`, `secretAccessKey` (required): credentials. Never echoed by the admin
+      config-read/write endpoints (masked, like the node private key).
+    - `objectKey` (optional): key prefix inside `bucket` (`<objectKey>/buckets/<bucketId>/<fileName>`);
+      trimmed of surrounding slashes, defaults to none.
+    - `region` (optional, default `us-east-1`), `forcePathStyle` (optional, default `false`;
+      set `true` for MinIO and most non-AWS S3-compatible services).
+    - `volumePlugin` (optional, default `rclone`): the Docker volume-plugin **driver name** used to
+      mount buckets into compute (see [S3 + compute mounting](#s3--compute-mounting-phase-3)) — this
+      is the install `--alias`, i.e. what `docker volume create -d <name>` uses, not the install
+      image. Required to be installed+enabled at startup when the `s3` backend is enabled. Detection
+      is an **exact** name match, tolerating only the arch `:tag` suffix — a non-alias install must
+      set this to the exact name `docker plugin ls` reports (the default `rclone` matches only an
+      `--alias rclone` install).
+    - `vfsCacheMaxSize` (optional): fallback cap for the writable-mount read+write VFS cache, as an
+      rclone size string (e.g. `"2G"`, `"500M"`). Used only when a job/service has **no** disk
+      reservation to size the cap from; when a reservation exists it is overridden by that per-job
+      quota. Omitted means no fallback cap (the cache is then bounded only by host disk).
+
+> **Upgrading an existing `s3` config.** `bucket` is now required and `objectKey` is now an optional
+> **key prefix** (it used to be the required object key). Before upgrading, set `bucket` to the real
+> S3 bucket, keep `objectKey` only if you want that prefix, or disable persistent storage. A config
+> with `type: "s3"` that sets `objectKey` but no `bucket` now fails validation at startup. The
+> previous `s3` backend was a non-functional stub, so no working deployment should be affected.
 
 ---
 
@@ -443,6 +536,6 @@ Bucket files are opened with `O_NOFOLLOW` and existence is checked with `lstat` 
 
 - The bucket registry lives in the node database. Nodes that share one PostgreSQL or Elasticsearch share the registry; nodes with separate databases have independent registries.
 - `listBuckets(owner)` requires `owner` and only returns buckets that were created with that owner recorded.
-- Filenames in `localfs` are constrained (no path separators) to avoid path traversal, and are opened with `O_NOFOLLOW` so a planted symlink is never followed (see [Symlink safety](#symlink-safety)).
-- Per-bucket quotas require a quota-capable host (XFS/ext4 project quotas + `CAP_SYS_ADMIN`, plus `CAP_FOWNER`/`CAP_DAC_OVERRIDE` to re-tag and traverse files a root-running service/compute container created — the shipped image setcaps all three, and the latter two are Docker default capabilities). Without one the node falls back to soft accounting unless `PERSISTENT_STORAGE_QUOTA_ENFORCED=true`, which makes it refuse to start.
+- Filenames are constrained (no path separators) on both backends to avoid path traversal (localfs) and cross-prefix key injection (s3); `bucketId` must be a UUIDv4. On `localfs`, files are additionally opened with `O_NOFOLLOW` so a planted symlink is never followed (see [Symlink safety](#symlink-safety)).
+- Per-bucket quotas (localfs) require a quota-capable host (XFS/ext4 project quotas + `CAP_SYS_ADMIN`, plus `CAP_FOWNER`/`CAP_DAC_OVERRIDE` to re-tag and traverse files a root-running service/compute container created — the shipped image setcaps all three, and the latter two are Docker default capabilities). Without one the node falls back to soft accounting unless `PERSISTENT_STORAGE_QUOTA_ENFORCED=true`, which makes it refuse to start.
 - Applying a bucket quota re-tags the subtree (`chattr -R` / `xfs_quota project -s`) only the **first** time the bucket's directory root is tagged; later `rw`/output mounts find the root already tagged and skip the recursive walk (new files inherit the project id from the kernel), re-applying just the cheap hard limit. This keeps one tenant's large bucket from stalling bucket creation, uploads and mounts for others under the shared quota lock. On XFS the applied-tag read-back verifies the project id only, since `lsattr` does not surface the project-inherit (`P`) flag on kernels before 5.13.

@@ -7,6 +7,7 @@ import {
   Scalar,
   SortSpec
 } from './BaseDatabase.js'
+import type { AssetsFilter } from '../../@types/Query.js'
 
 // The query of the node: a typed request that every database runs with its own fixed
 // queries. It has the searches that the markets use, and nothing more. See the "DDO
@@ -31,6 +32,8 @@ export const DDO_FIELDS = {
   nftState: ['indexedMetadata.nft.state'],
   purgatory: ['indexedMetadata.purgatory.state'],
   priceType: ['indexedMetadata.stats.prices.type'],
+  price: ['indexedMetadata.stats.prices.price'],
+  orders: ['indexedMetadata.stats.orders'],
   dataspace: ['credentialSubject.dataspace'],
   trustedAlgorithmDid: inBoth('services.compute.publisherTrustedAlgorithms.did'),
   trustedAlgorithmServiceId: inBoth(
@@ -58,8 +61,8 @@ export const DDO_FIELDS = {
 // on SQL
 export const SORT_FIELDS = {
   created: ['indexedMetadata.event.block'],
-  orders: ['indexedMetadata.stats.orders'],
-  price: ['indexedMetadata.stats.prices.price'],
+  orders: DDO_FIELDS.orders,
+  price: DDO_FIELDS.price,
   tokenSymbol: ['indexedMetadata.stats.symbol']
 }
 export const RELEVANCE = 'relevance'
@@ -69,7 +72,7 @@ const UNLISTED_STATE = 5
 // the page size when the request has none
 const QUERY_PAGE_SIZE = 1000
 
-const strings = z.array(z.string())
+export const strings = z.array(z.string())
 
 // the fields of an `anyOf` group
 const ANY_OF_FIELDS = {
@@ -78,7 +81,8 @@ const ANY_OF_FIELDS = {
   datatokenAddresses: DDO_FIELDS.datatokenAddress
 }
 
-const assetFilter = z
+// the asset filter of 6.0.0, as POST /api/query takes it
+export const assetFilter = z
   .object({
     chainIds: z.array(z.number().int()).optional(),
     versions: strings.optional(),
@@ -123,15 +127,13 @@ const assetFilter = z
   })
   .strict()
 
-export type AssetFilter = z.infer<typeof assetFilter>
-
-const paging = {
+export const paging = {
   // starts at 1
   page: z.number().int().min(1).default(1),
   size: z.number().int().min(0).max(MAX_RESULT_WINDOW).default(QUERY_PAGE_SIZE)
 }
 
-const assetsRequest = z
+export const assetsRequest = z
   .object({
     type: z.literal('assets'),
     filter: assetFilter.default({}),
@@ -157,7 +159,7 @@ const ordersRequest = z
   })
   .strict()
 
-const tagsRequest = z
+export const tagsRequest = z
   .object({
     type: z.literal('tags'),
     filter: assetFilter.default({}),
@@ -175,7 +177,8 @@ const queryRequest = z.discriminatedUnion('type', [
 export type QueryRequest = z.infer<typeof queryRequest>
 export type AssetsRequest = z.infer<typeof assetsRequest>
 
-// the request of a caller, checked; throws QueryError (HTTP 400)
+// The request of POST /api/query and of the `query` command (deprecated; kept as in 6.0.0),
+// checked; throws QueryError (HTTP 400).
 export function parseQueryRequest(body: unknown): QueryRequest {
   if (!isObject(body)) throw new QueryError('The query must be a JSON object')
   if ('query' in body || 'from' in body || 'index' in body) {
@@ -211,7 +214,7 @@ export function sortOf(sort: AssetsRequest['sort']): SortSpec[] {
 }
 
 // the conditions of an asset filter; unset fields add none
-export function assetConditions(filter: AssetFilter): Condition[] {
+export function assetConditions(filter: AssetsFilter): Condition[] {
   const f = DDO_FIELDS
   const conditions: Condition[] = []
   const anyOf = (paths: string[], values: Scalar[] | undefined) => {
@@ -219,6 +222,11 @@ export function assetConditions(filter: AssetFilter): Condition[] {
   }
   const noneOf = (paths: string[], values: Scalar[] | undefined) => {
     if (values) conditions.push({ paths, noneOf: values })
+  }
+  const range = (paths: string[], bounds: { gte?: Scalar; lte?: Scalar }) => {
+    if (bounds.gte !== undefined || bounds.lte !== undefined) {
+      conditions.push({ paths, range: bounds })
+    }
   }
 
   anyOf(f.chainId, filter.chainIds)
@@ -244,9 +252,10 @@ export function assetConditions(filter: AssetFilter): Condition[] {
   anyOf(f.nftState, filter.nftStates)
   if (!filter.includeUnlisted) noneOf(f.nftState, [UNLISTED_STATE])
   if (!filter.includePurgatory) noneOf(f.purgatory, [true])
-  if (filter.createdAfter) {
-    conditions.push({ paths: f.created, range: { gte: filter.createdAfter } })
-  }
+  range(f.created, { gte: filter.createdAfter })
+  range(f.orders, { gte: filter.ordersMin })
+  // one price meets both bounds
+  range(f.price, { gte: filter.priceMin, lte: filter.priceMax })
   if (filter.dataspace !== undefined) anyOf(f.dataspace, [filter.dataspace])
   if (filter.trustedAlgorithm) {
     anyOf(f.trustedAlgorithmDid, [filter.trustedAlgorithm.did])
@@ -265,6 +274,6 @@ export function assetConditions(filter: AssetFilter): Condition[] {
   return conditions
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
+export function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }

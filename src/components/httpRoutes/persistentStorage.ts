@@ -22,6 +22,19 @@ import {
 
 export const persistentStorageRoutes = express.Router()
 
+/**
+ * Drain any unread bytes of a request body. After a failed streaming upload the body may be left
+ * paused (the backend deliberately does not tear down the HTTP source so the route can send its
+ * mapped error first). An un-drained paused request blocks the next keepalive request on the same
+ * socket, so resume it once the response has been sent. No-op when the body is already consumed.
+ */
+function drainRequest(req: express.Request): void {
+  if (!req.readableEnded) {
+    req.unpipe()
+    req.resume()
+  }
+}
+
 // Create bucket
 persistentStorageRoutes.post(
   `${SERVICES_API_BASE_PATH}/persistentStorage/buckets`,
@@ -255,6 +268,11 @@ persistentStorageRoutes.post(
       )
       if (!response.stream) {
         res.status(response.status.httpStatus).send(response.status.error)
+        // The upload failed, possibly before the request body was fully read (the backend leaves the
+        // HTTP source open deterministically for the route to reclaim — see PersistentStorageS3.
+        // uploadFile). Drain any unread bytes so the paused request cannot block the next keepalive
+        // request on this socket.
+        drainRequest(req)
         return
       }
       const payload = await streamToObject(response.stream as Readable)
@@ -262,6 +280,7 @@ persistentStorageRoutes.post(
     } catch (error) {
       HTTP_LOGGER.error(`PersistentStorage upload error: ${error}`)
       res.status(500).send('Internal Server Error')
+      drainRequest(req)
     }
   }
 )

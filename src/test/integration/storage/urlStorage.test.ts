@@ -163,7 +163,7 @@ describe('URL Storage integration tests', function () {
   it('Gets readable stream', async () => {
     file = {
       type: 'url',
-      url: 'https://stock-api.oceanprotocol.com/stock/stock.json',
+      url: 'https://raw.githubusercontent.com/oceanprotocol/testdatasets/main/shs_dataset_test.txt',
       method: 'get'
     }
     const storageInstance = Storage.getStorageClass(file, config)
@@ -174,7 +174,7 @@ describe('URL Storage integration tests', function () {
   it('Gets readable stream with headers as plain object', async () => {
     file = {
       type: 'url',
-      url: 'https://stock-api.oceanprotocol.com/stock/stock.json',
+      url: 'https://raw.githubusercontent.com/oceanprotocol/testdatasets/main/shs_dataset_test.txt',
       method: 'get',
       headers: { 'X-Test-Header': 'test' }
     }

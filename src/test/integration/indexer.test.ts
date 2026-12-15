@@ -48,6 +48,7 @@ import { QueryCommand } from '../../@types/commands.js'
 import { getConfiguration } from '../../utils/config.js'
 import { EncryptMethod } from '../../@types/fileObject.js'
 import { deleteIndexedMetadataIfExists } from '../../utils/asset.js'
+import { orderConditions } from '../../components/database/itemQuery.js'
 import { ProviderFees } from '../../components/core/utils/feesHandler.js'
 
 describe('**********         Indexer stores a new metadata events and orders.', () => {
@@ -607,6 +608,31 @@ describe('**********         Indexer stores a new metadata events and orders.', 
     } else {
       expect(expectedTimeoutFailure(this.test.title)).to.be.equal(wasTimeout)
     }
+  })
+
+  it('a replayed order sets the order count from the order store', async function () {
+    this.timeout(DEFAULT_TEST_TIMEOUT * 3)
+    const statOf = (ddo: any) =>
+      ddo.indexedMetadata.stats.find(
+        (stat: any) =>
+          stat.datatokenAddress.toLowerCase() === datatokenAddress.toLowerCase()
+      )
+    const { totalResults } = await database.order.query(
+      orderConditions({ dids: [assetDID], datatokenAddresses: [datatokenAddress] }),
+      { offset: 0, limit: 0 }
+    )
+    expect(totalResults).to.be.greaterThan(0)
+    // a DDO that a reindex made again, while the order store kept its orders. It runs
+    // before DEPRECATED: a deprecated DDO is the short version, with no stats
+    const stored: any = await database.ddo.retrieve(assetDID)
+    statOf(stored).orders = 0
+    await database.ddo.update(stored)
+    indexer.addReindexTask({ txId: orderTxId, chainId: 8996 })
+    const end = Date.now() + DEFAULT_TEST_TIMEOUT * 2
+    while (indexer.getIndexingQueue().length > 0 && Date.now() < end) {
+      await sleep(1000)
+    }
+    expect(statOf(await database.ddo.retrieve(assetDID)).orders).to.equal(totalResults)
   })
 
   it('should change metadata state to DEPRECATED', async () => {
