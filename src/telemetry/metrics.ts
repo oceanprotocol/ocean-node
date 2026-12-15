@@ -54,6 +54,12 @@ export const p2pDhtProvide = meter.createCounter('ocean.p2p.dht.provide', {
   unit: '{op}'
 })
 
+export const p2pDhtCancel = meter.createCounter('ocean.p2p.dht.cancel', {
+  description:
+    'DHT cancel-reprovide operations (local provider-record deletes), by outcome',
+  unit: '{op}'
+})
+
 export const p2pDhtFind = meter.createCounter('ocean.p2p.dht.find', {
   description: 'DHT find operations, by kind (providers/peer) and outcome',
   unit: '{op}'

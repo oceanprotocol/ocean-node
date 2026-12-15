@@ -28,6 +28,7 @@ import {
   Blockchain,
   EVENTS,
   INDEXER_CRAWLING_EVENTS,
+  isDiscoverableState,
   PROTOCOL_COMMANDS
 } from '../../utils/index.js'
 import { BlockchainRegistry } from '../BlockchainRegistry/index.js'
@@ -42,6 +43,7 @@ import { DB_CONNECTION_EVENTS, DB_EVENTS } from '../database/connectionEvents.js
 import { OceanNodeConfig } from '../../@types/OceanNode.js'
 import { clearEventProcessorCache } from './processor.js'
 import { OceanNode } from '../../OceanNode.js'
+import { indexingCapabilityContent } from '../P2P/indexingCapability.js'
 
 /**
  * Event emitter for DDO (Data Descriptor Object) events
@@ -355,6 +357,25 @@ export class OceanIndexer {
       await indexer.stop()
       this.indexers.delete(chainID)
       INDEXER_LOGGER.debug(`Stopped indexer for chain ${chainID}`)
+      // This node no longer indexes this chain, so stop advertising that capability on the DHT
+      // (issue #1658). Done here, NOT in stopAllChainIndexers(), because that path also runs on
+      // ordinary shutdown and on DB-reconnect restarts, where the same chains resume and their
+      // advertisements must persist. This is a deliberate per-chain stop (admin stop-indexing),
+      // so the cancel is correct. cancelAdvertiseString is a local, best-effort op.
+      const indexingContent = indexingCapabilityContent({ chainId: chainID })
+      const p2pNode = OceanNode.getInstance().getP2PNode()
+      try {
+        await p2pNode?.cancelAdvertiseString(indexingContent)
+      } catch (err) {
+        INDEXER_LOGGER.warn(
+          `Failed to cancel indexing-capability advertisement for chain ${chainID}: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        )
+        // A dropped cancel leaks the indexing record; hand it to the P2P retry queue so the
+        // flush interval retries the local delete rather than leaving it forever (issue #1658 S2).
+        p2pNode?.queueCancelRetry(indexingContent)
+      }
     } else {
       INDEXER_LOGGER.warn('Unable to find running indexer for chain ' + chainID)
     }
@@ -679,10 +700,46 @@ export class OceanIndexer {
             return
           }
 
+          const did = event.data.id
+          const state: number | undefined = event.data?.indexedMetadata?.nft?.state
+
           INDEXER_LOGGER.debug(
-            `Emitting "${eventType}" for DDO: ${event.data.id} from network: ${event.chainId}`
+            `Emitting "${eventType}" for DDO: ${did} from network: ${event.chainId}`
           )
-          await Promise.resolve(INDEXER_DDO_EVENT_EMITTER.emit(eventType, event.data.id))
+          // The nft.state is passed alongside the DID so the P2P advertise listener (which only
+          // fires on METADATA_CREATED) can refuse to advertise a DID that is already
+          // non-discoverable - e.g. a reindex of an asset that was revoked while we were down.
+          // See issue #1658.
+          await Promise.resolve(INDEXER_DDO_EVENT_EMITTER.emit(eventType, did, state))
+
+          // Keep the DHT advertisement in step with on-chain discoverability. A DID is advertised
+          // on METADATA_CREATED; cancel it once a later state change takes the asset out of a
+          // discoverable state (REVOKED / DEPRECATED / END_OF_LIFE). We read the resulting state
+          // off the saved DDO the processor returned (event.data), which carries the new
+          // nft.state for both the "became non-visible" and the deprecated-delete paths. Only
+          // STATE and UPDATED are handled here: STATE is the explicit transition, and an UPDATED
+          // can itself carry a revoke/deprecate; CREATED is handled by the gated advertise
+          // listener instead (so a born-dead DID is never provided, avoiding an
+          // advertise-then-cancel race). ORDERING_DISABLED / UNLISTED stay advertised, as the
+          // asset is still resolvable by DID. See issue #1658.
+          //
+          // Known limitation (out of the agreed live-pairing scope): a reverse transition back to
+          // a discoverable state (e.g. DEPRECATED -> ACTIVE) does NOT re-advertise the DID,
+          // because advertise only fires on METADATA_CREATED. The DID stays off the DHT until the
+          // node next (re)indexes the asset. Consumers re-verify every discovery hit, so this
+          // costs discoverability latency on an uncommon flow, not correctness.
+          if (
+            (eventType === EVENTS.METADATA_STATE ||
+              eventType === EVENTS.METADATA_UPDATED) &&
+            !isDiscoverableState(state)
+          ) {
+            INDEXER_LOGGER.debug(
+              `Emitting "${EVENTS.METADATA_UNADVERTISE}" for DDO: ${did} (nft.state=${state})`
+            )
+            await Promise.resolve(
+              INDEXER_DDO_EVENT_EMITTER.emit(EVENTS.METADATA_UNADVERTISE, did)
+            )
+          }
         } catch (err) {
           INDEXER_LOGGER.error(
             `Event handler failed for ${eventType}: ${err?.message ?? err}`

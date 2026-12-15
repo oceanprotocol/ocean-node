@@ -38,7 +38,12 @@ import {
   removePublicAddressesMapper
 } from '@libp2p/kad-dht'
 
-import { EVENTS, INDEXER_CRAWLING_EVENTS, cidFromRawString } from '../../utils/index.js'
+import {
+  EVENTS,
+  INDEXER_CRAWLING_EVENTS,
+  cidFromRawString,
+  isDiscoverableState
+} from '../../utils/index.js'
 import { Transform, Readable } from 'stream'
 import { Database } from '../database'
 import {
@@ -100,6 +105,7 @@ import {
 } from './counters.js'
 import {
   p2pCertEvent,
+  p2pDhtCancel,
   p2pDhtFind,
   p2pDhtProvide,
   p2pPeerConnect,
@@ -198,6 +204,20 @@ export class OceanP2P extends EventEmitter {
   _publicAddress: string
   _analyzeRemoteResponse: Transform
   _pendingAdvertise: string[] = []
+  // Content strings whose cancelAdvertiseString() rejected (a transient p2p-store delete
+  // failure). Drained and retried by _flushAdvertiseQueue on the same 60s interval, because a
+  // dropped cancel means kad-dht keeps reproviding a record that should be gone - the exact
+  // leak issue #1658 exists to stop. The C2D cron keeps its own failed-cancel set; this is the
+  // equivalent for the event-driven (indexer / admin-stop) cancel paths.
+  _pendingCancel: string[] = []
+  // Issue #1658 S3: guards the advertise-then-cancel race. `_advertiseInFlight` holds content
+  // whose `contentRouting.provide()` is currently awaiting (seconds - a getClosestPeers walk +
+  // a PUT to k=20 peers). If a cancel for the same content lands inside that window its
+  // `cancelReprovide` deletes nothing (the record is not written yet), so `cancelAdvertiseString`
+  // records the content in `_cancelledWhileAdvertising` and `advertiseString` re-cancels once its
+  // provide completes - otherwise the just-written record would stay live and be reprovided.
+  _advertiseInFlight: Set<string> = new Set()
+  _cancelledWhileAdvertising: Set<string> = new Set()
   private _ddoDHT: DDOCache
   private _interval: NodeJS.Timeout
   private _upnp_interval: NodeJS.Timeout
@@ -296,19 +316,20 @@ export class OceanP2P extends EventEmitter {
         callback(null, chunk.toString().toUpperCase())
       }
     })
-    // listen for indexer events and advertise did
-    INDEXER_DDO_EVENT_EMITTER.addListener(EVENTS.METADATA_CREATED, (did) => {
-      P2P_LOGGER.debug(`Advertising ${did} (${EVENTS.METADATA_CREATED})`)
-      // Fire-and-forget, so the rejection has to be handled right here: `advertiseString`
-      // reports a failed provide to its caller, and an unhandled rejection is fatal to the
-      // process - the node installs an `unhandledRejection` handler that exits.
-      // Deliberately not routed through the shared provide limiter: this is one DID per
-      // indexed asset, and queueing it behind a republish batch would delay a fresh
-      // publication by the whole batch.
-      this.advertiseString(did).catch((err) => {
-        logProvideFailure(P2P_LOGGER, err, `Failed to advertise ${did}`)
-      })
-    })
+    // listen for indexer events and advertise / cancel-advertise the did. The handler bodies are
+    // methods (onMetadataCreated / onMetadataUnadvertise) so they can be unit-tested directly:
+    // the born-dead gating in onMetadataCreated is the DHT-leak fix of issue #1658.
+    INDEXER_DDO_EVENT_EMITTER.addListener(
+      EVENTS.METADATA_CREATED,
+      (did, state?: number) => this.onMetadataCreated(did, state)
+    )
+    // The inverse of the advertise listener above: when a DID stops being discoverable (revoked,
+    // deprecated or end-of-life), cancel the DHT advertisement so kad-dht's reprovider stops
+    // re-announcing a provider record for an asset that no longer exists (issue #1658). The
+    // indexer decides when this fires; here we only perform the (local, cheap) cancel.
+    INDEXER_DDO_EVENT_EMITTER.addListener(EVENTS.METADATA_UNADVERTISE, (did) =>
+      this.onMetadataUnadvertise(did)
+    )
     // Advertise the indexing capability for a chain the first time it actually starts crawling
     // (once per chain-indexer start; a restart re-emits and re-advertises), so the DHT
     // announcement implies the node reached live data for that chain, not merely that the chain is
@@ -1962,7 +1983,12 @@ export class OceanP2P extends EventEmitter {
       const list = JSON.parse(JSON.stringify(this._pendingAdvertise))
       let advertised = 0
       for (const did of list) {
-        this._pendingAdvertise = this._pendingAdvertise.filter((item) => item !== did)
+        // The list is a snapshot taken before the loop's awaits. If cancelAdvertiseString ran
+        // mid-flush it already removed this DID from the live queue; honour that and skip it,
+        // otherwise we would re-provide a record the cancel just retracted (issue #1658).
+        if (!this._pendingAdvertise.includes(did)) {
+          continue
+        }
 
         // One provide at a time, and through the shared limiter, so this flush competes for
         // the same ceiling as every other bulk provide instead of adding to it. The loop stays
@@ -1970,7 +1996,22 @@ export class OceanP2P extends EventEmitter {
         // The rejection has to be caught here: this method is driven by a `setInterval`, where
         // an unhandled rejection would be fatal to the process.
         try {
-          if (await provideLimit(() => this.advertiseString(did))) {
+          if (
+            await provideLimit(() => {
+              // Re-check inside the limiter: it can hold this callback behind another batch,
+              // and a cancelAdvertiseString during that wait removes the DID from the live
+              // queue. Honour it here too, and only drop the DID from the queue at the moment
+              // we commit to the provide - otherwise we would re-provide (or, with no peers,
+              // re-queue) a record the cancel just retracted (issue #1658).
+              if (!this._pendingAdvertise.includes(did)) {
+                return Promise.resolve(false)
+              }
+              this._pendingAdvertise = this._pendingAdvertise.filter(
+                (item) => item !== did
+              )
+              return this.advertiseString(did)
+            })
+          ) {
             advertised++
           }
         } catch (err) {
@@ -1979,6 +2020,36 @@ export class OceanP2P extends EventEmitter {
       }
       P2P_LOGGER.debug(`Flushed advertise queue: ${advertised}/${list.length} advertised`)
       // this._pendingAdvertise = []
+    }
+    // Retry any cancels that failed earlier (issue #1658). A dropped cancel leaves a provider
+    // record kad-dht keeps reproviding, so keep retrying the local delete until it succeeds.
+    // A snapshot of the queue is retried; cancelAdvertiseString can re-add to _pendingCancel via
+    // the callers, and a still-failing entry is left in place for the next tick.
+    this._pendingCancel ??= []
+    if (this._pendingCancel.length > 0) {
+      const cancelList = [...this._pendingCancel]
+      P2P_LOGGER.debug(`Retrying ${cancelList.length} failed cancel(s)`)
+      for (const content of cancelList) {
+        try {
+          await this.cancelAdvertiseString(content)
+          this._pendingCancel = this._pendingCancel.filter((c) => c !== content)
+        } catch (err) {
+          // still failing: leave it in _pendingCancel so the next tick retries it.
+          logProvideFailure(P2P_LOGGER, err, `Retry cancel still failing for ${content}`)
+        }
+      }
+    }
+  }
+
+  /**
+   * Record a content string whose cancel failed, so `_flushAdvertiseQueue` retries the local
+   * `cancelReprovide` delete on its next tick (issue #1658). Idempotent. Public so the indexer's
+   * admin stop-indexing path can hand off a failed capability cancel for the same retry treatment.
+   */
+  queueCancelRetry(content: string): void {
+    this._pendingCancel ??= []
+    if (!this._pendingCancel.includes(content)) {
+      this._pendingCancel.push(content)
     }
   }
 
@@ -2042,6 +2113,14 @@ export class OceanP2P extends EventEmitter {
     // awaited on purpose. Fire-and-forget meant storeAndAdvertiseDDOS' per-item limit
     // only gated db.create + cacheDDO, so a 250-DDO batch still launched 250 concurrent
     // provides ~ 5000 PUTs at k=20.
+    //
+    // Mark this content as mid-provide for the whole provide() await (issue #1658 S3): a cancel
+    // that races this window cannot delete a record that is not written yet, so it leaves a
+    // tombstone we honour below.
+    const inFlight = (this._advertiseInFlight ??= new Set())
+    const cancelledDuringProvide = (this._cancelledWhileAdvertising ??= new Set())
+    cancelledDuringProvide.delete(did)
+    inFlight.add(did)
     try {
       await this._libp2p.contentRouting.provide(cid, {
         signal: stageSignal(P2P_TIMEOUTS.advertiseMs, signal)
@@ -2049,9 +2128,118 @@ export class OceanP2P extends EventEmitter {
     } catch (e) {
       p2pDhtProvide.add(1, { outcome: 'fail' })
       throw e
+    } finally {
+      inFlight.delete(did)
     }
     p2pDhtProvide.add(1, { outcome: 'ok' })
+    // A cancel landed while this provide was in flight (issue #1658 S3): its cancelReprovide ran
+    // before the record existed and deleted nothing, so the record we just wrote is live again.
+    // Retract it, and report the content as not advertised.
+    if (cancelledDuringProvide.delete(did)) {
+      P2P_LOGGER.debug(`Cancel raced the provide of "${did}"; re-cancelling`)
+      try {
+        await this._libp2p.contentRouting.cancelReprovide(cid)
+        p2pDhtCancel.add(1, { outcome: 'ok' })
+      } catch (e) {
+        p2pDhtCancel.add(1, { outcome: 'fail' })
+        this.queueCancelRetry(did)
+      }
+      return false
+    }
     return true
+  }
+
+  /**
+   * The exact inverse of `advertiseString`: stops this node reproviding the provider record
+   * for `content`.
+   *
+   * Why this is needed: `advertiseString` -> `contentRouting.provide` writes a provider record
+   * that kad-dht's reprovider re-announces from the persistent p2p-store for the life of the
+   * datastore. Crucially, it keeps reproviding our *own* records even after they expire
+   * (`reprovider.js` deletes an expired record only when it is not ours, and `shouldReprovide`
+   * returns true for an expired self record) - so without an explicit cancel, every DID /
+   * capability this node ever advertised keeps being announced forever, even after the
+   * underlying thing is gone. See https://github.com/oceanprotocol/ocean-node/issues/1658.
+   *
+   * `cancelReprovide` -> `providers.removeProvider` is a purely local datastore delete: no
+   * network, cheap, and it works with zero DHT peers (unlike `provide`). Because it deletes
+   * from the same persistent `./databases/p2p-store`, the cancel also survives restarts.
+   *
+   * Derives the CID exactly as `advertiseString` does, so it targets the same record. Also
+   * drops `content` from the pending-advertise retry queue: a string cancelled while it was
+   * still queued (because there were no DHT peers to provide to yet) must not get provided by
+   * a later flush. Idempotent - cancelling something never advertised just deletes nothing.
+   */
+  async cancelAdvertiseString(content: string): Promise<void> {
+    const cid = await cidFromRawString(content)
+    P2P_LOGGER.debug('Cancelling advertise of "' + content + `" (CID:` + cid + ')')
+    // Pull it from the retry queue first, so a pending (not-yet-provided) string is not
+    // resurrected by the next flushPendingAdvertise() tick after we cancel it.
+    this._pendingAdvertise = this._pendingAdvertise.filter((item) => item !== content)
+    // If an advertise for the same content is mid-provide, the delete below may run before its
+    // record is written and so delete nothing. Leave a tombstone that advertiseString honours by
+    // re-cancelling once its provide completes (issue #1658 S3).
+    if (this._advertiseInFlight?.has(content)) {
+      ;(this._cancelledWhileAdvertising ??= new Set()).add(content)
+    }
+    try {
+      await this._libp2p.contentRouting.cancelReprovide(cid)
+    } catch (e) {
+      p2pDhtCancel.add(1, { outcome: 'fail' })
+      throw e
+    }
+    p2pDhtCancel.add(1, { outcome: 'ok' })
+  }
+
+  /**
+   * Handles a METADATA_CREATED indexer event: advertises the DID on the DHT, UNLESS the asset is
+   * already in a non-discoverable state (revoked / deprecated / end-of-life). The latter happens
+   * on a reindex or replay of an asset that was taken out of a discoverable state - advertising
+   * it would re-create exactly the stale provider record issue #1658 is about, so we gate it here
+   * (never provide it) and defensively cancel any record an earlier incarnation left.
+   *
+   * Fire-and-forget by contract (the emitter ignores the return): every async branch attaches a
+   * `.catch`, because an unhandled rejection is fatal - the node installs an `unhandledRejection`
+   * handler that exits the process.
+   */
+  onMetadataCreated(did: string, state?: number): void {
+    if (!isDiscoverableState(state)) {
+      P2P_LOGGER.debug(
+        `Not advertising ${did} (${EVENTS.METADATA_CREATED}): non-discoverable nft.state=${state}`
+      )
+      this.cancelAdvertiseString(did).catch((err) => {
+        P2P_LOGGER.error(
+          `Failed to cancel advertise of ${did}: ${err instanceof Error ? err.message : String(err)}`
+        )
+        // Retry the local delete on the next flush tick, or the record leaks (issue #1658 S2).
+        this.queueCancelRetry(did)
+      })
+      return
+    }
+    P2P_LOGGER.debug(`Advertising ${did} (${EVENTS.METADATA_CREATED})`)
+    // Deliberately not routed through the shared provide limiter: this is one DID per indexed
+    // asset, and queueing it behind a republish batch would delay a fresh publication by the
+    // whole batch.
+    this.advertiseString(did).catch((err) => {
+      logProvideFailure(P2P_LOGGER, err, `Failed to advertise ${did}`)
+    })
+  }
+
+  /**
+   * Handles a METADATA_UNADVERTISE indexer event: cancels the DHT advertisement of a DID that is
+   * no longer discoverable (issue #1658). Fire-and-forget with the rejection handled here, for
+   * the same unhandledRejection-is-fatal reason as onMetadataCreated.
+   */
+  onMetadataUnadvertise(did: string): void {
+    P2P_LOGGER.debug(`Cancelling advertise of ${did} (${EVENTS.METADATA_UNADVERTISE})`)
+    this.cancelAdvertiseString(did).catch((err) => {
+      P2P_LOGGER.error(
+        `Failed to cancel advertise of ${did}: ${err instanceof Error ? err.message : String(err)}`
+      )
+      // METADATA_UNADVERTISE fires exactly once per revoke, so a dropped cancel would leak the
+      // record forever. Queue it for retry on the next flush tick (issue #1658 S2).
+      this.queueCancelRetry(did)
+    })
   }
 
   getCommonPeers(
@@ -2178,7 +2366,15 @@ export class OceanP2P extends EventEmitter {
             // if already added before, create() will return null, but still advertise it
             try {
               await db.create(ddo)
-              await this.advertiseString(ddo.id)
+              // Keep the DHT advertisement in step with on-chain discoverability (issue #1658):
+              // a pushed DDO that is already non-discoverable (REVOKED / DEPRECATED / END_OF_LIFE)
+              // must not be re-provided - that would re-create exactly the stale provider record
+              // a METADATA_UNADVERTISE cancel removes. Cancel it instead (local, idempotent).
+              if (isDiscoverableState(ddo.indexedMetadata?.nft?.state)) {
+                await this.advertiseString(ddo.id)
+              } else {
+                await this.cancelAdvertiseString(ddo.id)
+              }
               // populate hash table
               this.cacheDDO(ddo)
               count++
