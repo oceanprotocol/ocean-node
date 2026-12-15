@@ -49,10 +49,12 @@ function normalizeEndpoint(endpoint: string): string {
  * `objectKey` prefix is trimmed of surrounding slashes). The bucket registry (node DB) remains the
  * source of truth for bucket ownership / access lists exactly as for the localfs backend.
  *
- * Compute mounting (`getDockerMountObject` / `getDockerOutputMountObject`) returns a
- * `Type: 'volume'` descriptor whose driver config is an on-the-fly rclone S3 remote for this
- * bucket's key prefix; the C2D engine materialises a per-job/service Docker volume from it (see
- * `buildVolumeMount` and `compute_engine_docker.ts`).
+ * Compute mounting (`getDockerMountObject` / `getDockerOutputMountObject` /
+ * `getDockerBucketMountObject`) returns a `Type: 'volume'` descriptor whose driver config is an
+ * on-the-fly rclone S3 remote for this bucket's key prefix; the C2D engine materialises a
+ * per-job/service Docker volume from it (see `buildVolumeMount` and `compute_engine_docker.ts`).
+ * Whole-bucket user mounts (buckets[]) work on S3 just as on localfs — the backend is transparent
+ * to the caller.
  */
 export class PersistentStorageS3 extends PersistentStorageFactory {
   private options: PersistentStorageS3Options
@@ -472,19 +474,39 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     return this.buildVolumeMount(bucketId, '/data/outputs', false)
   }
 
-  // Whole-bucket user mounts (buckets[]) are not supported on the S3 backend: the compute/service
-  // paths mount a getDockerBucketMountObject result directly (no rclone-volume materialisation for
-  // the per-bucket case), so this fails closed. Use the localfs backend for user-mounted buckets;
-  // per-file S3 assets and the S3 output bucket are supported via staging / getDockerOutputMountObject.
-  // eslint-disable-next-line require-await
+  // Whole-bucket user mount (buckets[]). A persistent-storage bucket behaves identically whether the
+  // node's backend is localfs or s3 (the backend is operator config the user cannot see), so this
+  // mirrors the localfs method: mode-aware ACL, then the whole bucket prefix mounted at the fixed
+  // convention target `/data/persistentStorage/<bucketId>` (files resolve at <target>/<fileName>, the
+  // same path localfs produces). The compute engine materialises the returned volume descriptor into a
+  // per-job rclone volume and, for an rw mount, caps its VFS cache from the job disk quota — so host
+  // disk is bounded without a kernel quota (see canBoundRwMounts / materializePersistentStorageMount).
   async getDockerBucketMountObject(
-    _bucketId: string,
-    _consumerAddress: string,
-    _mode: BucketMountMode
+    bucketId: string,
+    consumerAddress: string,
+    mode: BucketMountMode
   ): Promise<DockerMountObject> {
-    throw new Error(
-      'Whole-bucket user mounts are not supported on the S3 persistent-storage backend'
+    await this.ensureBucketExists(bucketId)
+    if (!consumerAddress) {
+      throw new Error(
+        'Access denied: consumerAddress is required to access persistent storage'
+      )
+    }
+    // rw mount requires write access; ro requires read access (assert enforces the split).
+    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, mode)
+    return this.buildVolumeMount(
+      bucketId,
+      `/data/persistentStorage/${bucketId}`,
+      mode !== 'rw'
     )
+  }
+
+  // S3 bounds an rw whole-bucket mount without a kernel quota: write-only files stream straight to
+  // the remote and the read+write VFS cache is capped from the job disk quota
+  // (materializePersistentStorageMount sets vfs-cache-max-size), so host disk cannot fill. The logical
+  // bucket size is enforced by the remote store's own quota, not by the node.
+  public canBoundRwMounts(): boolean {
+    return true
   }
 
   async getFileChecksum(

@@ -384,6 +384,20 @@ export abstract class PersistentStorageFactory {
   }
 
   /**
+   * Whether this backend can bound the host-disk footprint of a READ-WRITE whole-bucket mount — the
+   * precondition for admitting an `rw` `buckets[]` mount into a compute job/service. An rw mount lets
+   * the workload write bytes straight into the bucket, bypassing the upload API and the job's disk
+   * accounting, so the node must have some mechanism to cap those bytes:
+   *  - localfs bounds them with a kernel per-bucket disk quota (overridden there);
+   *  - s3 bounds them with rclone streaming + a `vfs-cache-max-size` cap sized from the job disk
+   *    quota (overridden there to `true`), so no kernel quota is needed.
+   * The base default is `false` (fail-safe: an unknown backend cannot prove it bounds rw writes).
+   */
+  public canBoundRwMounts(): boolean {
+    return false
+  }
+
+  /**
    * bucketIds the node could not bring under their kernel disk cap (quarantined): writes are
    * refused until they can be capped. Read by the compute engine's tick (C10) so it can stop a
    * RUNNING container still holding an rw mount of a now-quarantined bucket. Backends that do not

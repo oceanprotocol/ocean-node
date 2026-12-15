@@ -3605,8 +3605,8 @@ export class C2DEngineDocker extends C2DEngine {
         }
         try {
           // Materialize so the mount is a valid dockerode Mount: a localfs bind passes through
-          // unchanged; an S3 whole-bucket mount is unsupported (getDockerBucketMountObject throws
-          // before we get here). The tag names the per-job volume for the S3 case.
+          // unchanged; an S3 whole-bucket mount is turned into a per-job rclone volume (its writable
+          // VFS cache capped from the job disk quota). The tag names the per-job volume for the S3 case.
           const bucketMount = await this.materializePersistentStorageMount(
             await ps.getDockerBucketMountObject(b.bucketId, job.owner, b.mode ?? 'ro'),
             job.jobId,
@@ -5627,14 +5627,16 @@ export class C2DEngineDocker extends C2DEngine {
     if (!bucketsWantRw && !hasOutputBucket) return null
     if (!ps) return 'persistent storage is not configured on this node'
     if (bucketsWantRw) {
-      if (!getQuotaRuntimeSupport()?.ok || ps.getPerBucketQuotaBytes() <= 0) {
+      if (!ps.canBoundRwMounts()) {
         return (
-          'read-write bucket mounts require a kernel-enforced per-bucket disk quota, which is ' +
-          'not available on this node; refusing to recreate the writable mount'
+          'read-write bucket mounts cannot be bounded on this node (localfs needs a kernel-enforced ' +
+          'per-bucket disk quota); refusing to recreate the writable mount'
         )
       }
     }
     const cfg = this.getConfig()
+    // Kernel-quota state only (localfs): the file_setattr guard below protects a kernel project-id
+    // re-tag, which does not exist on S3 — so this stays keyed on the kernel quota, not canBoundRwMounts.
     const quotaInEffect =
       !!getQuotaRuntimeSupport()?.ok && (ps.getPerBucketQuotaBytes?.() ?? 0) > 0
     if (quotaInEffect) {

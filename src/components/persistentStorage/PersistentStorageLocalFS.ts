@@ -91,6 +91,12 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     return path.join(this.baseFolder, 'buckets')
   }
 
+  // localfs bounds an rw whole-bucket mount with a kernel per-bucket disk quota: it can do so only
+  // when the quota runtime is available AND a positive per-bucket cap is configured.
+  public canBoundRwMounts(): boolean {
+    return getQuotaRuntimeSupport()?.ok === true && this.getPerBucketQuotaBytes() > 0
+  }
+
   private bucketPath(bucketId: string): string {
     return path.join(this.baseFolder, 'buckets', bucketId)
   }

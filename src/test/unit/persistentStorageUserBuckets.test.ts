@@ -280,7 +280,7 @@ describe('Persistent storage — user-mounted buckets', () => {
         owner
       )
       expect(r.status.httpStatus).to.equal(400)
-      expect(r.status.error).to.contain('Read-write bucket mounts require')
+      expect(r.status.error).to.contain('Read-write bucket mounts cannot be bounded')
     })
 
     it('allows a rw mount when quota support + a per-bucket quota are configured', async () => {

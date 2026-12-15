@@ -518,6 +518,82 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
         expect(e.message.toLowerCase()).to.contain('not found')
       }
     })
+
+    it('getDockerBucketMountObject returns a read-only rclone volume at the bucket target', async () => {
+      const { backend, registry } = makeBackend({ objectKey: 'root' })
+      const bucketId = await seedBucket(registry)
+      const mount = await backend.getDockerBucketMountObject(bucketId, OWNER, 'ro')
+      expect(mount.Type).to.equal('volume')
+      expect(mount.ReadOnly).to.equal(true)
+      expect(mount.Target).to.equal(`/data/persistentStorage/${bucketId}`)
+      const driver = mount.VolumeOptions?.DriverConfig
+      expect(driver?.Name).to.equal('rclone')
+      expect(driver?.Options?.remote).to.equal(
+        `:s3:ocean-node-ps/root/buckets/${bucketId}`
+      )
+      // engine assigns the per-job volume name
+      expect(mount.Source).to.equal('')
+    })
+
+    it('getDockerBucketMountObject returns a writable volume for mode rw (owner)', async () => {
+      const { backend, registry } = makeBackend()
+      const bucketId = await seedBucket(registry)
+      const mount = await backend.getDockerBucketMountObject(bucketId, OWNER, 'rw')
+      expect(mount.Type).to.equal('volume')
+      expect(mount.ReadOnly).to.equal(false)
+      expect(mount.Target).to.equal(`/data/persistentStorage/${bucketId}`)
+      // writable mount flushes on close so the engine's teardown never drops un-uploaded bytes
+      expect(mount.VolumeOptions?.DriverConfig?.Options?.['vfs-write-back']).to.equal(
+        '0s'
+      )
+    })
+
+    it('getDockerBucketMountObject denies rw to a read-only member (403)', async () => {
+      const { backend, registry } = makeBackend({ allowBucketSharing: true })
+      const bucketId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+      // member on the READ list only; empty WRITE list
+      await registry.upsertBucket(
+        bucketId,
+        OWNER,
+        JSON.stringify([{ '8996': [Wallet.createRandom().address] }]),
+        JSON.stringify([]),
+        Math.floor(Date.now() / 1000),
+        'label'
+      )
+      const reader = getAddress(Wallet.createRandom().address)
+      // ro is allowed...
+      const ro = await backend.getDockerBucketMountObject(bucketId, reader, 'ro')
+      expect(ro.ReadOnly).to.equal(true)
+      // ...but rw is denied (not on the write list)
+      try {
+        await backend.getDockerBucketMountObject(bucketId, reader, 'rw')
+        expect.fail('should have denied rw to a read-only member')
+      } catch (e) {
+        expect(e).to.be.instanceOf(PersistentStorageAccessDeniedError)
+      }
+    })
+
+    it('getDockerBucketMountObject allows rw for a write-list member', async () => {
+      const { backend, registry } = makeBackend({ allowBucketSharing: true })
+      const bucketId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+      await registry.upsertBucket(
+        bucketId,
+        OWNER,
+        JSON.stringify([]),
+        JSON.stringify([{ '8996': [Wallet.createRandom().address] }]),
+        Math.floor(Date.now() / 1000),
+        'label'
+      )
+      const writer = getAddress(Wallet.createRandom().address)
+      const mount = await backend.getDockerBucketMountObject(bucketId, writer, 'rw')
+      expect(mount.ReadOnly).to.equal(false)
+      expect(mount.Target).to.equal(`/data/persistentStorage/${bucketId}`)
+    })
+
+    it('canBoundRwMounts() is true for S3 (rclone streaming + VFS-cache cap, no kernel quota)', () => {
+      const { backend } = makeBackend()
+      expect(backend.canBoundRwMounts()).to.equal(true)
+    })
   })
 
   describe('uploadFile', () => {
