@@ -208,6 +208,10 @@ export const TOKEN_INELIGIBLE_COMMANDS: string[] = [
 export const MAX_TOKEN_AUDIENCE_ENTRIES = 16
 export const MAX_TOKEN_SCOPE_ENTRIES = 32
 
+// Max whole-bucket mounts a single compute job / service may declare in `buckets[]`
+// (flooding / mount-count DoS guard). See validateBucketMounts.
+export const MAX_BUCKET_MOUNTS = 8
+
 // Maintenance (drain) mode. When enabled, the node refuses NEW commitment (compute/service
 // starts, initialize, extend) but keeps serving already-committed work. The flag persists in
 // the config DB under this key and is cached in memory on the OceanNode singleton.
@@ -746,6 +750,46 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
     value: process.env.ALLOWED_DOCKER_REGISTRIES,
     required: false
   },
+  C2D_BUCKET_SECCOMP_GUARD: {
+    // When true, compute/service containers get a seccomp profile denying the project-id/flag
+    // ioctls, so an rw-bucket workload cannot escape or forge its per-bucket kernel disk quota.
+    // Defaults ON whenever HARD per-bucket quotas are in effect (quota runtime available AND a
+    // positive PERSISTENT_STORAGE_MAX_BUCKET_SIZE) — independent of PERSISTENT_STORAGE_QUOTA_ENFORCED;
+    // set to false to opt out.
+    name: 'C2D_BUCKET_SECCOMP_GUARD',
+    value: process.env.C2D_BUCKET_SECCOMP_GUARD,
+    required: false
+  },
+  C2D_SECCOMP_BASE_PROFILE_PATH: {
+    // Optional operator-supplied ALLOW-default seccomp profile whose rules are merged into the
+    // guard profile. A deny-default base (e.g. Docker's default profile) cannot be layered and is
+    // ignored with a warning — see components/c2d/seccomp.ts.
+    name: 'C2D_SECCOMP_BASE_PROFILE_PATH',
+    value: process.env.C2D_SECCOMP_BASE_PROFILE_PATH,
+    required: false
+  },
+  C2D_SECCOMP_FILE_SETATTR_SUPPORTED: {
+    // Operator assertion that the container runtime's libseccomp resolves file_setattr(2)
+    // (>= 2.6.1, confirm with `runc --version`). On a Linux >= 6.17 host the quota guard denies
+    // file_setattr by name; an older libseccomp silently skips that deny, so without this assertion
+    // the node REFUSES read-write bucket mounts (which could otherwise escape their quota). Moot on
+    // kernels < 6.17 (the syscall does not exist). See components/c2d/seccomp.ts.
+    name: 'C2D_SECCOMP_FILE_SETATTR_SUPPORTED',
+    value: process.env.C2D_SECCOMP_FILE_SETATTR_SUPPORTED,
+    required: false
+  },
+  C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET: {
+    // Operator assertion that an environment's OWN seccomp= SecurityOpt (C2D advanced config)
+    // itself denies the project-id ioctls and file_setattr(2). When an environment supplies its own
+    // seccomp=, the node cannot layer its bucket-quota guard on top (two profiles conflict), so by
+    // default it REFUSES a job/service that mounts a writable bucket on that environment — an
+    // unguarded rw mount could escape its per-bucket kernel quota. Set true to assert the operator's
+    // profile already provides that protection and allow such mounts. Only relevant when hard
+    // per-bucket quotas are in effect. See components/c2d/seccomp.ts and docs/persistentStorage.md.
+    name: 'C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET',
+    value: process.env.C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET,
+    required: false
+  },
   ALLOWED_DOCKER_REGISTRY_REALMS: {
     // ON-18: opt-in extra token-realm hosts trusted to receive registry credentials (JSON
     // array). Separate from ALLOWED_DOCKER_REGISTRIES so trusting a realm never enables the
@@ -973,6 +1017,16 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
   PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING: {
     name: 'PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING',
     value: process.env.PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING,
+    required: false
+  },
+  PERSISTENT_STORAGE_QUOTA_ENFORCED: {
+    name: 'PERSISTENT_STORAGE_QUOTA_ENFORCED',
+    value: process.env.PERSISTENT_STORAGE_QUOTA_ENFORCED,
+    required: false
+  },
+  PERSISTENT_STORAGE_MAX_BUCKET_SIZE: {
+    name: 'PERSISTENT_STORAGE_MAX_BUCKET_SIZE',
+    value: process.env.PERSISTENT_STORAGE_MAX_BUCKET_SIZE,
     required: false
   },
   C2D_DOWNLOAD_TIMEOUT: {

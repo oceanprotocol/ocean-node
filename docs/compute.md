@@ -57,6 +57,14 @@ constraints, availability gating, and the fee structure.
   short timeout (`buildTimeoutSeconds`, default `300`, capped at the job's own duration) rather
   than the full `maxJobDuration`. For paid jobs, image build time still counts toward billable
   duration.
+- **Persistent-storage bucket mounts**: a job can declare `buckets: [{ bucketId, mode }]` on
+  `startCompute` / `freeStartCompute` to bind-mount whole persistent-storage buckets (read-only
+  or read-write) at `/data/persistentStorage/<bucketId>/`, plus `outputBucketId` for results at
+  `/data/outputs`. Writes to a bucket count against the bucket's own disk quota, independent of
+  the job's priced `disk` — but that is a hard cap only when a positive per-bucket quota is
+  configured **and** kernel enforcement is available; otherwise writes are not hard-capped (which
+  is why `rw` mounts are refused unless an enforced quota exists). See
+  [persistent storage](persistentStorage.md#mounting-whole-buckets-into-compute-jobs-and-services).
 
 ---
 
@@ -346,6 +354,8 @@ then define the GPU with `init.advanced` instead of `deviceRequests`:
   "constraints": [{ "id": "ram", "min": 4 }, { "id": "cpu", "min": 2 }]
 }
 ```
+
+> **Note — a custom `seccomp` makes writable bucket mounts REFUSED by default.** When an environment's `advanced.SecurityOpt` supplies its own `seccomp=` (including `seccomp: unconfined` as above), the node cannot also add the per-bucket quota seccomp guard — a container takes a single seccomp profile. On such an environment a job with a writable bucket mount (an `rw` `buckets[]` entry, or an `outputBucketId`) could re-tag its files' project id and escape its disk quota, so — **when hard per-bucket quotas are in effect** — the node now **refuses** that job rather than running it unguarded (it fails with a data-provisioning error). To run writable-bucket workloads on such an environment you must either drop the custom `seccomp=` (letting the node attach its guard), supply a custom profile that itself denies the project-id ioctls (`FS_IOC_FSSETXATTR`, `FS_IOC_SETFLAGS`, `FS_IOC32_SETFLAGS`) and the `file_setattr` syscall **and** set `C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET=true` to assert that it does, or request the bucket mount as `ro`. See [persistentStorage.md](./persistentStorage.md).
 
 ### Intel Arc
 

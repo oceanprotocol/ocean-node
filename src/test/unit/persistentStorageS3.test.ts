@@ -25,15 +25,27 @@ class MemoryBucketRegistry implements BucketRegistry {
     bucketId: string,
     owner: string,
     accessListJson: string,
+    writeAccessListJson: string | null,
     createdAt: number,
-    label: string | null
+    label: string | null,
+    maxSizeBytes?: number | null,
+    projectId?: number | null
   ): Promise<void> {
     const existing = this.rows.get(bucketId)
     if (existing) {
       existing.accessListJson = accessListJson
       return
     }
-    this.rows.set(bucketId, { bucketId, owner, accessListJson, createdAt, label })
+    this.rows.set(bucketId, {
+      bucketId,
+      owner,
+      accessListJson,
+      writeAccessListJson: writeAccessListJson ?? null,
+      createdAt,
+      label,
+      maxSizeBytes: maxSizeBytes ?? null,
+      projectId: projectId ?? null
+    })
   }
 
   async getBucket(bucketId: string): Promise<BucketRow | null> {
@@ -44,6 +56,18 @@ class MemoryBucketRegistry implements BucketRegistry {
     return [...this.rows.values()]
       .filter((r) => r.owner === owner)
       .sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  async listAllBuckets(): Promise<BucketRow[]> {
+    return [...this.rows.values()].sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  async getMaxProjectId(): Promise<number> {
+    let max = 0
+    for (const r of this.rows.values()) {
+      if (typeof r.projectId === 'number' && r.projectId > max) max = r.projectId
+    }
+    return max
   }
 
   async deleteBucket(bucketId: string): Promise<boolean> {
@@ -58,6 +82,19 @@ class MemoryBucketRegistry implements BucketRegistry {
     const row = this.rows.get(bucketId)
     if (!row || row.owner !== owner) return false
     row.label = label
+    return true
+  }
+
+  async updateBucketQuota(
+    bucketId: string,
+    owner: string | null,
+    maxSizeBytes: number | null,
+    projectId: number | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row || (owner !== null && row.owner !== owner)) return false
+    row.maxSizeBytes = maxSizeBytes
+    row.projectId = projectId
     return true
   }
 }
@@ -209,6 +246,7 @@ async function seedBucket(
     bucketId,
     owner,
     JSON.stringify(accessList),
+    JSON.stringify([]),
     Math.floor(Date.now() / 1000),
     'label'
   )

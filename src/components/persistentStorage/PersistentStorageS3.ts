@@ -24,6 +24,7 @@ import {
 import type { AccessList } from '../../@types/AccessList.js'
 import type { OceanNodeConfig } from '../../@types/OceanNode.js'
 import type {
+  BucketMountMode,
   DockerMountObject,
   PersistentStorageS3Options,
   PersistentStorageObject
@@ -208,7 +209,8 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
   async createNewBucket(
     accessList: AccessList[],
     owner: string,
-    label?: string
+    label?: string,
+    writeAccessList?: AccessList[]
   ): Promise<CreateBucketResult> {
     // Verify S3 is reachable before registering a bucket the operator cannot actually serve.
     await this.init()
@@ -219,10 +221,13 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       label && label.trim()
         ? label.trim()
         : uniqueNamesGenerator({ dictionaries: [adjectives, animals], separator: '-' })
+    // Persist the read AND write access lists, mirroring the localfs backend (bucket sharing).
+    // S3 applies no kernel disk quota, so maxSizeBytes/projectId are left at their defaults.
     await super.dbUpsertBucket(
       bucketId,
       owner,
       JSON.stringify(accessList ?? []),
+      JSON.stringify(writeAccessList ?? []),
       createdAt,
       finalLabel
     )
@@ -465,6 +470,21 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     await this.ensureBucketExists(bucketId)
     await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
     return this.buildVolumeMount(bucketId, '/data/outputs', false)
+  }
+
+  // Whole-bucket user mounts (buckets[]) are not supported on the S3 backend: the compute/service
+  // paths mount a getDockerBucketMountObject result directly (no rclone-volume materialisation for
+  // the per-bucket case), so this fails closed. Use the localfs backend for user-mounted buckets;
+  // per-file S3 assets and the S3 output bucket are supported via staging / getDockerOutputMountObject.
+  // eslint-disable-next-line require-await
+  async getDockerBucketMountObject(
+    _bucketId: string,
+    _consumerAddress: string,
+    _mode: BucketMountMode
+  ): Promise<DockerMountObject> {
+    throw new Error(
+      'Whole-bucket user mounts are not supported on the S3 persistent-storage backend'
+    )
   }
 
   async getFileChecksum(

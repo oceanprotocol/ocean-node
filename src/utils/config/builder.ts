@@ -20,7 +20,10 @@ import { create256Hash } from '../crypt.js'
 import { dbConfigurationProblem } from '../database.js'
 import { CONFIG_LOGGER } from '../logging/common.js'
 import { redactUrls, safeStringify } from '../logging/redact.js'
-import { OceanNodeConfigSchema } from './schemas.js'
+import {
+  OceanNodeConfigSchema,
+  PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES
+} from './schemas.js'
 import { booleanFromString } from './transforms.js'
 import { ENV_TO_CONFIG_MAPPING } from './constants.js'
 import { isPolicyServerConfigured } from '../config.js'
@@ -626,6 +629,60 @@ function buildConfigFromBaseConfig(
       )
     }
     delete config.PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING
+  }
+
+  // PERSISTENT_STORAGE_QUOTA_ENFORCED overrides persistentStorage.quotaEnforced (bool).
+  // Parse strictly and case-insensitively: the shared booleanFromString only matches lowercase
+  // `true`/`1`/`yes`, so `TRUE` would resolve to false and SILENTLY DISABLE an enforced config —
+  // a fail-open for a security control. An unrecognized value must not override the configured
+  // value either; log it and keep whatever the config file set.
+  if (config.PERSISTENT_STORAGE_QUOTA_ENFORCED !== undefined) {
+    if (config.persistentStorage) {
+      const raw = String(config.PERSISTENT_STORAGE_QUOTA_ENFORCED).trim().toLowerCase()
+      if (['true', '1', 'yes'].includes(raw)) {
+        config.persistentStorage.quotaEnforced = true
+      } else if (['false', '0', 'no'].includes(raw)) {
+        config.persistentStorage.quotaEnforced = false
+      } else if (raw !== '') {
+        CONFIG_LOGGER.error(
+          `PERSISTENT_STORAGE_QUOTA_ENFORCED="${config.PERSISTENT_STORAGE_QUOTA_ENFORCED}" is not a ` +
+            `recognized boolean; keeping the configured value (${config.persistentStorage.quotaEnforced === true})`
+        )
+      }
+    }
+    delete config.PERSISTENT_STORAGE_QUOTA_ENFORCED
+  }
+
+  // PERSISTENT_STORAGE_MAX_BUCKET_SIZE overrides persistentStorage.maxBucketSizeBytes (bytes).
+  if (config.PERSISTENT_STORAGE_MAX_BUCKET_SIZE !== undefined) {
+    if (config.persistentStorage) {
+      const raw = config.PERSISTENT_STORAGE_MAX_BUCKET_SIZE
+      // An empty / whitespace-only override counts as "unset" and must NOT clobber a configured
+      // value: Number('') is 0, which would silently drop a positive maxBucketSizeBytes to 0 (no
+      // quota). An explicit '0' stays valid so an operator can deliberately disable the quota.
+      if (typeof raw !== 'string' || raw.trim() !== '') {
+        const parsed = Number(raw)
+        // Require a nonnegative safe integer (bytes). Do NOT floor: this runs after schema
+        // validation, so flooring a fractional value like 0.5 would silently become 0 (no quota)
+        // and reconcile would then clear existing kernel caps. Reject it and keep the config value.
+        // A positive value must also clear the minimum (see PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES):
+        // this override bypasses the schema refine, and a sub-512-byte limit rounds down to
+        // "unlimited" on XFS — reject it rather than silently leave buckets uncapped.
+        if (
+          Number.isSafeInteger(parsed) &&
+          parsed >= 0 &&
+          (parsed === 0 || parsed >= PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES)
+        ) {
+          config.persistentStorage.maxBucketSizeBytes = parsed
+        } else {
+          CONFIG_LOGGER.error(
+            `PERSISTENT_STORAGE_MAX_BUCKET_SIZE="${raw}" is not 0 or a byte count >= ` +
+              `${PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES} (1 MiB); keeping the configured value`
+          )
+        }
+      }
+    }
+    delete config.PERSISTENT_STORAGE_MAX_BUCKET_SIZE
   }
 
   // Post-processing transformations

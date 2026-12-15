@@ -150,6 +150,11 @@ computeRoutes.post(`${SERVICES_API_BASE_PATH}/compute`, async (req, res) => {
     if (req.body.outputBucketId) {
       startComputeTask.outputBucketId = req.body.outputBucketId
     }
+    // Pass buckets through as-is (no coercion): a malformed value must reach
+    // validateBucketMounts and return 400, not be silently dropped.
+    if (req.body.buckets !== undefined) {
+      startComputeTask.buckets = req.body.buckets
+    }
 
     const response = await new PaidComputeStartHandler(req.oceanNode).handle(
       startComputeTask
@@ -198,6 +203,9 @@ computeRoutes.post(`${SERVICES_API_BASE_PATH}/freeCompute`, async (req, res) => 
     }
     if (req.body.outputBucketId) {
       startComputeTask.outputBucketId = req.body.outputBucketId
+    }
+    if (req.body.buckets !== undefined) {
+      startComputeTask.buckets = req.body.buckets
     }
 
     const response = await new FreeComputeStartHandler(req.oceanNode).handle(
@@ -521,6 +529,8 @@ computeRoutes.post(`${SERVICES_API_BASE_PATH}/serviceStart`, async (req, res) =>
     metadata: req.body.metadata ?? undefined,
     secureTls: req.body.secureTls ?? undefined,
     outputBucketId: (req.body.outputBucketId as string) || undefined,
+    // Pass buckets as-is (no coercion) so a malformed value reaches validateBucketMounts (400).
+    buckets: req.body.buckets ?? undefined,
     payment: req.body.payment,
     // Tri-state preserved: undefined = use node config, [] = no providers, array = use these.
     subsidyProviders: req.body.subsidyProviders as string[] | undefined,

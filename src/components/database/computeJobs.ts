@@ -78,6 +78,10 @@ export function jobToBody(job: DBComputeJob): any {
     encryptedDockerRegistryAuth: job.encryptedDockerRegistryAuth,
     output: job.output,
     outputBucketId: job.outputBucketId,
+    // Whole-bucket mounts MUST round-trip through the body: the restart / node-restart resume
+    // mount loop (compute_engine_docker) reads the PERSISTED job.buckets to re-bind them, so
+    // dropping them here would silently un-mount every rw/ro bucket on a resumed job.
+    buckets: job.buckets,
     jobIdHash: job.jobIdHash,
     buildStartTimestamp: job.buildStartTimestamp,
     buildStopTimestamp: job.buildStopTimestamp,

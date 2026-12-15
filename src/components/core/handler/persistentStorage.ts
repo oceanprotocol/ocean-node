@@ -11,6 +11,7 @@ import type {
 } from '../../../@types/commands.js'
 import {
   PersistentStorageAccessDeniedError,
+  PersistentStorageQuotaExceededError,
   type PersistentStorageFactory
 } from '../../persistentStorage/PersistentStorageFactory.js'
 import type { P2PCommandResponse } from '../../../@types/OceanNode.js'
@@ -65,6 +66,14 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
         'Invalid parameter: "accessLists" must be an array of objects'
       )
     }
+    if (
+      command.writeAccessLists !== undefined &&
+      !Array.isArray(command.writeAccessLists)
+    ) {
+      return buildInvalidRequestMessage(
+        'Invalid parameter: "writeAccessLists" must be an array of objects'
+      )
+    }
     const labelError = validateOptionalLabel(command.label)
     if (labelError) return labelError
     return { valid: true }
@@ -85,13 +94,17 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
 
     try {
       const storage = requirePersistentStorage(this)
-      if (task.accessLists.length > 0 && !storage.isBucketSharingAllowed()) {
+      const writeAccessLists = task.writeAccessLists ?? []
+      if (
+        (task.accessLists.length > 0 || writeAccessLists.length > 0) &&
+        !storage.isBucketSharingAllowed()
+      ) {
         return {
           stream: null,
           status: {
             httpStatus: 400,
             error:
-              'Bucket sharing is disabled on this node: "accessLists" must be an empty array'
+              'Bucket sharing is disabled on this node: "accessLists" and "writeAccessLists" must be empty arrays'
           }
         }
       }
@@ -131,7 +144,8 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
       const result = await storage.createNewBucket(
         task.accessLists,
         ownerNormalized,
-        task.label
+        task.label,
+        writeAccessLists
       )
       return {
         stream: Readable.from(JSON.stringify(result)),
@@ -397,6 +411,10 @@ export class PersistentStorageUploadFileHandler extends CommandHandler {
           status: { httpStatus: 403, error: e.message }
         }
       }
+      if (e instanceof PersistentStorageQuotaExceededError) {
+        // 507 Insufficient Storage: the bucket quota (or host disk) is full.
+        return { stream: null, status: { httpStatus: 507, error: e.message } }
+      }
       const message = e instanceof Error ? e.message : String(e)
       logHandlerError('PersistentStorageUploadFileHandler', message)
       return { stream: null, status: { httpStatus: 500, error: message } }
@@ -503,15 +521,18 @@ export class PersistentStorageDownloadFileHandler extends CommandHandler {
       }
 
       if (offset > 0) {
-        // Partial read: the total size is required to validate the range and emit a correct
-        // Content-Range. getFileInfo also enforces the ACL and file existence.
-        const info = await storage.getFileInfo(
+        // Partial read. getReadableStreamWithInfo returns the body AND its size/mtime from the SAME
+        // open descriptor (enforcing the ACL + file existence), so the Content-Range we emit
+        // describes exactly the bytes streamed — a writer cannot swap the file between a size read
+        // and the body open (C9).
+        const { stream, size } = await storage.getReadableStreamWithInfo(
           task.bucketId,
           task.fileName,
-          ownerNormalized
+          ownerNormalized,
+          offset
         )
-        const size = info?.size
         if (typeof size !== 'number') {
+          ;(stream as any)?.destroy?.()
           return {
             stream: null,
             status: {
@@ -521,7 +542,8 @@ export class PersistentStorageDownloadFileHandler extends CommandHandler {
           }
         }
         if (offset >= size) {
-          // RFC 7233: a first-byte-pos at or past the end is unsatisfiable.
+          // RFC 7233: a first-byte-pos at or past the end is unsatisfiable. Discard the fd we opened.
+          ;(stream as any)?.destroy?.()
           return {
             stream: null,
             status: {
@@ -531,13 +553,6 @@ export class PersistentStorageDownloadFileHandler extends CommandHandler {
             }
           }
         }
-        // getReadableStream enforces the bucket ACL (throws PersistentStorageAccessDeniedError).
-        const stream = await storage.getReadableStream(
-          task.bucketId,
-          task.fileName,
-          ownerNormalized,
-          offset
-        )
         headers['Content-Range'] = `bytes ${offset}-${size - 1}/${size}`
         headers['Content-Length'] = String(size - offset)
         return {
@@ -546,25 +561,16 @@ export class PersistentStorageDownloadFileHandler extends CommandHandler {
         }
       }
 
-      // Full download (offset 0 / no Range).
-      // getReadableStream enforces the bucket ACL (throws PersistentStorageAccessDeniedError).
-      const stream = await storage.getReadableStream(
+      // Full download (offset 0 / no Range). getReadableStreamWithInfo enforces the bucket ACL
+      // (throws PersistentStorageAccessDeniedError) and returns size from the SAME fd as the body,
+      // so Content-Length matches the streamed bytes exactly (C9).
+      const { stream, size } = await storage.getReadableStreamWithInfo(
         task.bucketId,
         task.fileName,
         ownerNormalized
       )
-      // Best-effort Content-Length; skip if stat is unavailable.
-      try {
-        const info = await storage.getFileInfo(
-          task.bucketId,
-          task.fileName,
-          ownerNormalized
-        )
-        if (typeof info?.size === 'number') {
-          headers['Content-Length'] = String(info.size)
-        }
-      } catch {
-        // no-op: streaming without Content-Length is fine
+      if (typeof size === 'number') {
+        headers['Content-Length'] = String(size)
       }
 
       return {

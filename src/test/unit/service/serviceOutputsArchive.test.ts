@@ -704,7 +704,7 @@ describe('service /data/outputs archives', () => {
       const old = outputsContainer('old')
       const created = newContainer()
       const engine = restartEngine(old, created)
-      engine.serviceOutputMounts = sinon.stub().resolves([])
+      engine.serviceBucketMounts = sinon.stub().resolves([])
       const job = makeJob({ containerId: 'old', outputBucketId: 'bucket-1' })
 
       await engine.doRestartService(job)
