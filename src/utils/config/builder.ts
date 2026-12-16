@@ -293,6 +293,9 @@ const CONFIG_SECRET_KEYS = new Set([
   // S3 persistent-storage credentials (schemas.ts persistentStorage options)
   'accessKeyId',
   'secretAccessKey',
+  // RGW admin credentials for the S3 realBucket layout (schemas.ts persistentStorage options)
+  'adminAccessKeyId',
+  'adminSecretAccessKey',
   // docker registry auth: base64(user:pass) (schemas.ts dockerRegistrysAuth.*.auth)
   'auth',
   // env vars the operator injects into every C2D container - may carry API keys/tokens under
@@ -775,7 +778,12 @@ function maskConfigSecrets(value: any, key: string = ''): any {
 // Placeholder written in place of a redacted secret in admin config echoes.
 export const HIDDEN_SECRET_PLACEHOLDER = '[*** HIDDEN CONTENT ***]'
 
-const PERSISTENT_STORAGE_SECRET_KEYS = ['secretAccessKey', 'accessKeyId'] as const
+const PERSISTENT_STORAGE_SECRET_KEYS = [
+  'secretAccessKey',
+  'accessKeyId',
+  'adminSecretAccessKey',
+  'adminAccessKeyId'
+] as const
 
 // Parse the string forms of `persistentStorage` that PersistentStorageConfigSchema accepts (a plain
 // JSON object string, a double-encoded JSON string, and a single-quoted variant), to an object.

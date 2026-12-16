@@ -51,6 +51,36 @@ export interface PersistentStorageS3Options {
    * that per-job quota. Omitted means no fallback cap (the cache is then bounded only by host disk).
    */
   vfsCacheMaxSize?: string
+  /**
+   * Backend layout.
+   * - `'prefix'` (default): every logical bucket shares the one real `bucket`, keyed by a
+   *   `<objectKey>/buckets/<bucketId>/` prefix. Per-bucket size is NOT hard-enforced by the node
+   *   (a remote-side quota, if any, applies to the whole shared bucket).
+   * - `'realBucket'` (**Ceph RGW only**): one real S3 bucket per logical bucket, named
+   *   `<realBucketPrefix><bucketId>`, with a hard per-bucket quota set through the RGW Admin Ops API.
+   *   Requires `adminAccessKeyId`, `adminSecretAccessKey` and `bucketOwnerUid`. On AWS/MinIO/etc. the
+   *   quota call will not work, so this mode is unsupported there — keep `'prefix'`.
+   */
+  mode?: 'prefix' | 'realBucket'
+  /** RGW Admin Ops base endpoint. Defaults to `endpoint`. Only used in `'realBucket'` mode. */
+  adminEndpoint?: string
+  /** URL path segment of the RGW Admin Ops API. Defaults to `'admin'`. */
+  adminPath?: string
+  /** RGW admin user access key (caps `buckets=write`). Required for `'realBucket'` mode. */
+  adminAccessKeyId?: string
+  /** RGW admin user secret key. Required for `'realBucket'` mode. */
+  adminSecretAccessKey?: string
+  /**
+   * RGW user id (uid) that owns the data buckets (the `accessKeyId` user's uid). Required for
+   * `'realBucket'` mode: the Admin Ops quota call is scoped to this uid + bucket.
+   */
+  bucketOwnerUid?: string
+  /**
+   * Name prefix for the per-logical-bucket real buckets in `'realBucket'` mode. Default `'on-ps-'`.
+   * Must keep the full name (`<prefix><bucketId>`, bucketId is a 36-char UUID) DNS-compliant and
+   * ≤ 63 chars, i.e. the prefix must be lowercase, ≤ 26 chars.
+   */
+  realBucketPrefix?: string
 }
 
 export interface PersistentStorageConfig {

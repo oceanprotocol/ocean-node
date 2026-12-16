@@ -11,6 +11,7 @@ import { parseMemoryTotalToBytes } from '../../components/c2d/gpu/types.js'
 import { parsePassContainerEnvs } from '../../components/c2d/containerEnvs.js'
 import { booleanFromString, jsonFromString } from './transforms.js'
 import { parseAllowedRange } from '../safeUrl.js'
+import { isValidRealBucketPrefix } from '../../components/persistentStorage/realBucketNaming.js'
 import {
   DEFAULT_BOOTSTRAP_ADDRESSES,
   DEFAULT_RATE_LIMIT_PER_MINUTE,
@@ -390,6 +391,77 @@ export const PersistentStorageConfigSchema = z
             'persistentStorage.options.vfsCacheMaxSize must be a string when provided',
           path: ['options', 'vfsCacheMaxSize']
         })
+      }
+      // Optional string fields for the S3 backend layout / RGW Admin Ops.
+      for (const key of [
+        'adminEndpoint',
+        'adminPath',
+        'adminAccessKeyId',
+        'adminSecretAccessKey',
+        'bucketOwnerUid',
+        'realBucketPrefix'
+      ]) {
+        const v = (data.options as any)[key]
+        if (v !== undefined && typeof v !== 'string') {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `persistentStorage.options.${key} must be a string when provided`,
+            path: ['options', key]
+          })
+        }
+      }
+      // mode selects the backend layout; only two values are valid.
+      const { mode } = data.options as any
+      if (mode !== undefined && mode !== 'prefix' && mode !== 'realBucket') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "persistentStorage.options.mode must be 'prefix' or 'realBucket'",
+          path: ['options', 'mode']
+        })
+      }
+      // realBucket mode (Ceph RGW) hard-caps each bucket via the Admin Ops API, which needs admin
+      // credentials and the owning uid. Fail fast at startup if any is missing.
+      if (mode === 'realBucket') {
+        for (const key of [
+          'adminAccessKeyId',
+          'adminSecretAccessKey',
+          'bucketOwnerUid'
+        ]) {
+          const v = (data.options as any)[key]
+          if (typeof v !== 'string' || !v) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `persistentStorage.options.${key} is required when mode is 'realBucket'`,
+              path: ['options', key]
+            })
+          }
+        }
+        // realBucket mode's whole purpose is a hard per-bucket cap. Without a positive per-bucket size
+        // every bucket would be created uncapped (fail-open), so require it (fail closed at startup).
+        if (!(
+          typeof data.maxBucketSizeBytes === 'number' && data.maxBucketSizeBytes > 0
+        )) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message:
+              "persistentStorage.maxBucketSizeBytes must be a positive byte count when options.mode is 'realBucket' (the per-bucket hard quota); otherwise buckets would be created uncapped",
+            path: ['maxBucketSizeBytes']
+          })
+        }
+        // realBucketPrefix is concatenated with a 36-char UUID to form the real bucket name, so it must
+        // yield a DNS-compliant name. Validate with the SAME rule the backend constructor enforces.
+        const { realBucketPrefix } = data.options as any
+        if (
+          realBucketPrefix !== undefined &&
+          !isValidRealBucketPrefix(realBucketPrefix)
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message:
+              "persistentStorage.options.realBucketPrefix must be a lowercase DNS-safe prefix (only [a-z0-9.-], starting alphanumeric, no '..', short enough to leave room for the 36-char bucket id)",
+            path: ['options', 'realBucketPrefix']
+          })
+        }
       }
     }
   })
