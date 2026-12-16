@@ -56,7 +56,9 @@ function tarOf(content: Buffer): Promise<Buffer> {
   pack.finalize()
   const chunks: Buffer[] = []
   return new Promise((resolve, reject) => {
-    pack.on('data', (c: Buffer) => chunks.push(c))
+    pack.on('data', (c) => {
+      chunks.push(c as Buffer)
+    })
     pack.on('end', () => resolve(Buffer.concat(chunks)))
     pack.on('error', reject)
   })
