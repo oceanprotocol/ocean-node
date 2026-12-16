@@ -13,6 +13,12 @@ export type BucketRow = {
   // The XFS/ext4 project id tagged on the bucket subtree, so startup can reconcile the
   // kernel limit from this row. null/undefined ⇒ no quota applied.
   projectId?: number | null
+  // S3 `realBucket` mode only: the dedicated real S3 bucket that physically backs this logical
+  // bucket, recorded AT CREATE TIME (persisted layout marker). It is the ground truth for which
+  // layout — and which real bucket name/prefix — a bucket was created under, so the startup layout
+  // guard reads it instead of reconstructing the name from mutable config. null/undefined ⇒ the
+  // bucket was created under `prefix` mode (shared bucket, key prefix) or by a non-S3 backend.
+  realBucketName?: string | null
 }
 
 // persistent-storage bucket metadata; the bucket files live in the storage backend
@@ -26,7 +32,8 @@ export interface BucketRegistry {
     createdAt: number,
     label: string | null,
     maxSizeBytes?: number | null,
-    projectId?: number | null
+    projectId?: number | null,
+    realBucketName?: string | null
   ): Promise<void>
   getBucket(bucketId: string): Promise<BucketRow | null>
   // exact owner match, createdAt ascending

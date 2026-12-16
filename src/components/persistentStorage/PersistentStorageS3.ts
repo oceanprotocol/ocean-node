@@ -285,7 +285,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     // Refuse to serve if options.mode no longer matches the layout the existing buckets were created
     // under: a silent mode flip on a populated node would re-route every op to the wrong bucket/key
     // (NoSuchBucket / NoSuchKey) and strand the old data. Run once, before the client is published.
-    await this.verifyLayoutForMode(client)
+    await this.verifyLayoutForMode()
     this.client = client
     CORE_LOGGER.info(
       `PersistentStorageS3 initialized (mode=${this.options.mode ?? 'prefix'}, ` +
@@ -299,73 +299,53 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
   }
 
   /**
-   * Guard against a silent `options.mode` change on a populated node. In `realBucket` mode each logical
-   * bucket is its own real bucket; in `prefix` mode they share one bucket under a key prefix. If the
-   * registry already holds buckets but the storage layout does not match the configured mode, every
-   * subsequent op would target the wrong bucket/key (NoSuchBucket / NoSuchKey) and the existing data
-   * would be orphaned. Detect the mismatch from the storage itself and refuse to start (fail closed)
-   * rather than silently stranding data. Takes the client explicitly so it can run inside buildClient
-   * before `this.client` is published (and be unit-tested with an injected client).
+   * Guard against a silent `options.mode` (or `realBucketPrefix`) change on a populated node. In
+   * `realBucket` mode each logical bucket is its own real bucket; in `prefix` mode they share one bucket
+   * under a key prefix. If the registry already holds buckets but the storage layout does not match the
+   * configured mode/prefix, every subsequent op would target the wrong bucket/key (NoSuchBucket /
+   * NoSuchKey) and the existing data would be orphaned. Checked authoritatively from the persisted
+   * per-bucket layout marker (`row.realBucketName`), so it refuses to start (fail closed) rather than
+   * silently stranding data. Runs before `this.client` is published.
    */
-  private async verifyLayoutForMode(client: S3Client): Promise<void> {
-    // This guard exists to fail CLOSED. An inconclusive signal (registry unreachable, a 5xx or a
-    // transport error on the probe) is NOT proof of a layout, so let it propagate: init() clears its
-    // cached promise on rejection, so the next op retries instead of the client being published with a
-    // wrong-layout assumption that would orphan existing data. Reading a transient failure as "no
-    // existing buckets" / "no real bucket" is exactly the fail-open this is meant to prevent.
+  private async verifyLayoutForMode(): Promise<void> {
+    // Authoritative, registry-only check against the persisted layout marker (row.realBucketName)
+    // recorded at create time — no S3 probe, so it checks EVERY row (not just the first), needs no
+    // ListBuckets permission, and is immune to a transient 5xx or a later realBucketPrefix change
+    // mis-deriving a name. A registry read failure propagates (fail closed): init() clears its cached
+    // promise on rejection, so the next op retries rather than serving on a wrong-layout assumption.
+    //
+    // The marker is the ground truth for the layout a bucket was created under: a non-null value means
+    // 'realBucket' (and names the exact real bucket); null/undefined means 'prefix' (or a pre-marker
+    // row — realBucket mode never shipped without the marker, so an absent marker is always prefix
+    // data). Each existing row must match the configured mode, and in realBucket mode the recorded
+    // name must still equal what the current config derives, or an op would target the wrong bucket.
     const rows: BucketRow[] = await this.dbListAllBuckets()
-    if (!rows.length) return
-
-    if (this.realBucketMode) {
-      // Expect a dedicated real bucket per logical bucket. Only an authoritative, SUCCESSFUL listing
-      // that contains none of them proves the data was created under 'prefix' mode (or the real buckets
-      // are gone) — switching to realBucket would orphan it, so refuse. A failed ListBuckets propagates.
-      const resp = await client.send(new ListBucketsCommand({}))
-      const present = new Set(
-        (resp.Buckets ?? []).map((b: any) => b?.Name).filter((n: any): n is string => !!n)
-      )
-      const anyMatch = rows.some((r) => present.has(this.realBucketName(r.bucketId)))
-      if (!anyMatch) {
+    for (const row of rows) {
+      const marker = row.realBucketName ?? null
+      if (this.realBucketMode) {
+        if (!marker) {
+          throw new Error(
+            "Persistent storage S3 mode is 'realBucket' but bucket " +
+              `${row.bucketId} was created under 'prefix' mode (no real bucket). Refusing to start ` +
+              'to avoid orphaning data; restore the previous options.mode or migrate the buckets.'
+          )
+        }
+        const derived = this.realBucketName(row.bucketId)
+        if (marker !== derived) {
+          throw new Error(
+            `Persistent storage S3 realBucketPrefix changed: bucket ${row.bucketId} was created as ` +
+              `'${marker}' but the current config would address '${derived}'. Refusing to start to ` +
+              'avoid stranding data; restore the previous realBucketPrefix or migrate the buckets.'
+          )
+        }
+      } else if (marker) {
         throw new Error(
-          "Persistent storage S3 mode is 'realBucket' but none of the existing buckets has a " +
-            'matching real bucket — they were created under a different layout. Refusing to start ' +
-            'to avoid orphaning data; restore the previous options.mode or migrate the buckets.'
-        )
-      }
-    } else {
-      // prefix mode: if a per-bucket real bucket exists for an existing logical bucket, the data was
-      // created under 'realBucket' mode — switching to prefix would strand it. Probe one row. Only a
-      // definitive 4xx (not-found, or forbidden — a real bucket of ours would HEAD 200, not 403) proves
-      // the real bucket is absent and prefix mode may proceed; a 5xx / transport error is inconclusive
-      // and propagates (fail closed), so a transient blip is never read as a safe prefix layout.
-      const probe = this.realBucketName(rows[0].bucketId)
-      let realBucketExists = false
-      try {
-        await client.send(new HeadBucketCommand({ Bucket: probe }))
-        realBucketExists = true
-      } catch (e: any) {
-        if (PersistentStorageS3.isInconclusiveProbeError(e)) throw e
-        realBucketExists = false
-      }
-      if (realBucketExists) {
-        throw new Error(
-          "Persistent storage S3 mode is 'prefix' but a per-bucket real bucket exists for an " +
-            "existing logical bucket — data was created under 'realBucket' mode. Refusing to start " +
-            'to avoid stranding it; restore options.mode=realBucket or migrate the buckets.'
+          "Persistent storage S3 mode is 'prefix' but bucket " +
+            `${row.bucketId} was created under 'realBucket' mode (real bucket '${marker}'). Refusing ` +
+            'to start to avoid stranding it; restore options.mode=realBucket or migrate the buckets.'
         )
       }
     }
-  }
-
-  /**
-   * Whether an S3 probe error is inconclusive about a bucket's existence. A definitive client response
-   * (any 4xx: `NotFound`/`NoSuchBucket` → absent, `403` → exists but not ours / no access) answers the
-   * question; a 5xx or a transport error with no HTTP status does not, so the layout guard must fail
-   * closed on it rather than assume absence.
-   */
-  private static isInconclusiveProbeError(e: any): boolean {
-    const status: number | undefined = e?.$metadata?.httpStatusCode
-    return !(typeof status === 'number' && status >= 400 && status < 500)
   }
 
   /**
@@ -448,13 +428,18 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       }
       // Persist the read AND write access lists, mirroring the localfs backend (bucket sharing).
       // S3 applies no kernel disk quota, so maxSizeBytes/projectId are left at their defaults.
+      // realBucket mode records the dedicated real bucket name as the persisted layout marker (the
+      // startup guard reads it instead of re-deriving the name from config); prefix mode records null.
       await super.dbUpsertBucket(
         bucketId,
         owner,
         JSON.stringify(accessList ?? []),
         JSON.stringify(writeAccessList ?? []),
         createdAt,
-        finalLabel
+        finalLabel,
+        null,
+        null,
+        this.realBucketMode ? this.realBucketName(bucketId) : null
       )
     } catch (e) {
       // Roll back the just-created real bucket so a failed quota/registry write does not leak a bucket.

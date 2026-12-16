@@ -321,7 +321,8 @@ export abstract class PersistentStorageFactory {
     createdAt: number,
     label: string | null,
     maxSizeBytes: number | null = null,
-    projectId: number | null = null
+    projectId: number | null = null,
+    realBucketName: string | null = null
   ): Promise<void> {
     return this.buckets.upsertBucket(
       bucketId,
@@ -331,7 +332,8 @@ export abstract class PersistentStorageFactory {
       createdAt,
       label,
       maxSizeBytes,
-      projectId
+      projectId,
+      realBucketName
     )
   }
 

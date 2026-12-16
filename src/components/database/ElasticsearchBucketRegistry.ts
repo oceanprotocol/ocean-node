@@ -25,7 +25,8 @@ function toRow(bucketId: string, doc: BucketDoc): BucketRow {
     createdAt: doc.createdAt,
     label: doc.label ?? null,
     maxSizeBytes: doc.maxSizeBytes ?? null,
-    projectId: doc.projectId ?? null
+    projectId: doc.projectId ?? null,
+    realBucketName: doc.realBucketName ?? null
   }
 }
 
@@ -51,7 +52,8 @@ export class ElasticsearchBucketRegistry implements BucketRegistry {
     createdAt: number,
     label: string | null,
     maxSizeBytes: number | null = null,
-    projectId: number | null = null
+    projectId: number | null = null,
+    realBucketName: string | null = null
   ): Promise<void> {
     const upsert: BucketDoc = {
       owner,
@@ -60,7 +62,8 @@ export class ElasticsearchBucketRegistry implements BucketRegistry {
       createdAt,
       label,
       maxSizeBytes,
-      projectId
+      projectId,
+      realBucketName
     }
     const client = await this.client()
     await client.update({

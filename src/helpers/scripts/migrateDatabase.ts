@@ -240,7 +240,9 @@ async function stateTables(
           Number(createdAt),
           label,
           b.maxSizeBytes ?? null,
-          b.projectId ?? null
+          b.projectId ?? null,
+          // preserve the S3 realBucket layout marker, else a migrated node would refuse to start
+          b.realBucketName ?? null
         )
         await target.buckets.updateBucketLabel(bucketId, owner, label)
       },

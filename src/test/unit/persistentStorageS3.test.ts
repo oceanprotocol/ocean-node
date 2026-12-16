@@ -31,7 +31,8 @@ class MemoryBucketRegistry implements BucketRegistry {
     createdAt: number,
     label: string | null,
     maxSizeBytes?: number | null,
-    projectId?: number | null
+    projectId?: number | null,
+    realBucketName?: string | null
   ): Promise<void> {
     const existing = this.rows.get(bucketId)
     if (existing) {
@@ -46,7 +47,8 @@ class MemoryBucketRegistry implements BucketRegistry {
       createdAt,
       label,
       maxSizeBytes: maxSizeBytes ?? null,
-      projectId: projectId ?? null
+      projectId: projectId ?? null,
+      realBucketName: realBucketName ?? null
     })
   }
 
@@ -132,12 +134,8 @@ class MockS3Client {
   public listContents: Array<{ Key: string; Size: number; LastModified: Date }> = []
   // When set, HeadObject rejects with this (AWS-style) error — used to test not-found mapping.
   public headError: { name?: string; status?: number } | null = null
-  // Buckets returned by ListBuckets (realBucket layout cross-check).
+  // Buckets returned by ListBuckets (realBucket connectivity probe).
   public buckets: string[] = []
-  // When set, ListBuckets rejects with this (AWS-style) error — used to test inconclusive layout probes.
-  public listBucketsError: { name?: string; status?: number } | null = null
-  // When set, HeadBucket rejects with this (AWS-style) error — used to test inconclusive layout probes.
-  public headBucketError: { name?: string; status?: number } | null = null
   // Bucket names for which HeadBucket should 404 (NotFound); others return {} (exist).
   public missingBuckets = new Set<string>()
   // When set, ListObjectsV2 rejects with this (AWS-style) error — used to test delete idempotency.
@@ -158,12 +156,6 @@ class MockS3Client {
     this.sent.push({ name, input: command.input })
     switch (name) {
       case 'HeadBucketCommand': {
-        if (this.headBucketError) {
-          const err: any = new Error(this.headBucketError.name ?? 'error')
-          err.name = this.headBucketError.name
-          err.$metadata = { httpStatusCode: this.headBucketError.status }
-          throw err
-        }
         if (this.missingBuckets.has(command.input.Bucket)) {
           const err: any = new Error('NotFound')
           err.name = 'NotFound'
@@ -238,15 +230,8 @@ class MockS3Client {
         return {}
       case 'DeleteObjectsCommand':
         return { Deleted: [], Errors: this.deleteObjectsErrors ?? [] }
-      case 'ListBucketsCommand': {
-        if (this.listBucketsError) {
-          const err: any = new Error(this.listBucketsError.name ?? 'error')
-          err.name = this.listBucketsError.name
-          err.$metadata = { httpStatusCode: this.listBucketsError.status }
-          throw err
-        }
+      case 'ListBucketsCommand':
         return { Buckets: this.buckets.map((Name) => ({ Name })) }
-      }
       default:
         throw new Error(`Unexpected command in mock: ${name}`)
     }
@@ -311,7 +296,8 @@ const FILE = 'data.bin'
 async function seedBucket(
   registry: MemoryBucketRegistry,
   owner = OWNER,
-  accessList: AccessList[] = []
+  accessList: AccessList[] = [],
+  realBucketName: string | null = null
 ): Promise<string> {
   const bucketId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
   await registry.upsertBucket(
@@ -320,7 +306,10 @@ async function seedBucket(
     JSON.stringify(accessList),
     JSON.stringify([]),
     Math.floor(Date.now() / 1000),
-    'label'
+    'label',
+    null,
+    null,
+    realBucketName
   )
   return bucketId
 }
@@ -1288,7 +1277,10 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
     expect(admin.calls[0].bucket).to.equal(REAL(res.bucketId))
     expect(admin.calls[0].uid).to.equal('ocean')
     expect(admin.calls[0].bytes).to.equal(10 * GiB)
-    expect(await registry.getBucket(res.bucketId)).to.not.equal(null)
+    const row = await registry.getBucket(res.bucketId)
+    expect(row).to.not.equal(null)
+    // the persisted layout marker records the real bucket name created for this logical bucket
+    expect(row?.realBucketName).to.equal(REAL(res.bucketId))
   })
 
   it('createNewBucket sets an abort-incomplete-multipart lifecycle rule on the real bucket', async () => {
@@ -1340,81 +1332,71 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
     expect(await registry.getBucket(bucketId)).to.equal(null)
   })
 
-  it('refuses to start in realBucket mode when existing buckets have no matching real bucket', async () => {
-    // prefix→realBucket flip on a populated node: a registry row exists but no on-ps-* real bucket does.
-    const { backend, registry, client } = makeRealBucketBackend()
-    await seedBucket(registry)
-    client.buckets = [] // ListBuckets returns none that match the logical bucket
+  // The layout guard reads the persisted per-bucket marker (row.realBucketName), not an S3 probe.
+  const SEED_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' // the id seedBucket uses
+  const SECOND_ID = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'
+
+  it('realBucket mode: starts when every row has a marker matching the current prefix', async () => {
+    const { backend, registry } = makeRealBucketBackend()
+    await seedBucket(registry, OWNER, [], REAL(SEED_ID))
+    await (backend as any).verifyLayoutForMode() // resolves, no throw
+  })
+
+  it('realBucket mode: refuses when a row has no marker (prefix-created data)', async () => {
+    const { backend, registry } = makeRealBucketBackend()
+    await seedBucket(registry, OWNER, [], null) // prefix-created row (null marker)
     let threw = false
     try {
-      await (backend as any).verifyLayoutForMode(client)
+      await (backend as any).verifyLayoutForMode()
     } catch (e: any) {
       threw = true
-      expect(e.message).to.match(/different layout|orphaning/i)
+      expect(e.message).to.match(/prefix|orphaning/i)
     }
     expect(threw).to.equal(true)
   })
 
-  it('starts in realBucket mode when an existing bucket has a matching real bucket', async () => {
-    const { backend, registry, client } = makeRealBucketBackend()
-    const bucketId = await seedBucket(registry)
-    client.buckets = [REAL(bucketId)]
-    await (backend as any).verifyLayoutForMode(client) // resolves, no throw
-  })
-
-  it('refuses to start in prefix mode when a per-bucket real bucket exists (realBucket→prefix flip)', async () => {
-    const { backend, registry, client } = makeBackend()
-    await seedBucket(registry)
-    // HeadBucket on the on-ps-* name returns {} (exists) by default → data was created in realBucket mode
+  it('realBucket mode: refuses when the marker does not match the current prefix (prefix changed)', async () => {
+    const { backend, registry } = makeRealBucketBackend()
+    await seedBucket(registry, OWNER, [], `old-prefix-${SEED_ID}`)
     let threw = false
     try {
-      await (backend as any).verifyLayoutForMode(client)
+      await (backend as any).verifyLayoutForMode()
     } catch (e: any) {
       threw = true
-      expect(e.message).to.match(/stranding|realBucket/i)
+      expect(e.message).to.match(/realBucketPrefix changed|stranding/i)
     }
     expect(threw).to.equal(true)
   })
 
-  it('starts in prefix mode when no per-bucket real bucket exists', async () => {
-    const { backend, registry, client } = makeBackend()
-    const bucketId = await seedBucket(registry)
-    client.missingBuckets.add(`on-ps-${bucketId}`) // HeadBucket 404s → genuine prefix layout
-    await (backend as any).verifyLayoutForMode(client) // resolves, no throw
-  })
-
-  it('fails closed in prefix mode when the real-bucket probe is inconclusive (503, not a 404)', async () => {
-    // A transient 5xx is NOT proof the real bucket is absent; reading it as "no real bucket" could
-    // strand realBucket-created data. The guard must propagate (init retries) rather than proceed.
-    const { backend, registry, client } = makeBackend()
-    await seedBucket(registry)
-    client.headBucketError = { name: 'ServiceUnavailable', status: 503 }
+  it('realBucket mode: checks EVERY row, not just the first', async () => {
+    const { backend, registry } = makeRealBucketBackend()
+    await seedBucket(registry, OWNER, [], REAL(SEED_ID)) // first row consistent
+    await registry.upsertBucket(SECOND_ID, OWNER, '[]', null, 1, null, null, null, null) // second: no marker
     let threw = false
     try {
-      await (backend as any).verifyLayoutForMode(client)
-    } catch {
+      await (backend as any).verifyLayoutForMode()
+    } catch (e: any) {
       threw = true
+      expect(e.message).to.contain(SECOND_ID)
     }
     expect(threw).to.equal(true)
   })
 
-  it('proceeds in prefix mode when the probe returns a definitive 403 (exists but not ours)', async () => {
-    // A real bucket of ours would HEAD 200; a 403 means not-ours / no access → safe to run prefix mode.
-    const { backend, registry, client } = makeBackend()
-    await seedBucket(registry)
-    client.headBucketError = { name: 'Forbidden', status: 403 }
-    await (backend as any).verifyLayoutForMode(client) // resolves, no throw
+  it('prefix mode: starts when rows have no marker', async () => {
+    const { backend, registry } = makeBackend()
+    await seedBucket(registry, OWNER, [], null)
+    await (backend as any).verifyLayoutForMode() // resolves, no throw
   })
 
-  it('fails closed in realBucket mode when ListBuckets is inconclusive (503)', async () => {
-    const { backend, registry, client } = makeRealBucketBackend()
-    await seedBucket(registry)
-    client.listBucketsError = { name: 'ServiceUnavailable', status: 503 }
+  it('prefix mode: refuses when a row has a marker (realBucket-created data)', async () => {
+    const { backend, registry } = makeBackend()
+    await seedBucket(registry, OWNER, [], REAL(SEED_ID))
     let threw = false
     try {
-      await (backend as any).verifyLayoutForMode(client)
-    } catch {
+      await (backend as any).verifyLayoutForMode()
+    } catch (e: any) {
       threw = true
+      expect(e.message).to.match(/realBucket|stranding/i)
     }
     expect(threw).to.equal(true)
   })

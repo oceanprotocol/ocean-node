@@ -347,7 +347,8 @@ export const stateSchemas: {
           createdAt: { type: 'long' },
           label: { type: 'keyword' },
           maxSizeBytes: { type: 'long' },
-          projectId: { type: 'long' }
+          projectId: { type: 'long' },
+          realBucketName: { type: 'keyword' }
         }
       }
     }
