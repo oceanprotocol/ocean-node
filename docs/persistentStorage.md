@@ -187,7 +187,16 @@ The S3 backend has two layouts, selected by `options.mode`:
   which in `realBucket` mode **must be > 0** — the node refuses to start otherwise, so no bucket is ever
   created uncapped. The backend also exposes an internal `setBucketQuota(bucketId, bytes)` seam (rejects
   a non-positive size — `max-size=0` would *lock* the bucket) that a paid-storage layer will call to
-  apply a bucket's paid size. Bucket deletion empties and removes the real bucket (so neither the bucket
+  apply a bucket's paid size.
+
+  > **`maxBucketSizeBytes` applies at create time only.** The node sets each real bucket's RGW quota
+  > **once, when the bucket is created**. Changing `maxBucketSizeBytes` (or
+  > `PERSISTENT_STORAGE_MAX_BUCKET_SIZE`) later affects only **buckets created after the change** —
+  > existing buckets keep the quota they were created with; the node does **not** re-apply the new value
+  > to them at startup. This is deliberate: once the paid-storage layer drives per-bucket sizes through
+  > `setBucketQuota`, a blanket startup re-apply of the node-wide value would clobber those per-bucket
+  > quotas. To change an existing bucket's cap, call the `setBucketQuota` seam for that bucket (or adjust
+  > its RGW quota directly with `radosgw-admin quota set`). Bucket deletion empties and removes the real bucket (so neither the bucket
   nor its quota leaks); teardown is idempotent (a `NoSuchBucket` on retry is treated as already-gone).
 
   > **Note:** `deleteBucket` is currently an **internal seam** — there is no delete route/caller on this

@@ -14,6 +14,7 @@ import {
   HeadObjectCommand,
   ListBucketsCommand,
   ListObjectsV2Command,
+  PutBucketLifecycleConfigurationCommand,
   S3Client
 } from '@aws-sdk/client-s3'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
@@ -458,7 +459,16 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     } catch (e) {
       // Roll back the just-created real bucket so a failed quota/registry write does not leak a bucket.
       if (this.realBucketMode) {
-        await this.destroyRealBucket(bucketId).catch(() => {})
+        await this.destroyRealBucket(bucketId).catch((rollbackErr: any) => {
+          // Rollback itself failed (e.g. RGW briefly unavailable): the real bucket now exists with NO
+          // registry row. Do not swallow this silently — log it (generic: no endpoint/keys) so an
+          // operator can reclaim the orphaned bucket and its RGW bucket slot. The original create
+          // error is still thrown below.
+          CORE_LOGGER.error(
+            `PersistentStorageS3: failed to roll back real bucket for ${bucketId} after a failed ` +
+              `create (${rollbackErr?.name ?? 'Error'}); it may be orphaned and need manual cleanup`
+          )
+        })
       }
       throw e
     }
@@ -491,12 +501,18 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
   /** Create the real bucket for a logical bucket; tolerate an already-owned bucket (idempotent). */
   private async createRealBucket(bucketId: string): Promise<void> {
     const client = await this.getClient()
+    const Bucket = this.realBucketName(bucketId)
     try {
-      await client.send(
-        new CreateBucketCommand({ Bucket: this.realBucketName(bucketId) })
-      )
+      await client.send(new CreateBucketCommand({ Bucket }))
+      await this.applyAbortIncompleteUploadLifecycle(Bucket)
+      return
     } catch (e: any) {
-      if (e?.name === 'BucketAlreadyOwnedByYou') return
+      // Idempotent: the bucket already exists (a retried create) — still (re)apply the lifecycle rule
+      // so a bucket created before this rule existed also gets multipart-abort cleanup.
+      if (e?.name === 'BucketAlreadyOwnedByYou') {
+        await this.applyAbortIncompleteUploadLifecycle(Bucket)
+        return
+      }
       // RGW caps a user at `max_buckets` buckets (default 1000). Once hit, CreateBucket returns
       // TooManyBuckets — surface it as a clear, actionable error instead of a generic 500. The operator
       // must raise the data user's max_buckets (`radosgw-admin user modify --max-buckets`) for realBucket
@@ -511,6 +527,40 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
         )
       }
       throw PersistentStorageS3.mapS3Error(e)
+    }
+  }
+
+  /**
+   * Put a lifecycle rule on a real bucket that aborts incomplete multipart uploads a day after they
+   * start. Large uploads use multipart (lib-storage); if one is interrupted (e.g. a node restart), its
+   * parts are NOT ordinary objects — `deleteAllObjects` (ListObjectsV2) never sees them, so they linger,
+   * consuming space/quota and later making `DeleteBucket` fail with `BucketNotEmpty`. RGW evaluates the
+   * rule and reaps them. Best-effort: an RGW without lifecycle support must not fail bucket creation, so
+   * a failure is logged (generically) and swallowed — the bucket stays usable, just without auto-reap.
+   */
+  private async applyAbortIncompleteUploadLifecycle(Bucket: string): Promise<void> {
+    try {
+      const client = await this.getClient()
+      await client.send(
+        new PutBucketLifecycleConfigurationCommand({
+          Bucket,
+          LifecycleConfiguration: {
+            Rules: [
+              {
+                ID: 'abort-incomplete-multipart-uploads',
+                Status: 'Enabled',
+                Filter: { Prefix: '' },
+                AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+              }
+            ]
+          }
+        })
+      )
+    } catch (e: any) {
+      CORE_LOGGER.warn(
+        `PersistentStorageS3: could not set the abort-incomplete-multipart lifecycle rule ` +
+          `(${e?.name ?? 'Error'}); interrupted multipart uploads will not be auto-reaped`
+      )
     }
   }
 

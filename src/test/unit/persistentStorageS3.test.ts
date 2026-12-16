@@ -234,6 +234,8 @@ class MockS3Client {
       }
       case 'DeleteBucketCommand':
         return {}
+      case 'PutBucketLifecycleConfigurationCommand':
+        return {}
       case 'DeleteObjectsCommand':
         return { Deleted: [], Errors: this.deleteObjectsErrors ?? [] }
       case 'ListBucketsCommand': {
@@ -1287,6 +1289,16 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
     expect(admin.calls[0].uid).to.equal('ocean')
     expect(admin.calls[0].bytes).to.equal(10 * GiB)
     expect(await registry.getBucket(res.bucketId)).to.not.equal(null)
+  })
+
+  it('createNewBucket sets an abort-incomplete-multipart lifecycle rule on the real bucket', async () => {
+    const { backend, client } = makeRealBucketBackend()
+    const res = await backend.createNewBucket([], OWNER)
+    const lc = client.lastOfType('PutBucketLifecycleConfigurationCommand')
+    expect(lc?.input.Bucket).to.equal(REAL(res.bucketId))
+    const rule = lc?.input.LifecycleConfiguration?.Rules?.[0]
+    expect(rule?.Status).to.equal('Enabled')
+    expect(rule?.AbortIncompleteMultipartUpload?.DaysAfterInitiation).to.equal(1)
   })
 
   it('refuses to construct in realBucket mode without a positive per-bucket quota (fail closed)', () => {

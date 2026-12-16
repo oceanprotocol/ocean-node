@@ -224,18 +224,22 @@ export class RgwAdminHttpClient implements RgwAdminClient {
       // headers/body would leave this promise pending forever — hanging init() for all callers, or a
       // createNewBucket quota call that never reaches its rollback. The first terminal event wins.
       let settled = false
-      const fail = (message: string): void => {
+      // The rejected Error keeps a generic message (the raw cause can carry endpoint/request context and
+      // must not reach API callers) but preserves the original error as `cause` for server-side stacks.
+      const fail = (message: string, cause?: unknown): void => {
         if (settled) return
         settled = true
-        reject(new Error(message))
+        reject(cause === undefined ? new Error(message) : new Error(message, { cause }))
       }
       const req = lib.request(reqOptions, (res) => {
         const status = res.statusCode ?? 0
         const chunks: Buffer[] = []
         res.on('data', (c) => chunks.push(c as Buffer))
-        res.on('error', (e) => {
-          CORE_LOGGER.error(`RGW admin response error: ${e?.name ?? 'Error'}`)
-          fail('RGW admin request failed')
+        res.on('error', (e: any) => {
+          CORE_LOGGER.error(
+            `RGW admin response error: ${e?.code ?? e?.name ?? 'Error'} - ${e?.message ?? ''}`
+          )
+          fail('RGW admin request failed', e)
         })
         res.on('end', () => {
           if (settled) return
@@ -258,9 +262,11 @@ export class RgwAdminHttpClient implements RgwAdminClient {
         res.on('close', () => fail('RGW admin response closed before completion'))
       })
       req.on('timeout', () => req.destroy(new Error('RGW admin request timed out')))
-      req.on('error', (e) => {
-        CORE_LOGGER.error(`RGW admin request error: ${e?.name ?? 'Error'}`)
-        fail('RGW admin request failed')
+      req.on('error', (e: any) => {
+        CORE_LOGGER.error(
+          `RGW admin request error: ${e?.code ?? e?.name ?? 'Error'} - ${e?.message ?? ''}`
+        )
+        fail('RGW admin request failed', e)
       })
       req.end()
     })
