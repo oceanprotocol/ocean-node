@@ -373,6 +373,15 @@ if (config.persistentStorage?.enabled && config.persistentStorage.type === 's3')
     .filter((d: any): d is { docker: any; label: string } => d !== null)
   try {
     await checkVolumePluginForConfig(config, dockerDaemons)
+    // Eagerly initialize the S3 backend at startup. OceanNode only CONSTRUCTS the backend; init()
+    // (the S3 endpoint/credential probe, the RGW admin-endpoint probe, and verifyLayoutForMode) runs
+    // lazily on the first op that calls getClient() — and the output / whole-bucket mount paths never
+    // call it. Without this, a bad endpoint/creds, an unreachable/unauthorized RGW admin endpoint, or
+    // a mode/layout that no longer matches the existing buckets would NOT fail at startup, and a
+    // prefix→realBucket flip could hand a compute job a mount for a real bucket that does not exist.
+    // Fail closed here, which is the contract docs/persistentStorage.md promises ("refuses to start").
+    const storage = oceanNode.getPersistentStorage()
+    if (storage) await storage.init()
   } catch (e) {
     OCEAN_NODE_LOGGER.error(
       `S3 persistent storage cannot be enabled: ${e instanceof Error ? e.message : String(e)}`

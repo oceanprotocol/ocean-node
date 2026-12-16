@@ -209,7 +209,8 @@ describe('SQLite stores on the databases folder of an older release', () => {
       // columns added after the legacy table was created — null on an upgraded row
       writeAccessListJson: null,
       maxSizeBytes: null,
-      projectId: null
+      projectId: null,
+      realBucketName: null
     })
     expect((await stores.nonce.retrieve(OWNER)).nonce).to.equal(7)
     expect(await stores.config.retrieveValue('version')).to.deep.equal({ value: '5.0.0' })

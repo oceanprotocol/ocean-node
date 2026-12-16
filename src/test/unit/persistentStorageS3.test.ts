@@ -10,8 +10,10 @@ import type {
   BucketRow
 } from '../../components/database/BucketRegistry.js'
 import { PersistentStorageS3 } from '../../components/persistentStorage/PersistentStorageS3.js'
+import type { RgwAdminClient } from '../../components/persistentStorage/rgwAdminClient.js'
 import { PersistentStorageAccessDeniedError } from '../../components/persistentStorage/PersistentStorageFactory.js'
 import { PersistentStorageConfigSchema } from '../../utils/config/schemas.js'
+import { isValidRealBucketPrefix } from '../../components/persistentStorage/realBucketNaming.js'
 import {
   hasUnresolvedPersistentStorageSecret,
   redactPersistentStorageSecrets,
@@ -29,7 +31,8 @@ class MemoryBucketRegistry implements BucketRegistry {
     createdAt: number,
     label: string | null,
     maxSizeBytes?: number | null,
-    projectId?: number | null
+    projectId?: number | null,
+    realBucketName?: string | null
   ): Promise<void> {
     const existing = this.rows.get(bucketId)
     if (existing) {
@@ -44,7 +47,8 @@ class MemoryBucketRegistry implements BucketRegistry {
       createdAt,
       label,
       maxSizeBytes: maxSizeBytes ?? null,
-      projectId: projectId ?? null
+      projectId: projectId ?? null,
+      realBucketName: realBucketName ?? null
     })
   }
 
@@ -130,6 +134,16 @@ class MockS3Client {
   public listContents: Array<{ Key: string; Size: number; LastModified: Date }> = []
   // When set, HeadObject rejects with this (AWS-style) error — used to test not-found mapping.
   public headError: { name?: string; status?: number } | null = null
+  // Buckets returned by ListBuckets (realBucket connectivity probe).
+  public buckets: string[] = []
+  // Bucket names for which HeadBucket should 404 (NotFound); others return {} (exist).
+  public missingBuckets = new Set<string>()
+  // When set, ListObjectsV2 rejects with this (AWS-style) error — used to test delete idempotency.
+  public listError: { name?: string; status?: number } | null = null
+  // When set, CreateBucket rejects with this (AWS-style) error — used to test TooManyBuckets mapping.
+  public createBucketError: { name?: string; status?: number } | null = null
+  // When set, DeleteObjects returns these per-object failures (Quiet mode) — used to test #6.
+  public deleteObjectsErrors: Array<{ Key?: string }> | null = null
   // Multi-page ListObjectsV2 responses, consumed in order; falls back to a single listContents page.
   public listPages: Array<{
     Contents: Array<{ Key: string; Size: number; LastModified: Date }>
@@ -141,8 +155,15 @@ class MockS3Client {
     const { name } = command.constructor
     this.sent.push({ name, input: command.input })
     switch (name) {
-      case 'HeadBucketCommand':
+      case 'HeadBucketCommand': {
+        if (this.missingBuckets.has(command.input.Bucket)) {
+          const err: any = new Error('NotFound')
+          err.name = 'NotFound'
+          err.$metadata = { httpStatusCode: 404 }
+          throw err
+        }
         return {}
+      }
       case 'HeadObjectCommand': {
         if (this.headError) {
           const err: any = new Error(this.headError.name ?? 'error')
@@ -175,6 +196,12 @@ class MockS3Client {
         }
       }
       case 'ListObjectsV2Command': {
+        if (this.listError) {
+          const err: any = new Error(this.listError.name ?? 'error')
+          err.name = this.listError.name
+          err.$metadata = { httpStatusCode: this.listError.status }
+          throw err
+        }
         if (this.listPages && this.listPages.length) {
           return this.listPages.shift()
         }
@@ -188,6 +215,23 @@ class MockS3Client {
         return { ETag: '"mock-etag"', UploadId: 'mock-upload-id' }
       case 'DeleteObjectCommand':
         return {}
+      case 'CreateBucketCommand': {
+        if (this.createBucketError) {
+          const err: any = new Error(this.createBucketError.name ?? 'error')
+          err.name = this.createBucketError.name
+          err.$metadata = { httpStatusCode: this.createBucketError.status }
+          throw err
+        }
+        return {}
+      }
+      case 'DeleteBucketCommand':
+        return {}
+      case 'PutBucketLifecycleConfigurationCommand':
+        return {}
+      case 'DeleteObjectsCommand':
+        return { Deleted: [], Errors: this.deleteObjectsErrors ?? [] }
+      case 'ListBucketsCommand':
+        return { Buckets: this.buckets.map((Name) => ({ Name })) }
       default:
         throw new Error(`Unexpected command in mock: ${name}`)
     }
@@ -252,7 +296,8 @@ const FILE = 'data.bin'
 async function seedBucket(
   registry: MemoryBucketRegistry,
   owner = OWNER,
-  accessList: AccessList[] = []
+  accessList: AccessList[] = [],
+  realBucketName: string | null = null
 ): Promise<string> {
   const bucketId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
   await registry.upsertBucket(
@@ -261,7 +306,10 @@ async function seedBucket(
     JSON.stringify(accessList),
     JSON.stringify([]),
     Math.floor(Date.now() / 1000),
-    'label'
+    'label',
+    null,
+    null,
+    realBucketName
   )
   return bucketId
 }
@@ -297,6 +345,28 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
         }
       })
       expect(res.success).to.equal(true)
+    })
+  })
+
+  describe('isValidRealBucketPrefix (DNS-safe real bucket names)', () => {
+    it('accepts the default, empty, and valid trailing dot/dash prefixes', () => {
+      for (const p of ['on-ps-', '', 'a', 'team.ps-', 'a-', 'a.']) {
+        expect(isValidRealBucketPrefix(p), p).to.equal(true)
+      }
+    })
+
+    it('rejects a hyphen adjacent to a label boundary (would yield a label starting/ending with -)', () => {
+      // `a.-` + <uuid> → label `-<uuid>` (starts with '-'); `a-.` + <uuid> → label `a-` (ends with '-').
+      for (const p of ['a.-', 'a-.', 'x.-y', 'x-.y']) {
+        expect(isValidRealBucketPrefix(p), p).to.equal(false)
+      }
+    })
+
+    it('rejects a leading non-alphanumeric, empty label, or over-long prefix', () => {
+      expect(isValidRealBucketPrefix('-a')).to.equal(false)
+      expect(isValidRealBucketPrefix('.a')).to.equal(false)
+      expect(isValidRealBucketPrefix('a..b')).to.equal(false)
+      expect(isValidRealBucketPrefix('a'.repeat(28))).to.equal(false) // + 36-char UUID > 63
     })
   })
 
@@ -927,7 +997,7 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
   })
 
   describe('redactPersistentStorageSecrets (admin config-echo safety)', () => {
-    it('masks accessKeyId and secretAccessKey in place', () => {
+    it('masks accessKeyId and secretAccessKey (incl. RGW admin keys) in place', () => {
       const cfg: any = {
         persistentStorage: {
           type: 's3',
@@ -935,19 +1005,23 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
             endpoint: 'https://s3.example.com',
             bucket: 'b',
             accessKeyId: 'AKIAREAL',
-            secretAccessKey: 'supersecret'
+            secretAccessKey: 'supersecret',
+            mode: 'realBucket',
+            adminAccessKeyId: 'ADMINAK',
+            adminSecretAccessKey: 'adminsecret',
+            bucketOwnerUid: 'ocean'
           }
         }
       }
       redactPersistentStorageSecrets(cfg)
-      expect(cfg.persistentStorage.options.secretAccessKey).to.equal(
-        '[*** HIDDEN CONTENT ***]'
-      )
-      expect(cfg.persistentStorage.options.accessKeyId).to.equal(
-        '[*** HIDDEN CONTENT ***]'
-      )
-      // endpoint/bucket are not secrets and are left intact
+      const HIDDEN = '[*** HIDDEN CONTENT ***]'
+      expect(cfg.persistentStorage.options.secretAccessKey).to.equal(HIDDEN)
+      expect(cfg.persistentStorage.options.accessKeyId).to.equal(HIDDEN)
+      expect(cfg.persistentStorage.options.adminSecretAccessKey).to.equal(HIDDEN)
+      expect(cfg.persistentStorage.options.adminAccessKeyId).to.equal(HIDDEN)
+      // endpoint/bucket/uid are not secrets and are left intact
       expect(cfg.persistentStorage.options.bucket).to.equal('b')
+      expect(cfg.persistentStorage.options.bucketOwnerUid).to.equal('ocean')
     })
 
     it('is a no-op for a localfs / missing options config', () => {
@@ -1127,5 +1201,330 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
           )
       ).to.not.throw()
     })
+  })
+})
+
+// ---- realBucket mode (Ceph RGW: one real bucket per logical bucket, hard per-bucket quota) ----
+
+class FakeAdmin implements RgwAdminClient {
+  public calls: Array<{ bucket: string; uid: string; bytes: number }> = []
+  async setBucketQuota(bucket: string, uid: string, maxSizeBytes: number): Promise<void> {
+    this.calls.push({ bucket, uid, bytes: maxSizeBytes })
+  }
+
+  async checkAccess(_uid: string): Promise<void> {
+    // no-op in tests
+  }
+}
+
+function makeRealBucketNode(opts?: {
+  maxBucketSizeBytes?: number
+  adminCreds?: boolean
+}): OceanNode {
+  const adminCreds = opts?.adminCreds !== false
+  return {
+    getConfig: () => ({
+      allowedPrivateUrlRanges: [] as string[],
+      persistentStorage: {
+        enabled: true,
+        type: 's3',
+        accessLists: [] as AccessList[],
+        allowBucketSharing: false,
+        maxBucketSizeBytes: opts?.maxBucketSizeBytes ?? 10 * 1024 * 1024 * 1024,
+        options: {
+          endpoint: 'https://s3.example.com',
+          bucket: 'ocean-node-ps',
+          accessKeyId: 'ak',
+          secretAccessKey: 'sk',
+          forcePathStyle: true,
+          mode: 'realBucket',
+          adminAccessKeyId: adminCreds ? 'admin-ak' : undefined,
+          adminSecretAccessKey: adminCreds ? 'admin-sk' : undefined,
+          bucketOwnerUid: adminCreds ? 'ocean' : undefined
+        }
+      }
+    })
+  } as unknown as OceanNode
+}
+
+function makeRealBucketBackend(opts?: { maxBucketSizeBytes?: number }): {
+  backend: PersistentStorageS3
+  registry: MemoryBucketRegistry
+  client: MockS3Client
+  admin: FakeAdmin
+} {
+  const registry = new MemoryBucketRegistry()
+  const backend = new PersistentStorageS3(makeRealBucketNode(opts), registry)
+  const client = new MockS3Client()
+  ;(backend as any).client = client
+  const admin = new FakeAdmin()
+  ;(backend as any).adminClient = admin
+  backend.isAllowed = (_consumer, accessLists) => Promise.resolve(accessLists.length > 0)
+  return { backend, registry, client, admin }
+}
+
+describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () => {
+  const REAL = (id: string) => `on-ps-${id}`
+  const GiB = 1024 * 1024 * 1024
+
+  it('createNewBucket creates a dedicated real bucket and sets its hard quota', async () => {
+    const { backend, registry, client, admin } = makeRealBucketBackend()
+    const res = await backend.createNewBucket([], OWNER, 'lbl')
+    expect(client.lastOfType('CreateBucketCommand')?.input.Bucket).to.equal(
+      REAL(res.bucketId)
+    )
+    expect(admin.calls).to.have.length(1)
+    expect(admin.calls[0].bucket).to.equal(REAL(res.bucketId))
+    expect(admin.calls[0].uid).to.equal('ocean')
+    expect(admin.calls[0].bytes).to.equal(10 * GiB)
+    const row = await registry.getBucket(res.bucketId)
+    expect(row).to.not.equal(null)
+    // the persisted layout marker records the real bucket name created for this logical bucket
+    expect(row?.realBucketName).to.equal(REAL(res.bucketId))
+  })
+
+  it('createNewBucket sets an abort-incomplete-multipart lifecycle rule on the real bucket', async () => {
+    const { backend, client } = makeRealBucketBackend()
+    const res = await backend.createNewBucket([], OWNER)
+    const lc = client.lastOfType('PutBucketLifecycleConfigurationCommand')
+    expect(lc?.input.Bucket).to.equal(REAL(res.bucketId))
+    const rule = lc?.input.LifecycleConfiguration?.Rules?.[0]
+    expect(rule?.Status).to.equal('Enabled')
+    expect(rule?.AbortIncompleteMultipartUpload?.DaysAfterInitiation).to.equal(1)
+  })
+
+  it('refuses to construct in realBucket mode without a positive per-bucket quota (fail closed)', () => {
+    expect(
+      () =>
+        new PersistentStorageS3(
+          makeRealBucketNode({ maxBucketSizeBytes: 0 }),
+          new MemoryBucketRegistry()
+        )
+    ).to.throw(/maxBucketSizeBytes/i)
+  })
+
+  it('rolls back the real bucket when setting the quota fails (no orphan bucket, no registry row)', async () => {
+    const { backend, registry, client, admin } = makeRealBucketBackend()
+    admin.setBucketQuota = async () => {
+      throw new Error('rgw quota failed')
+    }
+    let threw = false
+    try {
+      await backend.createNewBucket([], OWNER)
+    } catch {
+      threw = true
+    }
+    expect(threw).to.equal(true)
+    // the real bucket was created, then destroyed on the quota failure
+    expect(client.lastOfType('CreateBucketCommand')).to.not.equal(undefined)
+    expect(client.lastOfType('DeleteBucketCommand')).to.not.equal(undefined)
+    // and no registry row was left behind
+    expect(await registry.listAllBuckets()).to.have.length(0)
+  })
+
+  it('deleteBucket is idempotent when the real bucket is already gone (NoSuchBucket)', async () => {
+    const { backend, registry, client } = makeRealBucketBackend()
+    const bucketId = await seedBucket(registry)
+    // Simulate a retried teardown: the real bucket (and its objects) are already gone.
+    client.listError = { name: 'NoSuchBucket' }
+    const ok = await backend.deleteBucket(bucketId)
+    expect(ok).to.equal(true)
+    expect(await registry.getBucket(bucketId)).to.equal(null)
+  })
+
+  // The layout guard reads the persisted per-bucket marker (row.realBucketName), not an S3 probe.
+  const SEED_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' // the id seedBucket uses
+  const SECOND_ID = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'
+
+  it('realBucket mode: starts when every row has a marker matching the current prefix', async () => {
+    const { backend, registry } = makeRealBucketBackend()
+    await seedBucket(registry, OWNER, [], REAL(SEED_ID))
+    await (backend as any).verifyLayoutForMode() // resolves, no throw
+  })
+
+  it('realBucket mode: refuses when a row has no marker (prefix-created data)', async () => {
+    const { backend, registry } = makeRealBucketBackend()
+    await seedBucket(registry, OWNER, [], null) // prefix-created row (null marker)
+    let threw = false
+    try {
+      await (backend as any).verifyLayoutForMode()
+    } catch (e: any) {
+      threw = true
+      expect(e.message).to.match(/prefix|orphaning/i)
+    }
+    expect(threw).to.equal(true)
+  })
+
+  it('realBucket mode: refuses when the marker does not match the current prefix (prefix changed)', async () => {
+    const { backend, registry } = makeRealBucketBackend()
+    await seedBucket(registry, OWNER, [], `old-prefix-${SEED_ID}`)
+    let threw = false
+    try {
+      await (backend as any).verifyLayoutForMode()
+    } catch (e: any) {
+      threw = true
+      expect(e.message).to.match(/realBucketPrefix changed|stranding/i)
+    }
+    expect(threw).to.equal(true)
+  })
+
+  it('realBucket mode: checks EVERY row, not just the first', async () => {
+    const { backend, registry } = makeRealBucketBackend()
+    await seedBucket(registry, OWNER, [], REAL(SEED_ID)) // first row consistent
+    await registry.upsertBucket(SECOND_ID, OWNER, '[]', null, 1, null, null, null, null) // second: no marker
+    let threw = false
+    try {
+      await (backend as any).verifyLayoutForMode()
+    } catch (e: any) {
+      threw = true
+      expect(e.message).to.contain(SECOND_ID)
+    }
+    expect(threw).to.equal(true)
+  })
+
+  it('prefix mode: starts when rows have no marker', async () => {
+    const { backend, registry } = makeBackend()
+    await seedBucket(registry, OWNER, [], null)
+    await (backend as any).verifyLayoutForMode() // resolves, no throw
+  })
+
+  it('prefix mode: refuses when a row has a marker (realBucket-created data)', async () => {
+    const { backend, registry } = makeBackend()
+    await seedBucket(registry, OWNER, [], REAL(SEED_ID))
+    let threw = false
+    try {
+      await (backend as any).verifyLayoutForMode()
+    } catch (e: any) {
+      threw = true
+      expect(e.message).to.match(/realBucket|stranding/i)
+    }
+    expect(threw).to.equal(true)
+  })
+
+  it('deleteBucket canonicalizes an uppercase id so storage and registry stay in sync', async () => {
+    const { backend, registry, client } = makeRealBucketBackend()
+    const bucketId = await seedBucket(registry) // registry row keyed by the lowercase UUID
+    const ok = await backend.deleteBucket(bucketId.toUpperCase())
+    expect(ok).to.equal(true)
+    // the (lowercased) real bucket was removed AND the registry row is gone
+    expect(client.lastOfType('DeleteBucketCommand')?.input.Bucket).to.equal(
+      REAL(bucketId)
+    )
+    expect(await registry.getBucket(bucketId)).to.equal(null)
+  })
+
+  it('file ops target the per-bucket real bucket with the bare fileName as key', async () => {
+    const { backend, registry, client } = makeRealBucketBackend()
+    const bucketId = await seedBucket(registry)
+    await backend.getFileInfo(bucketId, FILE, OWNER)
+    const head = client.lastOfType('HeadObjectCommand')
+    expect(head?.input.Bucket).to.equal(REAL(bucketId))
+    expect(head?.input.Key).to.equal(FILE)
+  })
+
+  it('mount remote points at the real bucket root', async () => {
+    const { backend, registry } = makeRealBucketBackend()
+    const bucketId = await seedBucket(registry, OWNER, [{ '8996': ['0xabc'] }])
+    const mount = await backend.getDockerBucketMountObject(bucketId, OWNER, 'ro')
+    expect(mount.VolumeOptions?.DriverConfig?.Options?.remote).to.equal(
+      `:s3:${REAL(bucketId)}`
+    )
+  })
+
+  it('deleteBucket empties and removes the real bucket and the registry row', async () => {
+    const { backend, registry, client } = makeRealBucketBackend()
+    const bucketId = await seedBucket(registry)
+    const ok = await backend.deleteBucket(bucketId)
+    expect(ok).to.equal(true)
+    expect(client.lastOfType('ListObjectsV2Command')?.input.Bucket).to.equal(
+      REAL(bucketId)
+    )
+    expect(client.lastOfType('DeleteBucketCommand')?.input.Bucket).to.equal(
+      REAL(bucketId)
+    )
+    expect(await registry.getBucket(bucketId)).to.equal(null)
+  })
+
+  it('setBucketQuota forwards to the RGW admin client', async () => {
+    const { backend, registry, admin } = makeRealBucketBackend()
+    const bucketId = await seedBucket(registry)
+    await backend.setBucketQuota(bucketId, 5 * GiB)
+    const last = admin.calls[admin.calls.length - 1]
+    expect(last.bucket).to.equal(REAL(bucketId))
+    expect(last.bytes).to.equal(5 * GiB)
+  })
+
+  it('setBucketQuota rejects a non-positive size (0 would lock the bucket)', async () => {
+    const { backend, registry, admin } = makeRealBucketBackend()
+    const bucketId = await seedBucket(registry)
+    for (const bad of [0, -1, Number.NaN]) {
+      let threw = false
+      try {
+        await backend.setBucketQuota(bucketId, bad)
+      } catch {
+        threw = true
+      }
+      expect(threw, `size ${bad} must be rejected`).to.equal(true)
+    }
+    expect(admin.calls).to.have.length(0) // never forwarded to the admin client
+  })
+
+  it('lowercases an uppercase bucketId into a DNS-valid real bucket name', async () => {
+    const { backend, admin } = makeRealBucketBackend()
+    const upper = 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE'
+    await backend.setBucketQuota(upper, 5 * GiB)
+    expect(admin.calls[admin.calls.length - 1].bucket).to.equal(
+      `on-ps-${upper.toLowerCase()}`
+    )
+  })
+
+  it('maps RGW TooManyBuckets to a clear bucket-limit error (and leaves no registry row)', async () => {
+    const { backend, registry, client } = makeRealBucketBackend()
+    client.createBucketError = { name: 'TooManyBuckets' }
+    let msg = ''
+    try {
+      await backend.createNewBucket([], OWNER)
+    } catch (e: any) {
+      msg = e.message
+    }
+    expect(msg).to.match(/bucket limit|max_buckets/i)
+    expect(await registry.listAllBuckets()).to.have.length(0)
+  })
+
+  it('deleteBucket surfaces a partial delete failure (DeleteObjects Errors)', async () => {
+    const { backend, registry, client } = makeRealBucketBackend()
+    const bucketId = await seedBucket(registry)
+    client.listContents = [{ Key: 'f1', Size: 1, LastModified: new Date() }]
+    client.deleteObjectsErrors = [{ Key: 'f1' }]
+    let threw = false
+    try {
+      await backend.deleteBucket(bucketId)
+    } catch {
+      threw = true
+    }
+    expect(threw).to.equal(true)
+    // the row is NOT removed, because teardown failed before dbDeleteBucket
+    expect(await registry.getBucket(bucketId)).to.not.equal(null)
+  })
+
+  it('refuses to construct without admin credentials', () => {
+    expect(
+      () =>
+        new PersistentStorageS3(
+          makeRealBucketNode({ adminCreds: false }),
+          new MemoryBucketRegistry()
+        )
+    ).to.throw(/adminAccessKeyId/i)
+  })
+
+  it('prefix mode is unaffected: no bucket create, keys keep the prefix', async () => {
+    const { backend, registry, client } = makeBackend()
+    await backend.createNewBucket([], OWNER, 'lbl')
+    expect(client.lastOfType('CreateBucketCommand')).to.equal(undefined)
+    const bucketId = await seedBucket(registry)
+    await backend.getFileInfo(bucketId, FILE, OWNER)
+    const head = client.lastOfType('HeadObjectCommand')
+    expect(head?.input.Bucket).to.equal('ocean-node-ps')
+    expect(head?.input.Key).to.contain(`buckets/${bucketId}/${FILE}`)
   })
 })

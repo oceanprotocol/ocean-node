@@ -53,9 +53,14 @@ Persistent Storage uses two stores:
 2. **Backend data**
 
 - `localfs`: writes file bytes to the configured folder under `buckets/<bucketId>/<fileName>`.
-- `s3`: stores file bytes in one real S3 bucket (`options.bucket`); each logical `bucketId` is a
-  key prefix, so an object's key is `<objectKey>/buckets/<bucketId>/<fileName>` (`objectKey` is an
-  optional prefix, trimmed of surrounding slashes). Bucket metadata still lives in the registry.
+- `s3`: layout depends on `options.mode` (see
+  [S3 layout & per-bucket hard quotas](#s3-layout--per-bucket-hard-quotas-optionsmode)):
+  - `prefix` (default): all logical buckets share one real S3 bucket (`options.bucket`); each logical
+    `bucketId` is a key prefix, so an object's key is `<objectKey>/buckets/<bucketId>/<fileName>`
+    (`objectKey` is an optional prefix, trimmed of surrounding slashes).
+  - `realBucket` (Ceph RGW): each logical bucket is its **own** real S3 bucket
+    `<realBucketPrefix><bucketId>` and files sit at its root (key = bare `<fileName>`).
+  - Bucket metadata (ownership, access lists) always lives in the registry, same as localfs.
 
 ---
 
@@ -168,6 +173,149 @@ registry. The S3 client is SSRF-guarded: the operator-supplied `endpoint` is val
 `dns.lookup`. A private/loopback endpoint (e.g. MinIO on `localhost`) must be listed in
 `ALLOWED_PRIVATE_URL_RANGES`.
 
+### S3 layout & per-bucket hard quotas (`options.mode`)
+
+The S3 backend has two layouts, selected by `options.mode`:
+
+- **`prefix`** (default): every logical bucket shares the one real `bucket`, keyed by
+  `<objectKey>/buckets/<bucketId>/`. Simple and portable (works on any S3), but the node does **not**
+  hard-enforce a per-bucket size — the only ceiling is a remote quota on the whole shared bucket.
+- **`realBucket`** (**Ceph RGW only**): each logical bucket is its own real S3 bucket named
+  `<realBucketPrefix><bucketId>` (default prefix `on-ps-`), and the node sets a **hard per-bucket size
+  quota** on it through the RGW **Admin Ops API** (`PUT /admin/bucket?quota`, SigV4-signed with the
+  admin keys; `max-size` is in **bytes**). On bucket create the quota is set to `maxBucketSizeBytes`,
+  which in `realBucket` mode **must be > 0** — the node refuses to start otherwise, so no bucket is ever
+  created uncapped. The backend also exposes an internal `setBucketQuota(bucketId, bytes)` seam (rejects
+  a non-positive size — `max-size=0` would *lock* the bucket) that a paid-storage layer will call to
+  apply a bucket's paid size.
+
+  > **`maxBucketSizeBytes` applies at create time only.** The node sets each real bucket's RGW quota
+  > **once, when the bucket is created**. Changing `maxBucketSizeBytes` (or
+  > `PERSISTENT_STORAGE_MAX_BUCKET_SIZE`) later affects only **buckets created after the change** —
+  > existing buckets keep the quota they were created with; the node does **not** re-apply the new value
+  > to them at startup. This is deliberate: once the paid-storage layer drives per-bucket sizes through
+  > `setBucketQuota`, a blanket startup re-apply of the node-wide value would clobber those per-bucket
+  > quotas. To change an existing bucket's cap, call the `setBucketQuota` seam for that bucket (or adjust
+  > its RGW quota directly with `radosgw-admin quota set`). Bucket deletion empties and removes the real bucket (so neither the bucket
+  nor its quota leaks); teardown is idempotent (a `NoSuchBucket` on retry is treated as already-gone).
+
+  > **Note:** `deleteBucket` is currently an **internal seam** — there is no delete route/caller on this
+  > branch; it is exercised by tests and will be driven by the paid-buckets sweep once that lands. A
+  > future tenant-facing delete must add an owner check at the call site.
+
+  `realBucket` mode requires `adminAccessKeyId`, `adminSecretAccessKey` and `bucketOwnerUid` (the RGW
+  uid that owns the data buckets); the node refuses to start without them, and validates the admin
+  endpoint/credentials at startup with a read-only Admin Ops probe (so a bad admin key/cap fails fast
+  rather than on the first bucket create — grant the admin user `buckets=*`, i.e. read **and** write).
+  Each logical bucket consumes one real bucket, so raise the data user's RGW `max_buckets` (default
+  1000) accordingly; hitting it surfaces as a clear "bucket limit reached" error. The admin endpoint
+  defaults to `endpoint`, honours any base path in the URL (reverse-proxy sub-paths), and is subject to
+  the same SSRF policy. **This mode is Ceph-specific** — AWS S3 has no per-bucket size quota, and other
+  S3 systems (MinIO, Swift, …) use different, non-S3 quota APIs, so keep `prefix` there.
+
+#### How per-bucket size is (or isn't) enforced
+
+Whether a bucket's size is actually capped depends entirely on the backend and mode. This is the key
+difference between the layouts:
+
+| Backend / mode        | Per-bucket hard cap? | Mechanism | Precision |
+|-----------------------|----------------------|-----------|-----------|
+| `localfs`             | **Yes** | kernel XFS/ext4 project quota on the bucket subtree | **exact** — the over-quota write fails with `EDQUOT` at the syscall |
+| `s3` + `prefix`       | **No** (per bucket) | none — S3 cannot quota a key prefix | n/a; only a quota on the *whole shared bucket* exists (a global cap shared by all tenants), set out-of-band by the operator |
+| `s3` + `realBucket`   | **Yes** (Ceph only) | RGW per-bucket quota via the Admin Ops API | **eventual** — RGW checks usage against cached stats (`rgw_bucket_quota_ttl`, default ~600 s), so a burst can briefly overshoot before writes are refused |
+
+Practical consequences:
+
+- **`prefix` mode does not hard-enforce a user's paid size at all.** A bucket can grow until the
+  *shared* bucket's own quota (if any) is hit, which then affects every tenant at once. Use `prefix`
+  only where a per-bucket hard cap is not required (e.g. trusted/internal use), or pair it with
+  billing that does not depend on the node refusing over-quota writes.
+- **`realBucket` mode hard-enforces per bucket, but eventually.** The cap is real (RGW refuses writes
+  once a bucket is over quota), but not byte-exact in time: treat `maxBucketSizeBytes` as a tight
+  ceiling, not an instantaneous cutoff. Lower `rgw_bucket_quota_ttl` on the cluster to tighten it.
+- **Compute `rw` mounts** are admitted on S3 because host-disk growth is bounded by rclone streaming +
+  a `vfs-cache-max-size` cap (see [S3 + compute mounting](#s3--compute-mounting-phase-3)); the
+  *logical bucket* size is bounded by the backing store's quota — which, again, only actually exists
+  per-bucket in `realBucket` mode.
+
+#### Setting up Ceph RGW for `realBucket` mode
+
+`realBucket` mode needs two things from RGW: a **data** S3 user that owns the buckets, and **admin**
+credentials with the bucket caps the Admin Ops quota API requires. The simplest setup is a single
+user that is both.
+
+1. **Create the data/admin user** with S3 keys, the bucket caps (`buckets=*` = read for the startup
+   probe + write to set quotas), and a high `max-buckets` (each logical bucket consumes one real
+   bucket, so the RGW default of 1000 will cap how many logical buckets the node can create):
+
+   ```bash
+   radosgw-admin user create \
+     --uid=ocean-ps \
+     --display-name="Ocean persistent storage" \
+     --access-key="<DATA_KEY>" \
+     --secret-key="<DATA_SECRET>" \
+     --max-buckets=1000000
+   radosgw-admin caps add --uid=ocean-ps --caps="buckets=*"
+   ```
+
+   - `bucketOwnerUid` in the node config is this `--uid` (`ocean-ps` here) — it must match the uid that
+     **owns** the real buckets (i.e. the owner of the data access key), because the Admin Ops quota
+     call is scoped to `uid` + `bucket`.
+   - To split roles instead, create a separate admin user (`--caps="buckets=*"`) and keep the data
+     user without special caps; then set `admin*` to the admin user's keys but keep `bucketOwnerUid`
+     as the **data** user's uid (the bucket owner). A `--system`/`--admin` user also works (this is
+     what Barge's single-node RGW uses).
+
+2. **(Optional) tighten enforcement latency.** The default quota TTL lets usage overshoot for up to
+   ~10 min. Lower it cluster-wide if you need a tighter cap:
+
+   ```bash
+   ceph config set global rgw_bucket_quota_ttl 30   # seconds
+   ```
+
+3. **Point ocean-node at it** (see the example below). The node validates the admin endpoint and
+   credentials at startup (a read-only Admin Ops probe), so a wrong key or missing cap fails fast.
+
+#### Example ocean-node config (`realBucket`)
+
+Config-file form (`config.json` → `persistentStorage`):
+
+```jsonc
+{
+  "persistentStorage": {
+    "enabled": true,
+    "type": "s3",
+    "allowBucketSharing": false,
+    "maxBucketSizeBytes": 107374182400,          // 100 GiB per-bucket hard cap (REQUIRED > 0 here)
+    "options": {
+      "endpoint": "https://rgw.example.com",      // RGW S3 endpoint
+      "bucket": "unused-in-realbucket",           // still REQUIRED by the schema, but unused in realBucket mode
+      "accessKeyId": "<DATA_KEY>",
+      "secretAccessKey": "<DATA_SECRET>",
+      "forcePathStyle": true,                      // path-style addressing for Ceph/MinIO/etc.
+      "mode": "realBucket",
+      "adminEndpoint": "https://rgw.example.com",  // optional, defaults to endpoint; a base path (…/rgw) is honoured
+      "adminPath": "admin",                        // optional, default "admin"
+      "adminAccessKeyId": "<ADMIN_KEY>",           // = DATA_KEY if the same user is data+admin
+      "adminSecretAccessKey": "<ADMIN_SECRET>",
+      "bucketOwnerUid": "ocean-ps",                // the uid that OWNS the buckets (owner of DATA_KEY)
+      "realBucketPrefix": "on-ps-"                 // optional, default "on-ps-"
+    }
+  }
+}
+```
+
+Environment form — the whole object goes in `PERSISTENT_STORAGE` (the per-field env overrides like
+`PERSISTENT_STORAGE_MAX_BUCKET_SIZE` still apply to the top-level fields):
+
+```bash
+PERSISTENT_STORAGE='{"enabled":true,"type":"s3","maxBucketSizeBytes":107374182400,"options":{"endpoint":"https://rgw.example.com","bucket":"unused-in-realbucket","accessKeyId":"<DATA_KEY>","secretAccessKey":"<DATA_SECRET>","forcePathStyle":true,"mode":"realBucket","adminAccessKeyId":"<ADMIN_KEY>","adminSecretAccessKey":"<ADMIN_SECRET>","bucketOwnerUid":"ocean-ps"}}'
+```
+
+> A private/LAN RGW endpoint (e.g. Ceph on a Docker network or `localhost`) must be allowed via
+> `ALLOWED_PRIVATE_URL_RANGES`, the same as any S3 endpoint. Both the data **and** admin endpoints are
+> SSRF-checked.
+
 ### S3 + compute mounting (Phase 3)
 
 The `s3` backend **can** be mounted into C2D compute jobs and on-demand services, via a Docker
@@ -239,12 +387,15 @@ Key fields:
 - `accessLists`: AccessList[] — node-level allow list to create buckets
 - `allowBucketSharing`: boolean, default `false` — whether bucket access lists are honoured (see [Bucket sharing toggle](#bucket-sharing-toggle)). Env override: `PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING`
 - `quotaEnforced`: boolean, default `false` — if `true`, the node refuses to start unless kernel per-bucket disk quotas are available (localfs only). Env override: `PERSISTENT_STORAGE_QUOTA_ENFORCED`. See [Per-bucket disk quotas](#per-bucket-disk-quotas).
-- `maxBucketSizeBytes`: number (bytes), default `0` (no quota) — the node-defined disk quota applied to every bucket. Env override: `PERSISTENT_STORAGE_MAX_BUCKET_SIZE`.
+- `maxBucketSizeBytes`: number (bytes), default `0` (no quota) — the node-defined per-bucket size cap applied to every bucket at creation. On `localfs` it is the kernel project quota; on `s3` + `realBucket` it is the RGW per-bucket quota (and **must be > 0** in that mode — the node refuses to start otherwise); on `s3` + `prefix` it is **not** enforced per bucket. Env override: `PERSISTENT_STORAGE_MAX_BUCKET_SIZE`.
+  > **Forward note (paid storage).** This value is node-defined "in this phase". When the paid-storage layer lands, the per-bucket quota becomes **payment-driven** — set per bucket from the owner's paid size via the `setBucketQuota(bucketId, bytes)` seam — and this node-wide value is reconciled to a default/ceiling. The realBucket **"must be > 0"** guard also changes then, from "`maxBucketSizeBytes > 0`" to "a positive quota source exists (node-wide **or** payment)". That reconciliation (and this doc) is updated by the paid-storage PR.
 - `options`:
   - localfs: `{ "folder": "/path/to/storage" }`
-  - s3: `{ endpoint, bucket, accessKeyId, secretAccessKey, objectKey?, region?, forcePathStyle?, volumePlugin?, vfsCacheMaxSize? }`
+  - s3: `{ endpoint, bucket, accessKeyId, secretAccessKey, objectKey?, region?, forcePathStyle?, volumePlugin?, vfsCacheMaxSize?, mode?, adminEndpoint?, adminPath?, adminAccessKeyId?, adminSecretAccessKey?, bucketOwnerUid?, realBucketPrefix? }`
     - `endpoint` (required): S3 endpoint URL (a scheme-less value is treated as `https://`).
-    - `bucket` (required): the real S3 bucket all logical buckets live in.
+    - `bucket` (required): the real S3 bucket all logical buckets live in — in `prefix` mode. **Still
+      required by the schema in `realBucket` mode, but unused there** (each logical bucket is its own
+      real bucket); set any placeholder value.
     - `accessKeyId`, `secretAccessKey` (required): credentials. Never echoed by the admin
       config-read/write endpoints (masked, like the node private key).
     - `objectKey` (optional): key prefix inside `bucket` (`<objectKey>/buckets/<bucketId>/<fileName>`);
@@ -262,6 +413,24 @@ Key fields:
       rclone size string (e.g. `"2G"`, `"500M"`). Used only when a job/service has **no** disk
       reservation to size the cap from; when a reservation exists it is overridden by that per-job
       quota. Omitted means no fallback cap (the cache is then bounded only by host disk).
+    - `mode` (optional, default `"prefix"`): S3 layout — `"prefix"` (shared bucket, soft size) or
+      `"realBucket"` (**Ceph RGW only**: one real bucket per logical bucket with a hard RGW quota). See
+      [S3 layout & per-bucket hard quotas](#s3-layout--per-bucket-hard-quotas-optionsmode).
+    - `adminAccessKeyId`, `adminSecretAccessKey`, `bucketOwnerUid` (required **only** for
+      `mode: "realBucket"`): RGW admin user keys and the uid owning the data buckets. The admin user
+      needs `buckets=*` (write to set quotas, read for the startup probe). `maxBucketSizeBytes` must be
+      `> 0` in this mode. Admin keys are masked by the admin config endpoints like the other secrets.
+    - `adminEndpoint` (optional, default `endpoint`), `adminPath` (optional, default `"admin"`):
+      RGW Admin Ops base endpoint and path segment. A base path in `adminEndpoint` (e.g. `…/rgw`) is
+      preserved and prepended to the Admin Ops route. **Use `https://` for any admin endpoint that
+      leaves the host / a trusted network:** the Admin Ops request is SigV4-signed, but the signature
+      does not authenticate the *response*, so over cleartext HTTP an on-path attacker could forge a
+      `2xx` for the quota `PUT` and the bucket would be registered without its node-set quota. Plain
+      `http://` is accepted (for a loopback / trusted-LAN RGW, gated by `ALLOWED_PRIVATE_URL_RANGES`),
+      so securing an off-host hop is an operator responsibility.
+    - `realBucketPrefix` (optional, default `"on-ps-"`): name prefix for the per-logical-bucket real
+      buckets; validated (schema + backend) so `<prefix><bucketId>` is DNS-safe — lowercase `[a-z0-9.-]`,
+      starting alphanumeric, no empty label (`..`), short enough to leave room for the 36-char bucket id.
 
 > **Upgrading an existing `s3` config.** `bucket` is now required and `objectKey` is now an optional
 > **key prefix** (it used to be the required object key). Before upgrading, set `bucket` to the real
@@ -538,4 +707,7 @@ Bucket files are opened with `O_NOFOLLOW` and existence is checked with `lstat` 
 - `listBuckets(owner)` requires `owner` and only returns buckets that were created with that owner recorded.
 - Filenames are constrained (no path separators) on both backends to avoid path traversal (localfs) and cross-prefix key injection (s3); `bucketId` must be a UUIDv4. On `localfs`, files are additionally opened with `O_NOFOLLOW` so a planted symlink is never followed (see [Symlink safety](#symlink-safety)).
 - Per-bucket quotas (localfs) require a quota-capable host (XFS/ext4 project quotas + `CAP_SYS_ADMIN`, plus `CAP_FOWNER`/`CAP_DAC_OVERRIDE` to re-tag and traverse files a root-running service/compute container created — the shipped image setcaps all three, and the latter two are Docker default capabilities). Without one the node falls back to soft accounting unless `PERSISTENT_STORAGE_QUOTA_ENFORCED=true`, which makes it refuse to start.
+- **Per-bucket size caps differ sharply by backend** (see [How per-bucket size is (or isn't) enforced](#how-per-bucket-size-is-or-isnt-enforced)): `localfs` is exact, `s3` + `realBucket` (Ceph) is a real but **eventual** cap (`rgw_bucket_quota_ttl`), and `s3` + `prefix` has **no** per-bucket cap at all. Choosing `prefix` means the node does not hard-enforce a user's paid size.
+- `realBucket` is **Ceph RGW–specific** and needs an admin user with `buckets=*` caps and a raised RGW `max_buckets` (one real bucket per logical bucket). AWS S3 / R2 / Wasabi cannot hard-cap a bucket, so they can only use `prefix`.
+- `options.mode` (and, in `realBucket` mode, `realBucketPrefix`) is not safe to change on a populated node. Each bucket records the layout it was created under as a persisted marker (`buckets.realBucketName`: the real bucket name in `realBucket` mode, null in `prefix` mode). At startup the node checks **every** existing bucket against that marker and **refuses to start** if the configured mode no longer matches, or if a `realBucket` prefix change would make it address a different real bucket than the one created — so a silent flip or rename cannot orphan data. There is no automatic migration between `prefix` and `realBucket`; restore the previous setting or migrate the buckets.
 - Applying a bucket quota re-tags the subtree (`chattr -R` / `xfs_quota project -s`) only the **first** time the bucket's directory root is tagged; later `rw`/output mounts find the root already tagged and skip the recursive walk (new files inherit the project id from the kernel), re-applying just the cheap hard limit. This keeps one tenant's large bucket from stalling bucket creation, uploads and mounts for others under the shared quota lock. On XFS the applied-tag read-back verifies the project id only, since `lsattr` does not surface the project-inherit (`P`) flag on kernels before 5.13.

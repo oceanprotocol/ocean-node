@@ -184,7 +184,8 @@ describe('SQL bucket registry', () => {
       createdAt: 100,
       label: null,
       maxSizeBytes: null,
-      projectId: null
+      projectId: null,
+      realBucketName: null
     })
     expect(await buckets.getBucket('none')).to.equal(null)
   })
@@ -207,7 +208,8 @@ describe('SQL bucket registry', () => {
       createdAt: 100,
       label: 'first',
       maxSizeBytes: null,
-      projectId: null
+      projectId: null,
+      realBucketName: null
     })
   })
 

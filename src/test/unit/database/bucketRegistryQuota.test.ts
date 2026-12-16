@@ -86,4 +86,42 @@ describe('SqlBucketRegistry quota columns', () => {
     expect(Number(a.maxSizeBytes)).to.equal(100)
     expect(a.accessListJson).to.equal('["x"]')
   })
+
+  it('round-trips the realBucketName layout marker; defaults to null; immutable on re-create', async () => {
+    await reg.upsertBucket('a', '0xa', '[]', null, 1, null, null, null, 'on-ps-a')
+    await reg.upsertBucket('b', '0xa', '[]', null, 2, null) // marker omitted -> null
+    expect((await reg.getBucket('a')).realBucketName).to.equal('on-ps-a')
+    expect((await reg.getBucket('b')).realBucketName ?? null).to.equal(null)
+    // a re-create (conflict) must NOT change which real bucket backs a logical bucket
+    await reg.upsertBucket(
+      'a',
+      '0xa',
+      '["x"]',
+      null,
+      1,
+      null,
+      null,
+      null,
+      'on-ps-DIFFERENT'
+    )
+    expect((await reg.getBucket('a')).realBucketName).to.equal('on-ps-a')
+  })
+
+  it('migrates realBucketName onto a legacy table as null', async () => {
+    const legacy = await makeSqlClient()
+    await legacy.exec(`CREATE TABLE persistent_storage_buckets (
+      "bucketId" TEXT PRIMARY KEY, "owner" TEXT NOT NULL, "accessListJson" TEXT NOT NULL,
+      "createdAt" BIGINT NOT NULL, "label" TEXT)`)
+    await legacy.run('INSERT INTO persistent_storage_buckets VALUES (?, ?, ?, ?, ?)', [
+      'old',
+      '0xa',
+      '[]',
+      1,
+      null
+    ])
+    const r = new SqlBucketRegistry(legacy)
+    await r.init()
+    expect((await r.getBucket('old')).realBucketName ?? null).to.equal(null)
+    await legacy.close()
+  })
 })

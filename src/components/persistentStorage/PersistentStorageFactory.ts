@@ -321,7 +321,8 @@ export abstract class PersistentStorageFactory {
     createdAt: number,
     label: string | null,
     maxSizeBytes: number | null = null,
-    projectId: number | null = null
+    projectId: number | null = null,
+    realBucketName: string | null = null
   ): Promise<void> {
     return this.buckets.upsertBucket(
       bucketId,
@@ -331,7 +332,8 @@ export abstract class PersistentStorageFactory {
       createdAt,
       label,
       maxSizeBytes,
-      projectId
+      projectId,
+      realBucketName
     )
   }
 
@@ -362,6 +364,17 @@ export abstract class PersistentStorageFactory {
 
   dbDeleteBucket(bucketId: string): Promise<boolean> {
     return this.buckets.deleteBucket(bucketId)
+  }
+
+  /**
+   * Set (and enable) a hard per-bucket size quota, in bytes, on the backing store. Default: no-op —
+   * localfs enforces the per-bucket size with a kernel project quota at create time, and the S3
+   * `prefix` layout has no per-logical-bucket object to attach a quota to. The S3 `realBucket` layout
+   * (Ceph RGW) overrides this to set the quota via the Admin Ops API. This is the seam a paid-storage
+   * layer calls to apply a bucket's paid sizeGB.
+   */
+  public setBucketQuota(bucketId: string, maxSizeBytes: number): Promise<void> {
+    return Promise.resolve()
   }
 
   /**

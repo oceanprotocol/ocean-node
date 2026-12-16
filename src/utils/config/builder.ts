@@ -293,6 +293,9 @@ const CONFIG_SECRET_KEYS = new Set([
   // S3 persistent-storage credentials (schemas.ts persistentStorage options)
   'accessKeyId',
   'secretAccessKey',
+  // RGW admin credentials for the S3 realBucket layout (schemas.ts persistentStorage options)
+  'adminAccessKeyId',
+  'adminSecretAccessKey',
   // docker registry auth: base64(user:pass) (schemas.ts dockerRegistrysAuth.*.auth)
   'auth',
   // env vars the operator injects into every C2D container - may carry API keys/tokens under
@@ -685,6 +688,27 @@ function buildConfigFromBaseConfig(
     delete config.PERSISTENT_STORAGE_MAX_BUCKET_SIZE
   }
 
+  // realBucket mode (S3/Ceph) exists to hard-cap each bucket, so it needs a positive effective
+  // maxBucketSizeBytes — else createNewBucket would provision UNCAPPED buckets (fail-open). This is
+  // checked HERE, after the PERSISTENT_STORAGE_MAX_BUCKET_SIZE override above, so an env-supplied quota
+  // counts: the schema refinement cannot see it (it runs on the parsed JSON before the override). The
+  // backend constructor re-checks it as defence in depth.
+  if (
+    config.persistentStorage?.enabled &&
+    (config.persistentStorage.options as any)?.mode === 'realBucket' &&
+    !(
+      typeof config.persistentStorage.maxBucketSizeBytes === 'number' &&
+      config.persistentStorage.maxBucketSizeBytes > 0
+    )
+  ) {
+    CONFIG_LOGGER.error(
+      'persistentStorage.maxBucketSizeBytes must be a positive byte count when options.mode is ' +
+        "'realBucket' (the per-bucket hard quota, settable via PERSISTENT_STORAGE or " +
+        'PERSISTENT_STORAGE_MAX_BUCKET_SIZE); otherwise buckets would be created uncapped'
+    )
+    throw new Error('Configuration validation failed')
+  }
+
   // Post-processing transformations
   if (!config.indexingNetworks) {
     config.indexingNetworks = config.supportedNetworks
@@ -775,7 +799,12 @@ function maskConfigSecrets(value: any, key: string = ''): any {
 // Placeholder written in place of a redacted secret in admin config echoes.
 export const HIDDEN_SECRET_PLACEHOLDER = '[*** HIDDEN CONTENT ***]'
 
-const PERSISTENT_STORAGE_SECRET_KEYS = ['secretAccessKey', 'accessKeyId'] as const
+const PERSISTENT_STORAGE_SECRET_KEYS = [
+  'secretAccessKey',
+  'accessKeyId',
+  'adminSecretAccessKey',
+  'adminAccessKeyId'
+] as const
 
 // Parse the string forms of `persistentStorage` that PersistentStorageConfigSchema accepts (a plain
 // JSON object string, a double-encoded JSON string, and a single-quoted variant), to an object.

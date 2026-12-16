@@ -2,7 +2,7 @@ import type { BucketRegistry, BucketRow } from '../BucketRegistry.js'
 import type { SqlClient } from './SqlClient.js'
 
 const COLUMNS =
-  '"bucketId", "owner", "accessListJson", "writeAccessListJson", "createdAt", "label", "maxSizeBytes", "projectId"'
+  '"bucketId", "owner", "accessListJson", "writeAccessListJson", "createdAt", "label", "maxSizeBytes", "projectId", "realBucketName"'
 
 // one row per persistent-storage bucket
 export class SqlBucketRegistry implements BucketRegistry {
@@ -18,7 +18,8 @@ export class SqlBucketRegistry implements BucketRegistry {
         "createdAt" BIGINT NOT NULL,
         "label" TEXT,
         "maxSizeBytes" BIGINT,
-        "projectId" BIGINT
+        "projectId" BIGINT,
+        "realBucketName" TEXT
       )`)
     // Bring an older table (created before these columns) up to date. Idempotent and
     // dialect-agnostic on both SQLite and PostgreSQL: a re-run that finds the column already
@@ -27,6 +28,7 @@ export class SqlBucketRegistry implements BucketRegistry {
     await this.addColumnIfMissing('writeAccessListJson', 'TEXT')
     await this.addColumnIfMissing('maxSizeBytes', 'BIGINT')
     await this.addColumnIfMissing('projectId', 'BIGINT')
+    await this.addColumnIfMissing('realBucketName', 'TEXT')
   }
 
   private async addColumnIfMissing(column: string, type: string): Promise<void> {
@@ -51,10 +53,11 @@ export class SqlBucketRegistry implements BucketRegistry {
     createdAt: number,
     label: string | null,
     maxSizeBytes: number | null = null,
-    projectId: number | null = null
+    projectId: number | null = null,
+    realBucketName: string | null = null
   ): Promise<void> {
     await this.db.run(
-      `INSERT INTO persistent_storage_buckets (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO persistent_storage_buckets (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT ("bucketId") DO UPDATE SET "accessListJson" = excluded."accessListJson",
          "writeAccessListJson" = excluded."writeAccessListJson"`,
       [
@@ -65,7 +68,8 @@ export class SqlBucketRegistry implements BucketRegistry {
         createdAt,
         label,
         maxSizeBytes,
-        projectId
+        projectId,
+        realBucketName
       ]
     )
   }
