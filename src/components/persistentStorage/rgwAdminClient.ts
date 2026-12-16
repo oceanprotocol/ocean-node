@@ -64,6 +64,25 @@ function enc(s: string): string {
   )
 }
 
+/**
+ * Decode one already-percent-encoded path segment so it can be re-encoded exactly once. `URL.pathname`
+ * keeps a configured reverse-proxy base path in encoded form (e.g. `/rgw%20api`); encoding it again
+ * would double-escape it (`/rgw%2520api`) and sign/send a path the proxy never configured. A segment
+ * that is not valid encoding is left as-is. The common `/rgw` case decodes to itself.
+ */
+function safeDecodeSegment(s: string): string {
+  try {
+    return decodeURIComponent(s)
+  } catch {
+    return s
+  }
+}
+
+/** Strip the surrounding brackets from an IPv6 literal host (`[::1]` → `::1`) for `dns.lookup`. */
+function stripIpv6Brackets(hostname: string): string {
+  return hostname.replace(/^\[|\]$/g, '')
+}
+
 function amzDates(now: Date): { amzDate: string; dateStamp: string } {
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '') // YYYYMMDDTHHMMSSZ
   return { amzDate, dateStamp: amzDate.slice(0, 8) }
@@ -140,7 +159,7 @@ export class RgwAdminHttpClient implements RgwAdminClient {
     const fullPath = basePath + path
     const canonicalUri = fullPath
       .split('/')
-      .map((seg) => enc(seg))
+      .map((seg) => enc(safeDecodeSegment(seg)))
       .join('/')
     const canonicalQuery = Object.keys(query)
       .sort()
@@ -181,7 +200,10 @@ export class RgwAdminHttpClient implements RgwAdminClient {
     const reqOptions: https.RequestOptions = {
       method,
       protocol: url.protocol,
-      hostname: url.hostname,
+      // `URL.hostname` keeps the brackets on an IPv6 literal (`[::1]`), but `dns.lookup('[::1]')`
+      // fails with ENOTFOUND — the SSRF-validating lookup agent needs the bare address. The signed
+      // `Host` header below still carries the bracketed `host` (hostname[:port]) unchanged.
+      hostname: stripIpv6Brackets(url.hostname),
       port: url.port || undefined,
       path: `${canonicalUri}?${canonicalQuery}`,
       agent: isHttps ? this.opts.httpsAgent : this.opts.httpAgent,
@@ -197,11 +219,27 @@ export class RgwAdminHttpClient implements RgwAdminClient {
 
     return new Promise<string>((resolve, reject) => {
       const lib = isHttps ? https : http
+      // Guard every terminal path through one flag: the response can end cleanly ('end'), error, or be
+      // cut short ('close' before 'end'). Without the last two, a connection dropped after partial
+      // headers/body would leave this promise pending forever — hanging init() for all callers, or a
+      // createNewBucket quota call that never reaches its rollback. The first terminal event wins.
+      let settled = false
+      const fail = (message: string): void => {
+        if (settled) return
+        settled = true
+        reject(new Error(message))
+      }
       const req = lib.request(reqOptions, (res) => {
         const status = res.statusCode ?? 0
         const chunks: Buffer[] = []
         res.on('data', (c) => chunks.push(c as Buffer))
+        res.on('error', (e) => {
+          CORE_LOGGER.error(`RGW admin response error: ${e?.name ?? 'Error'}`)
+          fail('RGW admin request failed')
+        })
         res.on('end', () => {
+          if (settled) return
+          settled = true
           if (status >= 200 && status < 300) {
             resolve(Buffer.concat(chunks).toString('utf8'))
             return
@@ -215,11 +253,14 @@ export class RgwAdminHttpClient implements RgwAdminClient {
           )
           reject(new Error(`RGW admin operation failed (HTTP ${status})`))
         })
+        // Fires after a normal 'end' (then settled already, no-op) or when the socket is destroyed
+        // mid-response — the latter is the premature-close case 'end'/'error' may not cover.
+        res.on('close', () => fail('RGW admin response closed before completion'))
       })
       req.on('timeout', () => req.destroy(new Error('RGW admin request timed out')))
       req.on('error', (e) => {
         CORE_LOGGER.error(`RGW admin request error: ${e?.name ?? 'Error'}`)
-        reject(new Error('RGW admin request failed'))
+        fail('RGW admin request failed')
       })
       req.end()
     })

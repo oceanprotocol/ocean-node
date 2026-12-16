@@ -307,29 +307,22 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
    * before `this.client` is published (and be unit-tested with an injected client).
    */
   private async verifyLayoutForMode(client: S3Client): Promise<void> {
-    let rows: BucketRow[] = []
-    try {
-      rows = await this.dbListAllBuckets()
-    } catch {
-      // Registry not reachable from here: do not block startup on this advisory check.
-      return
-    }
+    // This guard exists to fail CLOSED. An inconclusive signal (registry unreachable, a 5xx or a
+    // transport error on the probe) is NOT proof of a layout, so let it propagate: init() clears its
+    // cached promise on rejection, so the next op retries instead of the client being published with a
+    // wrong-layout assumption that would orphan existing data. Reading a transient failure as "no
+    // existing buckets" / "no real bucket" is exactly the fail-open this is meant to prevent.
+    const rows: BucketRow[] = await this.dbListAllBuckets()
     if (!rows.length) return
 
     if (this.realBucketMode) {
-      // Expect a dedicated real bucket per logical bucket. If NONE of the existing logical buckets has
-      // a matching real bucket, the data was created under 'prefix' mode (or the real buckets are gone)
-      // — switching to realBucket would orphan it, so refuse.
-      let names: string[] = []
-      try {
-        const resp = await client.send(new ListBucketsCommand({}))
-        names = (resp.Buckets ?? [])
-          .map((b: any) => b?.Name)
-          .filter((n: any): n is string => !!n)
-      } catch {
-        names = []
-      }
-      const present = new Set(names)
+      // Expect a dedicated real bucket per logical bucket. Only an authoritative, SUCCESSFUL listing
+      // that contains none of them proves the data was created under 'prefix' mode (or the real buckets
+      // are gone) — switching to realBucket would orphan it, so refuse. A failed ListBuckets propagates.
+      const resp = await client.send(new ListBucketsCommand({}))
+      const present = new Set(
+        (resp.Buckets ?? []).map((b: any) => b?.Name).filter((n: any): n is string => !!n)
+      )
       const anyMatch = rows.some((r) => present.has(this.realBucketName(r.bucketId)))
       if (!anyMatch) {
         throw new Error(
@@ -340,14 +333,17 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       }
     } else {
       // prefix mode: if a per-bucket real bucket exists for an existing logical bucket, the data was
-      // created under 'realBucket' mode — switching to prefix would strand it. Probe one row; any
-      // error (404/403/…) is treated as "no such real bucket of ours" and prefix mode proceeds.
+      // created under 'realBucket' mode — switching to prefix would strand it. Probe one row. Only a
+      // definitive 4xx (not-found, or forbidden — a real bucket of ours would HEAD 200, not 403) proves
+      // the real bucket is absent and prefix mode may proceed; a 5xx / transport error is inconclusive
+      // and propagates (fail closed), so a transient blip is never read as a safe prefix layout.
       const probe = this.realBucketName(rows[0].bucketId)
       let realBucketExists = false
       try {
         await client.send(new HeadBucketCommand({ Bucket: probe }))
         realBucketExists = true
-      } catch {
+      } catch (e: any) {
+        if (PersistentStorageS3.isInconclusiveProbeError(e)) throw e
         realBucketExists = false
       }
       if (realBucketExists) {
@@ -358,6 +354,17 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
         )
       }
     }
+  }
+
+  /**
+   * Whether an S3 probe error is inconclusive about a bucket's existence. A definitive client response
+   * (any 4xx: `NotFound`/`NoSuchBucket` → absent, `403` → exists but not ours / no access) answers the
+   * question; a 5xx or a transport error with no HTTP status does not, so the layout guard must fail
+   * closed on it rather than assume absence.
+   */
+  private static isInconclusiveProbeError(e: any): boolean {
+    const status: number | undefined = e?.$metadata?.httpStatusCode
+    return !(typeof status === 'number' && status >= 400 && status < 500)
   }
 
   /**
@@ -574,12 +581,17 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
    */
   async deleteBucket(bucketId: string): Promise<boolean> {
     this.validateBucket(bucketId)
+    // validateBucket accepts a UUID case-insensitively, but every created id is a lowercase randomUUID
+    // and the real bucket name (realBucketName) is lowercased. Canonicalize once and use the SAME id
+    // for both the storage teardown and the registry delete: otherwise an uppercase argument would
+    // remove the (lowercased) real bucket yet leave the lowercase registry row, returning false.
+    const id = bucketId.toLowerCase()
     if (this.realBucketMode) {
-      await this.destroyRealBucket(bucketId)
+      await this.destroyRealBucket(id)
     } else {
-      await this.deleteAllObjects(this.options.bucket, this.bucketPrefix(bucketId))
+      await this.deleteAllObjects(this.options.bucket, this.bucketPrefix(id))
     }
-    return super.dbDeleteBucket(bucketId)
+    return super.dbDeleteBucket(id)
   }
 
   async listFiles(

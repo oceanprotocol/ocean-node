@@ -193,4 +193,46 @@ describe('RgwAdminHttpClient (RGW Admin Ops, SigV4)', () => {
     }
     expect(threw).to.equal(true)
   })
+
+  it('rejects (does not hang) when the response is cut short before it completes', async () => {
+    // Server announces a body, sends part of it, then destroys the socket. Without handling response
+    // 'error'/'close', the promise would never settle (hanging init / a quota call's rollback).
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-length': '100' })
+      res.write('partial')
+      res.socket?.destroy()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const { port } = server.address() as any
+    let threw = false
+    try {
+      await makeClient(port).setBucketQuota('b', 'u', 1024)
+    } catch {
+      threw = true
+    } finally {
+      server.close()
+    }
+    expect(threw, 'a premature close must reject, not hang').to.equal(true)
+  })
+
+  it('does not double-encode an already-encoded base path in the admin endpoint', async () => {
+    let capturedUrl = ''
+    const server = http.createServer((req, res) => {
+      capturedUrl = req.url ?? ''
+      res.statusCode = 200
+      res.end('{}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const { port } = server.address() as any
+    try {
+      // `/rgw%20api` is an already-percent-encoded reverse-proxy path; it must be sent once-encoded
+      // (`/rgw%20api`), not re-encoded to `/rgw%2520api`.
+      const client = makeClient(port, `http://127.0.0.1:${port}/rgw%20api`)
+      await client.setBucketQuota('on-ps-xyz', 'ocean', 1024)
+    } finally {
+      server.close()
+    }
+    expect(capturedUrl.startsWith('/rgw%20api/admin/bucket?')).to.equal(true)
+    expect(capturedUrl).to.not.contain('%2520')
+  })
 })

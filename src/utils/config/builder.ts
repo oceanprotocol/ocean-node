@@ -688,6 +688,27 @@ function buildConfigFromBaseConfig(
     delete config.PERSISTENT_STORAGE_MAX_BUCKET_SIZE
   }
 
+  // realBucket mode (S3/Ceph) exists to hard-cap each bucket, so it needs a positive effective
+  // maxBucketSizeBytes — else createNewBucket would provision UNCAPPED buckets (fail-open). This is
+  // checked HERE, after the PERSISTENT_STORAGE_MAX_BUCKET_SIZE override above, so an env-supplied quota
+  // counts: the schema refinement cannot see it (it runs on the parsed JSON before the override). The
+  // backend constructor re-checks it as defence in depth.
+  if (
+    config.persistentStorage?.enabled &&
+    (config.persistentStorage.options as any)?.mode === 'realBucket' &&
+    !(
+      typeof config.persistentStorage.maxBucketSizeBytes === 'number' &&
+      config.persistentStorage.maxBucketSizeBytes > 0
+    )
+  ) {
+    CONFIG_LOGGER.error(
+      'persistentStorage.maxBucketSizeBytes must be a positive byte count when options.mode is ' +
+        "'realBucket' (the per-bucket hard quota, settable via PERSISTENT_STORAGE or " +
+        'PERSISTENT_STORAGE_MAX_BUCKET_SIZE); otherwise buckets would be created uncapped'
+    )
+    throw new Error('Configuration validation failed')
+  }
+
   // Post-processing transformations
   if (!config.indexingNetworks) {
     config.indexingNetworks = config.supportedNetworks

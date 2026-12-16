@@ -436,18 +436,11 @@ export const PersistentStorageConfigSchema = z
             })
           }
         }
-        // realBucket mode's whole purpose is a hard per-bucket cap. Without a positive per-bucket size
-        // every bucket would be created uncapped (fail-open), so require it (fail closed at startup).
-        if (!(
-          typeof data.maxBucketSizeBytes === 'number' && data.maxBucketSizeBytes > 0
-        )) {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            message:
-              "persistentStorage.maxBucketSizeBytes must be a positive byte count when options.mode is 'realBucket' (the per-bucket hard quota); otherwise buckets would be created uncapped",
-            path: ['maxBucketSizeBytes']
-          })
-        }
+        // realBucket mode's whole purpose is a hard per-bucket cap, so a positive maxBucketSizeBytes is
+        // required — but that check is deferred to builder.ts, AFTER the PERSISTENT_STORAGE_MAX_BUCKET_SIZE
+        // env override is applied: this refinement runs on the parsed JSON only, where an env-supplied
+        // quota is not yet visible and would be wrongly seen as the default 0. The backend constructor
+        // also enforces it (defence in depth, post-override).
         // realBucketPrefix is concatenated with a 36-char UUID to form the real bucket name, so it must
         // yield a DNS-compliant name. Validate with the SAME rule the backend constructor enforces.
         const { realBucketPrefix } = data.options as any

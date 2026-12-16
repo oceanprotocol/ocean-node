@@ -13,6 +13,7 @@ import { PersistentStorageS3 } from '../../components/persistentStorage/Persiste
 import type { RgwAdminClient } from '../../components/persistentStorage/rgwAdminClient.js'
 import { PersistentStorageAccessDeniedError } from '../../components/persistentStorage/PersistentStorageFactory.js'
 import { PersistentStorageConfigSchema } from '../../utils/config/schemas.js'
+import { isValidRealBucketPrefix } from '../../components/persistentStorage/realBucketNaming.js'
 import {
   hasUnresolvedPersistentStorageSecret,
   redactPersistentStorageSecrets,
@@ -133,6 +134,10 @@ class MockS3Client {
   public headError: { name?: string; status?: number } | null = null
   // Buckets returned by ListBuckets (realBucket layout cross-check).
   public buckets: string[] = []
+  // When set, ListBuckets rejects with this (AWS-style) error — used to test inconclusive layout probes.
+  public listBucketsError: { name?: string; status?: number } | null = null
+  // When set, HeadBucket rejects with this (AWS-style) error — used to test inconclusive layout probes.
+  public headBucketError: { name?: string; status?: number } | null = null
   // Bucket names for which HeadBucket should 404 (NotFound); others return {} (exist).
   public missingBuckets = new Set<string>()
   // When set, ListObjectsV2 rejects with this (AWS-style) error — used to test delete idempotency.
@@ -153,6 +158,12 @@ class MockS3Client {
     this.sent.push({ name, input: command.input })
     switch (name) {
       case 'HeadBucketCommand': {
+        if (this.headBucketError) {
+          const err: any = new Error(this.headBucketError.name ?? 'error')
+          err.name = this.headBucketError.name
+          err.$metadata = { httpStatusCode: this.headBucketError.status }
+          throw err
+        }
         if (this.missingBuckets.has(command.input.Bucket)) {
           const err: any = new Error('NotFound')
           err.name = 'NotFound'
@@ -225,8 +236,15 @@ class MockS3Client {
         return {}
       case 'DeleteObjectsCommand':
         return { Deleted: [], Errors: this.deleteObjectsErrors ?? [] }
-      case 'ListBucketsCommand':
+      case 'ListBucketsCommand': {
+        if (this.listBucketsError) {
+          const err: any = new Error(this.listBucketsError.name ?? 'error')
+          err.name = this.listBucketsError.name
+          err.$metadata = { httpStatusCode: this.listBucketsError.status }
+          throw err
+        }
         return { Buckets: this.buckets.map((Name) => ({ Name })) }
+      }
       default:
         throw new Error(`Unexpected command in mock: ${name}`)
     }
@@ -336,6 +354,28 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
         }
       })
       expect(res.success).to.equal(true)
+    })
+  })
+
+  describe('isValidRealBucketPrefix (DNS-safe real bucket names)', () => {
+    it('accepts the default, empty, and valid trailing dot/dash prefixes', () => {
+      for (const p of ['on-ps-', '', 'a', 'team.ps-', 'a-', 'a.']) {
+        expect(isValidRealBucketPrefix(p), p).to.equal(true)
+      }
+    })
+
+    it('rejects a hyphen adjacent to a label boundary (would yield a label starting/ending with -)', () => {
+      // `a.-` + <uuid> → label `-<uuid>` (starts with '-'); `a-.` + <uuid> → label `a-` (ends with '-').
+      for (const p of ['a.-', 'a-.', 'x.-y', 'x-.y']) {
+        expect(isValidRealBucketPrefix(p), p).to.equal(false)
+      }
+    })
+
+    it('rejects a leading non-alphanumeric, empty label, or over-long prefix', () => {
+      expect(isValidRealBucketPrefix('-a')).to.equal(false)
+      expect(isValidRealBucketPrefix('.a')).to.equal(false)
+      expect(isValidRealBucketPrefix('a..b')).to.equal(false)
+      expect(isValidRealBucketPrefix('a'.repeat(28))).to.equal(false) // + 36-char UUID > 63
     })
   })
 
@@ -1329,6 +1369,54 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
     const bucketId = await seedBucket(registry)
     client.missingBuckets.add(`on-ps-${bucketId}`) // HeadBucket 404s → genuine prefix layout
     await (backend as any).verifyLayoutForMode(client) // resolves, no throw
+  })
+
+  it('fails closed in prefix mode when the real-bucket probe is inconclusive (503, not a 404)', async () => {
+    // A transient 5xx is NOT proof the real bucket is absent; reading it as "no real bucket" could
+    // strand realBucket-created data. The guard must propagate (init retries) rather than proceed.
+    const { backend, registry, client } = makeBackend()
+    await seedBucket(registry)
+    client.headBucketError = { name: 'ServiceUnavailable', status: 503 }
+    let threw = false
+    try {
+      await (backend as any).verifyLayoutForMode(client)
+    } catch {
+      threw = true
+    }
+    expect(threw).to.equal(true)
+  })
+
+  it('proceeds in prefix mode when the probe returns a definitive 403 (exists but not ours)', async () => {
+    // A real bucket of ours would HEAD 200; a 403 means not-ours / no access → safe to run prefix mode.
+    const { backend, registry, client } = makeBackend()
+    await seedBucket(registry)
+    client.headBucketError = { name: 'Forbidden', status: 403 }
+    await (backend as any).verifyLayoutForMode(client) // resolves, no throw
+  })
+
+  it('fails closed in realBucket mode when ListBuckets is inconclusive (503)', async () => {
+    const { backend, registry, client } = makeRealBucketBackend()
+    await seedBucket(registry)
+    client.listBucketsError = { name: 'ServiceUnavailable', status: 503 }
+    let threw = false
+    try {
+      await (backend as any).verifyLayoutForMode(client)
+    } catch {
+      threw = true
+    }
+    expect(threw).to.equal(true)
+  })
+
+  it('deleteBucket canonicalizes an uppercase id so storage and registry stay in sync', async () => {
+    const { backend, registry, client } = makeRealBucketBackend()
+    const bucketId = await seedBucket(registry) // registry row keyed by the lowercase UUID
+    const ok = await backend.deleteBucket(bucketId.toUpperCase())
+    expect(ok).to.equal(true)
+    // the (lowercased) real bucket was removed AND the registry row is gone
+    expect(client.lastOfType('DeleteBucketCommand')?.input.Bucket).to.equal(
+      REAL(bucketId)
+    )
+    expect(await registry.getBucket(bucketId)).to.equal(null)
   })
 
   it('file ops target the per-bucket real bucket with the bare fileName as key', async () => {

@@ -413,7 +413,12 @@ Key fields:
       `> 0` in this mode. Admin keys are masked by the admin config endpoints like the other secrets.
     - `adminEndpoint` (optional, default `endpoint`), `adminPath` (optional, default `"admin"`):
       RGW Admin Ops base endpoint and path segment. A base path in `adminEndpoint` (e.g. `…/rgw`) is
-      preserved and prepended to the Admin Ops route.
+      preserved and prepended to the Admin Ops route. **Use `https://` for any admin endpoint that
+      leaves the host / a trusted network:** the Admin Ops request is SigV4-signed, but the signature
+      does not authenticate the *response*, so over cleartext HTTP an on-path attacker could forge a
+      `2xx` for the quota `PUT` and the bucket would be registered without its node-set quota. Plain
+      `http://` is accepted (for a loopback / trusted-LAN RGW, gated by `ALLOWED_PRIVATE_URL_RANGES`),
+      so securing an off-host hop is an operator responsibility.
     - `realBucketPrefix` (optional, default `"on-ps-"`): name prefix for the per-logical-bucket real
       buckets; validated (schema + backend) so `<prefix><bucketId>` is DNS-safe — lowercase `[a-z0-9.-]`,
       starting alphanumeric, no empty label (`..`), short enough to leave room for the 36-char bucket id.
