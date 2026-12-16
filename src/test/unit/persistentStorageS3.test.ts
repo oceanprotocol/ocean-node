@@ -754,6 +754,91 @@ describe('PersistentStorageS3 (unit, mocked S3 client)', () => {
     })
   })
 
+  // Write ops (upload/delete/output mount) must require WRITE access, not just read: with sharing on,
+  // a read-list-only member must not be able to write; an owner or write-list member must.
+  describe('write-access enforcement (rw sites)', () => {
+    const BID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    async function seedReadOnly(registry: MemoryBucketRegistry): Promise<void> {
+      await registry.upsertBucket(
+        BID,
+        OWNER,
+        JSON.stringify([{ '8996': [Wallet.createRandom().address] }]), // read list
+        JSON.stringify([]), // empty write list
+        Math.floor(Date.now() / 1000),
+        'label'
+      )
+    }
+    async function seedWrite(registry: MemoryBucketRegistry): Promise<void> {
+      await registry.upsertBucket(
+        BID,
+        OWNER,
+        JSON.stringify([]),
+        JSON.stringify([{ '8996': [Wallet.createRandom().address] }]), // write list
+        Math.floor(Date.now() / 1000),
+        'label'
+      )
+    }
+
+    it('uploadFile denies a read-only member (sharing on) before any S3 call', async () => {
+      const { backend, registry, client } = makeBackend({ allowBucketSharing: true })
+      await seedReadOnly(registry)
+      const reader = getAddress(Wallet.createRandom().address)
+      try {
+        await backend.uploadFile(BID, FILE, Readable.from(Buffer.from('x')), reader)
+        expect.fail('should have denied a read-only member')
+      } catch (e) {
+        expect(e).to.be.instanceOf(PersistentStorageAccessDeniedError)
+      }
+      expect(client.sent.length).to.equal(0)
+    })
+
+    it('uploadFile allows a write-list member', async () => {
+      const { backend, registry } = makeBackend({ allowBucketSharing: true })
+      await seedWrite(registry)
+      const writer = getAddress(Wallet.createRandom().address)
+      const info = await backend.uploadFile(
+        BID,
+        FILE,
+        Readable.from(Buffer.from('x')),
+        writer
+      )
+      expect(info.name).to.equal(FILE)
+    })
+
+    it('deleteFile denies a read-only member (sharing on) before any S3 call', async () => {
+      const { backend, registry, client } = makeBackend({ allowBucketSharing: true })
+      await seedReadOnly(registry)
+      const reader = getAddress(Wallet.createRandom().address)
+      try {
+        await backend.deleteFile(BID, FILE, reader)
+        expect.fail('should have denied a read-only member')
+      } catch (e) {
+        expect(e).to.be.instanceOf(PersistentStorageAccessDeniedError)
+      }
+      expect(client.lastOfType('DeleteObjectCommand')).to.equal(undefined)
+    })
+
+    it('getDockerOutputMountObject denies a read-only member (sharing on)', async () => {
+      const { backend, registry } = makeBackend({ allowBucketSharing: true })
+      await seedReadOnly(registry)
+      const reader = getAddress(Wallet.createRandom().address)
+      try {
+        await backend.getDockerOutputMountObject(BID, reader)
+        expect.fail('should have denied a read-only member')
+      } catch (e) {
+        expect(e).to.be.instanceOf(PersistentStorageAccessDeniedError)
+      }
+    })
+
+    it('getDockerOutputMountObject allows a write-list member', async () => {
+      const { backend, registry } = makeBackend({ allowBucketSharing: true })
+      await seedWrite(registry)
+      const writer = getAddress(Wallet.createRandom().address)
+      const mount = await backend.getDockerOutputMountObject(BID, writer)
+      expect(mount.ReadOnly).to.equal(false)
+    })
+  })
+
   describe('headObject error mapping', () => {
     for (const shape of [
       { name: 'NotFound', status: 404 },

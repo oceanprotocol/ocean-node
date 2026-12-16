@@ -286,7 +286,8 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     consumerAddress: string
   ): Promise<PersistentStorageFileInfo> {
     await this.ensureBucketExists(bucketId)
-    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
+    // upload is a WRITE: require write access (owner or write-list member), not just read access.
+    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, 'rw')
     PersistentStorageS3.validateFileName(fileName)
 
     const client = await this.getClient()
@@ -350,7 +351,8 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     consumerAddress: string
   ): Promise<void> {
     await this.ensureBucketExists(bucketId)
-    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
+    // delete is a WRITE: require write access (owner or write-list member), not just read access.
+    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, 'rw')
     PersistentStorageS3.validateFileName(fileName)
     // Existence check: delete is idempotent on S3, but mirror localfs's "File not found".
     await this.headObject(bucketId, fileName)
@@ -470,7 +472,8 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     consumerAddress: string
   ): Promise<DockerMountObject> {
     await this.ensureBucketExists(bucketId)
-    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
+    // the output bucket is mounted READ-WRITE: require write access, not just read access.
+    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, 'rw')
     return this.buildVolumeMount(bucketId, '/data/outputs', false)
   }
 
