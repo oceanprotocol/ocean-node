@@ -61,9 +61,10 @@ describe('persistentStorage pricing schema — free + access-gated packs', () =>
       const res = PersistentStorageConfigSchema.safeParse(
         base(group([{ id: 'staff', sizeGB: 5, durationDays: 30, price: 2, accessList }]))
       )
-      expect(res.success, `accessList ${JSON.stringify(accessList)} should be rejected`).to.equal(
-        false
-      )
+      expect(
+        res.success,
+        `accessList ${JSON.stringify(accessList)} should be rejected`
+      ).to.equal(false)
       expect(JSON.stringify((res as any).error.issues)).to.match(/accessList/)
     }
   })

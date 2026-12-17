@@ -675,7 +675,9 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
   }
 
   it('free pack (price 0): renewal bumps expiresAt with NO escrow lock/claim', async () => {
-    const { node, storage, escrow, bucketId } = await setup({ pricing: PRICING_WITH_FREE })
+    const { node, storage, escrow, bucketId } = await setup({
+      pricing: PRICING_WITH_FREE
+    })
     const before = Date.now()
     const res = await bind(new PersistentStoragePayBucketHandler(node)).handle(
       payTask(bucketId, { packId: 'free10' })
@@ -804,7 +806,13 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
     // In the unit env the node has no chain wired, so checkAddressOnAccessList cannot resolve
     // membership and the gate must deny — proving the real (unstubbed) path is fail-closed.
     const pricing = gatedPricing([
-      { id: 'staff', sizeGB: 10, durationDays: 30, price: 2, accessList: [{ '8996': [STAFF_LIST] }] }
+      {
+        id: 'staff',
+        sizeGB: 10,
+        durationDays: 30,
+        price: 2,
+        accessList: [{ '8996': [STAFF_LIST] }]
+      }
     ])
     const { node, escrow, bucketId } = await setup({ pricing })
     const res = await bind(new PersistentStoragePayBucketHandler(node)).handle(
@@ -816,7 +824,13 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
 
   it('access-gated pack: a MEMBER (isAllowed stubbed true) is charged the gated price', async () => {
     const pricing = gatedPricing([
-      { id: 'staff', sizeGB: 10, durationDays: 30, price: 2, accessList: [{ '8996': [STAFF_LIST] }] }
+      {
+        id: 'staff',
+        sizeGB: 10,
+        durationDays: 30,
+        price: 2,
+        accessList: [{ '8996': [STAFF_LIST] }]
+      }
     ])
     const { node, storage, escrow, bucketId } = await setup({ pricing })
     sinon.stub(storage, 'isAllowed').resolves(true)
@@ -831,7 +845,13 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
   it('two packs (public + gated): a non-member buys the public one, is refused the gated one', async () => {
     const pricing = gatedPricing([
       { id: 'std', sizeGB: 10, durationDays: 30, price: 5 },
-      { id: 'staff', sizeGB: 10, durationDays: 30, price: 2, accessList: [{ '8996': [STAFF_LIST] }] }
+      {
+        id: 'staff',
+        sizeGB: 10,
+        durationDays: 30,
+        price: 2,
+        accessList: [{ '8996': [STAFF_LIST] }]
+      }
     ])
     const { node, escrow, bucketId } = await setup({ pricing })
     const ok = await bind(new PersistentStoragePayBucketHandler(node)).handle(
@@ -849,7 +869,13 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
 
   it('access-gated pack: the gate fails CLOSED (403) when the membership lookup throws', async () => {
     const pricing = gatedPricing([
-      { id: 'staff', sizeGB: 10, durationDays: 30, price: 2, accessList: [{ '8996': [STAFF_LIST] }] }
+      {
+        id: 'staff',
+        sizeGB: 10,
+        durationDays: 30,
+        price: 2,
+        accessList: [{ '8996': [STAFF_LIST] }]
+      }
     ])
     const { node, storage, escrow, bucketId } = await setup({ pricing })
     sinon.stub(storage, 'isAllowed').rejects(new Error('rpc down'))
@@ -864,9 +890,9 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
     const { storage } = await setup({ createBucket: false })
     const base = { id: 'p', sizeGB: 1, durationDays: 1, price: 0 }
     expect(await storage.isPackPurchasable(base as any, owner)).to.equal(true)
-    expect(await storage.isPackPurchasable({ ...base, accessList: [] } as any, owner)).to.equal(
-      true
-    )
+    expect(
+      await storage.isPackPurchasable({ ...base, accessList: [] } as any, owner)
+    ).to.equal(true)
     // Non-empty list with no resolvable member (no chain in the unit env) => fail-closed deny.
     expect(
       await storage.isPackPurchasable(

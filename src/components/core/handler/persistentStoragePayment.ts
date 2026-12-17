@@ -421,7 +421,13 @@ export async function settlePackPayment(
       freeSize = pack.sizeGB
       await applyUpgradeQuota(storage, bucketId, freeSize * BYTES_PER_GB)
     }
-    const freeOk = await persistBilling(storage, bucket, freeExpiresAt, payments, freeSize)
+    const freeOk = await persistBilling(
+      storage,
+      bucket,
+      freeExpiresAt,
+      payments,
+      freeSize
+    )
     if (!freeOk) {
       return {
         response: err(
