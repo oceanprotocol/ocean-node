@@ -1,0 +1,923 @@
+import { Readable } from 'stream'
+import { getAddress } from 'ethers'
+
+import type {
+  PersistentStorageInitializePaymentCommand,
+  PersistentStoragePayBucketCommand,
+  PersistentStorageListPacksCommand
+} from '../../../@types/commands.js'
+import type { P2PCommandResponse } from '../../../@types/OceanNode.js'
+import type { StoragePack } from '../../../@types/PersistentStorage.js'
+import type { BucketRow } from '../../database/BucketRegistry.js'
+import {
+  PersistentStorageAccessDeniedError,
+  type BucketPaymentRecord,
+  type PersistentStorageFactory
+} from '../../persistentStorage/PersistentStorageFactory.js'
+import { JobType, ZERO_PAYMENT_TX, isZeroPaymentTx } from '../../../utils/constants.js'
+import { resolveUserSubsidyProviders } from '../utils/subsidyProviders.js'
+import { sleep } from '../../../utils/util.js'
+import { CORE_LOGGER } from '../../../utils/logging/common.js'
+import {
+  validateCommandParameters,
+  type ValidateParams
+} from '../../httpRoutes/validateCommands.js'
+import { CommandHandler } from './handler.js'
+
+/** A pack resolved from config, carrying its chain + token. */
+export type ResolvedPack = StoragePack & { chainId: number; feeToken: string }
+
+export function requirePersistentStorage(
+  handler: CommandHandler
+): PersistentStorageFactory {
+  const node = handler.getOceanNode() as any
+  if (!node.getPersistentStorage) {
+    throw new Error('Persistent storage is not available on this node')
+  }
+  const storage = node.getPersistentStorage()
+  if (!storage) {
+    throw new Error('Persistent storage is not configured or disabled')
+  }
+  return storage
+}
+
+function err(httpStatus: number, error: string): P2PCommandResponse {
+  return { stream: null, status: { httpStatus, error } }
+}
+
+// The escrow lock is created and claimed back-to-back in the same request, so it only has to
+// outlive the create -> mine -> claim window — NOT the paid period. We therefore lock for a small
+// fixed minimum (+ the node's claimDurationTimeout headroom, added by getMinLockTime), so a payer
+// only has to authorize a short `maxLockSeconds` (comparable to a compute job or service), not the
+// whole pack duration. The paid validity (expiresAt) is tracked off-chain and is unaffected.
+const STORAGE_LOCK_MIN_SECONDS = 300 // 5 minutes
+
+const DAY_MS = 24 * 60 * 60 * 1000
+// Bytes per paid GB tier: the pack `sizeGB` → bytes for the backend hard-quota seam (setBucketQuota).
+// GiB (1024^3), matching the localfs kernel quota and the S3 realBucket quota bases.
+const BYTES_PER_GB = 1024 * 1024 * 1024
+
+// How many times to try (re)applying a bucket's hard quota on an upgrade before giving up for this
+// request. A transient backend hiccup (kernel busy, RGW 5xx) should not leave the bucket capped at
+// the OLD size when the caller already paid for the larger one.
+const QUOTA_APPLY_ATTEMPTS = 3
+
+/**
+ * (Re)apply a bucket's hard size cap for a pack upgrade, retrying a few times on transient failure.
+ * Returns true if the cap was applied. On ultimate failure the caller still records the paid size, so
+ * the bucket is only *under*-provisioned (capped at the old, smaller size) — never over — until the
+ * startup quota reconcile re-applies it from the recorded `sizeGB` (localfs and s3 `realBucket` both
+ * reconcile from the row). Fail-safe for billing: the tenant can never exceed what they paid for.
+ */
+async function applyUpgradeQuota(
+  storage: PersistentStorageFactory,
+  bucketId: string,
+  maxSizeBytes: number
+): Promise<boolean> {
+  for (let attempt = 1; attempt <= QUOTA_APPLY_ATTEMPTS; attempt++) {
+    try {
+      await storage.setBucketQuota(bucketId, maxSizeBytes)
+      return true
+    } catch (e: any) {
+      if (attempt === QUOTA_APPLY_ATTEMPTS) {
+        CORE_LOGGER.error(
+          `Bucket ${bucketId}: re-applying the upgraded-size quota failed after ${QUOTA_APPLY_ATTEMPTS} attempts (${e?.message ?? e}); the paid size is recorded and the cap will be reconciled at startup`
+        )
+        return false
+      }
+      await sleep(250 * attempt)
+    }
+  }
+  return false
+}
+
+export function parsePayments(paymentJson: string | null): BucketPaymentRecord[] {
+  if (!paymentJson) return []
+  try {
+    const parsed = JSON.parse(paymentJson)
+    return Array.isArray(parsed) ? (parsed as BucketPaymentRecord[]) : []
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Resolve the caller-selected pack (chainId + feeToken + packId) against the node's config.
+ * Returns the pack, or an error response describing the invalid/unknown selection.
+ */
+export function resolvePackOrError(
+  storage: PersistentStorageFactory,
+  chainId: unknown,
+  feeToken: unknown,
+  packId: unknown
+): { pack?: ResolvedPack; response?: P2PCommandResponse } {
+  if (!storage.isPaidMode()) {
+    return { response: err(400, 'This node does not charge for buckets') }
+  }
+  if (
+    typeof chainId !== 'number' ||
+    !Number.isInteger(chainId) ||
+    typeof feeToken !== 'string' ||
+    !feeToken ||
+    typeof packId !== 'string' ||
+    !packId
+  ) {
+    return {
+      response: err(
+        400,
+        'Invalid parameters: "chainId", "feeToken" and "packId" are required'
+      )
+    }
+  }
+  const pack = storage.resolvePack(chainId, feeToken, packId)
+  if (!pack) {
+    return {
+      response: err(
+        400,
+        `Unknown pack: no pack "${packId}" for token ${feeToken} on chain ${chainId}`
+      )
+    }
+  }
+  return { pack }
+}
+
+/**
+ * Enforce a pack's access gate for `buyer`. Returns an error response when the pack is restricted to
+ * an access list and the buyer is not an on-chain member (fail-closed on lookup error); returns null
+ * when the pack is public or the buyer is a member. Call after {@link resolvePackOrError}, before any
+ * charge, on every purchase path (create, pay, and the read-only quote). This is the authoritative
+ * gate — client-side checks are advisory only.
+ */
+export async function assertPackAllowedOrError(
+  storage: PersistentStorageFactory,
+  pack: ResolvedPack,
+  buyer: string
+): Promise<P2PCommandResponse | null> {
+  if (await storage.isPackPurchasable(pack, buyer)) return null
+  // Fail-closed: `isPackPurchasable` also returns false when the on-chain membership lookup is
+  // inconclusive (RPC/chain down), so the message allows for that rather than flatly asserting
+  // non-membership — a genuine member hit by a transient failure should retry, not give up.
+  return err(
+    403,
+    `Pack "${pack.id}" is restricted to an access list and ${buyer} is not a member ` +
+      `(or membership could not be verified right now — if you are a member, retry shortly)`
+  )
+}
+
+// Either `response` is set (a precondition failed; return it verbatim) or `bucket` is set.
+// Plain nullable shape (not a discriminated union) because this project runs with strictNullChecks:false.
+type LoadBucketResult = { response?: P2PCommandResponse; bucket?: BucketRow }
+
+/** Load a bucket owned by `consumer` for a renewal/upgrade; paid-mode only. */
+async function loadOwnedBucket(
+  storage: PersistentStorageFactory,
+  bucketId: string,
+  consumer: string
+): Promise<LoadBucketResult> {
+  if (!storage.isPaidMode()) {
+    return { response: err(400, 'This node does not charge for buckets') }
+  }
+  let owner: string
+  try {
+    storage.validateBucket(bucketId)
+    owner = getAddress(consumer)
+  } catch {
+    return { response: err(400, 'Invalid parameter: "bucketId" or "consumerAddress"') }
+  }
+  const bucket = await storage.getBucket(bucketId)
+  if (!bucket) return { response: err(404, `Bucket not found: ${bucketId}`) }
+  if (getAddress(bucket.owner) !== owner) {
+    return { response: err(403, 'Only the bucket owner can pay for a bucket') }
+  }
+  // A legacy bucket (created before pricing was enabled) has no size and keeps full free access —
+  // it is not chargeable.
+  if (bucket.sizeGB === null || bucket.sizeGB === undefined) {
+    return {
+      response: err(400, 'This bucket predates billing and is not chargeable (no size)')
+    }
+  }
+  return { bucket }
+}
+
+// Per-bucket mutex (this process). Held by a pay/extend/create-pay for its WHOLE lifecycle AND by the
+// expiry sweep around its read+delete, so the two are mutually exclusive: a bucket can never be
+// double-charged by two simultaneous payments, nor deleted by the sweep while a payment that will
+// renew it is in flight. A contended bucket returns 409 (payment) or is skipped this run (sweep).
+// Cross-process coordination (shared DB, multiple nodes) is a separate, documented limitation.
+const bucketLocks = new Set<string>()
+
+/** Acquire the per-bucket lock; false when already held (caller must not proceed). */
+export function tryLockBucket(bucketId: string): boolean {
+  if (bucketLocks.has(bucketId)) return false
+  bucketLocks.add(bucketId)
+  return true
+}
+
+/** Release the per-bucket lock. Safe to call even if not held. */
+export function unlockBucket(bucketId: string): void {
+  bucketLocks.delete(bucketId)
+}
+
+/** Persist a bucket's billing (expiresAt + ledger, optionally a new size), retrying transient failures. */
+async function persistBilling(
+  storage: PersistentStorageFactory,
+  bucket: BucketRow,
+  expiresAt: number | null,
+  payments: BucketPaymentRecord[],
+  sizeGB?: number | null
+): Promise<boolean> {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      return await storage.dbUpdateBucketBilling(
+        bucket.bucketId,
+        bucket.owner,
+        expiresAt,
+        JSON.stringify(payments),
+        sizeGB
+      )
+    } catch (e: any) {
+      CORE_LOGGER.error(
+        `Bucket ${bucket.bucketId}: billing write attempt ${attempt} failed: ${e.message}`
+      )
+      if (attempt < 3) await sleep(500)
+    }
+  }
+  return false
+}
+
+/**
+ * Settle one pack purchase against an EXISTING bucket row (used by both create-pay and renew/upgrade).
+ * Runs the escrow createLock -> wait -> claim, then extends the bucket's expiresAt by the pack's
+ * duration (capped at maxValidityDays ahead of now) and, on an upgrade, raises its size + re-applies
+ * the hard quota. The payment INTENT (lockTx) is persisted before the claim so a crash is auditable
+ * and a retry refunds/credits rather than re-charges. The caller MUST hold the per-bucket lock.
+ *
+ * Returns `{ response }` on any failure (return it verbatim), else `{ newExpiresAt, claimTx, recovered }`.
+ */
+export async function settlePackPayment(
+  node: any,
+  storage: PersistentStorageFactory,
+  bucket: BucketRow,
+  pack: ResolvedPack,
+  payer: string,
+  subsidyProviders: string[] | null
+): Promise<{
+  response?: P2PCommandResponse
+  newExpiresAt?: number
+  claimTx?: string
+  recovered?: boolean
+  // True when escrow funds have (or may have) moved for this bucket — i.e. a claim succeeded, OR a
+  // claim threw and could not be positively refunded. A caller that creates a bucket on the fly
+  // (pay-at-create) MUST NOT delete the bucket row when this is set: the row carries the only record
+  // of the claimed payment, and deleting it makes the funds unrecoverable. Only a clean PRE-claim
+  // failure (committed falsy) is safe to roll back.
+  committed?: boolean
+}> {
+  const { escrow } = node
+  const { bucketId } = bucket
+  const cost = pack.price
+  const durationMs = pack.durationDays * DAY_MS
+  const payments = parsePayments(bucket.paymentJson)
+
+  // ── Recovery BEFORE charging again, so a crash in a prior attempt is never a double-charge. ──
+  // A CLAIMED-but-not-CREDITED record means funds moved but the validity bump did not persist:
+  // complete it idempotently and return — do NOT create a new lock or charge again.
+  const claimedUncredited = payments.filter(
+    (p) => p.claimTx && !p.cancelTx && p.credited === false
+  )
+  if (claimedUncredited.length > 0) {
+    const now = Date.now()
+    let newExpiresAt = bucket.expiresAt && bucket.expiresAt > now ? bucket.expiresAt : now
+    let upgradeSize: number | null | undefined
+    for (const rec of claimedUncredited) {
+      newExpiresAt += (rec.durationDays || 0) * DAY_MS
+      rec.credited = true
+      // Best-effort size upgrade from the recorded pack (if it still resolves and is larger).
+      const recPack = storage.resolvePack(rec.chainId, rec.token, rec.packId)
+      if (recPack && recPack.sizeGB > (bucket.sizeGB ?? 0)) upgradeSize = recPack.sizeGB
+    }
+    // Cap the recovered validity too.
+    const maxAt = now + storage.maxValidityMs()
+    if (newExpiresAt > maxAt) newExpiresAt = maxAt
+    if (upgradeSize)
+      await applyUpgradeQuota(storage, bucketId, upgradeSize * BYTES_PER_GB)
+    const applied = await persistBilling(
+      storage,
+      bucket,
+      newExpiresAt,
+      payments,
+      upgradeSize
+    )
+    if (!applied) {
+      // Funds already moved on the ORIGINAL attempt; the claimed record is still on the row, so a
+      // later retry can credit it. committed:true keeps a pay-at-create caller from deleting the row.
+      return {
+        committed: true,
+        response: err(
+          500,
+          'A previous payment for this bucket is paid but its validity could not be applied — retry shortly or contact the node operator'
+        )
+      }
+    }
+    CORE_LOGGER.info(
+      `Bucket ${bucketId}: applied ${claimedUncredited.length} previously-claimed payment(s) on retry`
+    )
+    return {
+      newExpiresAt,
+      claimTx: claimedUncredited[claimedUncredited.length - 1].claimTx,
+      recovered: true
+    }
+  }
+
+  // A prior intent with a lock but no claim and no cancel: refund it so a stranded lock can't block
+  // this bucket's payments forever, THEN charge fresh below.
+  const unresolved = payments.find((p) => p.lockTx && !p.claimTx && !p.cancelTx)
+  if (unresolved) {
+    if (isZeroPaymentTx(unresolved.lockTx)) {
+      unresolved.cancelTx = ZERO_PAYMENT_TX
+    } else {
+      let cancelTx: string | null
+      try {
+        cancelTx = await escrow.cancelExpiredLock(
+          unresolved.chainId,
+          bucketId,
+          unresolved.token,
+          payer
+        )
+      } catch (e: any) {
+        CORE_LOGGER.error(
+          `Bucket ${bucketId}: cancelExpiredLock failed for unresolved lock ${unresolved.lockTx}: ${e.message}`
+        )
+        return {
+          response: err(
+            409,
+            `A previous payment for this bucket is unresolved (lock ${unresolved.lockTx}) and could not be auto-refunded — retry later or contact the node operator`
+          )
+        }
+      }
+      if (cancelTx) {
+        unresolved.cancelTx = cancelTx
+        CORE_LOGGER.info(
+          `Bucket ${bucketId}: refunded unresolved payment lock ${unresolved.lockTx} (cancel ${cancelTx})`
+        )
+      } else {
+        CORE_LOGGER.error(
+          `Bucket ${bucketId}: unresolved lock ${unresolved.lockTx} has no claimTx and no active ` +
+            `on-chain lock — ambiguous (claimed-before-record vs reaped); halting for operator reconciliation`
+        )
+        return {
+          response: err(
+            409,
+            `A previous payment for this bucket is in an ambiguous state (lock ${unresolved.lockTx}) and cannot be auto-resolved without risking a double charge — contact the node operator`
+          )
+        }
+      }
+    }
+    await persistBilling(storage, bucket, bucket.expiresAt ?? null, payments)
+  }
+
+  // Pre-charge cap check: refuse a renewal that would push validity beyond the max window.
+  const now0 = Date.now()
+  const base0 = bucket.expiresAt && bucket.expiresAt > now0 ? bucket.expiresAt : now0
+  if (base0 + durationMs > now0 + storage.maxValidityMs()) {
+    return {
+      response: err(
+        400,
+        `Renewal rejected: it would extend validity beyond the ${
+          storage.maxValidityMs() / DAY_MS
+        }-day maximum — renew closer to expiry`
+      )
+    }
+  }
+
+  // ── FREE pack (price 0): no escrow lock/claim at all. ─────────────────────────────────────────
+  // A zero-price pack grants (or renews) validity for free — optionally gated by the pack's
+  // accessList, enforced upstream. Record a zero-cost, already-credited payment (sentinel txs), bump
+  // expiresAt (capped), and apply the size on an upgrade. No funds move, so a failure here is safely
+  // rolled back by a pay-at-create caller (committed stays falsy).
+  if (cost === 0) {
+    const freeRecord: BucketPaymentRecord = {
+      chainId: pack.chainId,
+      token: pack.feeToken,
+      lockTx: ZERO_PAYMENT_TX,
+      claimTx: ZERO_PAYMENT_TX,
+      cancelTx: '',
+      cost: 0,
+      packId: pack.id,
+      durationDays: pack.durationDays,
+      paidAt: Date.now(),
+      credited: true,
+      ...(subsidyProviders && subsidyProviders.length ? { subsidyProviders } : {})
+    }
+    payments.push(freeRecord)
+    const nowFree = Date.now()
+    const baseFree =
+      bucket.expiresAt && bucket.expiresAt > nowFree ? bucket.expiresAt : nowFree
+    let freeExpiresAt = baseFree + durationMs
+    const maxAtFree = nowFree + storage.maxValidityMs()
+    if (freeExpiresAt > maxAtFree) freeExpiresAt = maxAtFree
+    let freeSize: number | null | undefined
+    if (pack.sizeGB > (bucket.sizeGB ?? 0)) {
+      freeSize = pack.sizeGB
+      await applyUpgradeQuota(storage, bucketId, freeSize * BYTES_PER_GB)
+    }
+    const freeOk = await persistBilling(storage, bucket, freeExpiresAt, payments, freeSize)
+    if (!freeOk) {
+      return {
+        response: err(
+          500,
+          'Free pack could not be applied to the bucket — retry shortly or contact the node operator'
+        )
+      }
+    }
+    CORE_LOGGER.info(
+      `Bucket ${bucketId}: free pack=${pack.id} applied (expires ${new Date(
+        freeExpiresAt
+      ).toISOString()})`
+    )
+    return { newExpiresAt: freeExpiresAt, claimTx: ZERO_PAYMENT_TX, recovered: false }
+  }
+
+  // Escrow lock
+  let lockTx: string | null
+  try {
+    lockTx = await escrow.createLock(
+      pack.chainId,
+      bucketId,
+      pack.feeToken,
+      payer,
+      cost,
+      escrow.getMinLockTime(STORAGE_LOCK_MIN_SECONDS),
+      JobType.STORAGE,
+      subsidyProviders
+    )
+  } catch (e: any) {
+    CORE_LOGGER.error(
+      `Bucket ${bucketId} payment createLock failed (chain ${pack.chainId}): ${e.message}`
+    )
+    return { response: err(402, e.message) }
+  }
+  if (!lockTx) return { response: err(402, 'Escrow lock failed') }
+  // A priced pack (cost > 0) whose amount rounded to 0 wei yields the zero-payment sentinel: no funds
+  // moved. Abort rather than record an intent and bump expiresAt — that would grant a free bucket.
+  if (isZeroPaymentTx(lockTx) && cost > 0) {
+    CORE_LOGGER.error(
+      `Bucket ${bucketId}: pack cost ${cost} rounded to 0 wei (chain ${pack.chainId}, token ${pack.feeToken}) — refusing a zero charge`
+    )
+    return {
+      response: err(
+        400,
+        'Configured pack price rounds to zero at the payment token precision — contact the node operator'
+      )
+    }
+  }
+
+  // Wait for the lock to be mined before claiming (same-signer back-to-back txs).
+  try {
+    await escrow.waitForTransaction(pack.chainId, lockTx)
+  } catch (e: any) {
+    CORE_LOGGER.error(
+      `Bucket ${bucketId} lock ${lockTx} not confirmed on chain ${pack.chainId}: ${e.message}`
+    )
+    await escrow
+      .cancelExpiredLock(pack.chainId, bucketId, pack.feeToken, payer)
+      .catch((err2: any) =>
+        CORE_LOGGER.error(
+          `Bucket ${bucketId}: cancelExpiredLock failed for lock ${lockTx}: ${err2.message}`
+        )
+      )
+    return { response: err(402, 'Escrow lock not confirmed — lock cancelled') }
+  }
+
+  // Persist the payment INTENT (lockTx, claim pending) BEFORE claiming.
+  const intent: BucketPaymentRecord = {
+    chainId: pack.chainId,
+    token: pack.feeToken,
+    lockTx,
+    claimTx: '',
+    cancelTx: '',
+    cost,
+    packId: pack.id,
+    durationDays: pack.durationDays,
+    paidAt: Date.now(),
+    credited: false,
+    ...(subsidyProviders && subsidyProviders.length ? { subsidyProviders } : {})
+  }
+  payments.push(intent)
+  const intentPersisted = await persistBilling(
+    storage,
+    bucket,
+    bucket.expiresAt ?? null,
+    payments
+  )
+  if (!intentPersisted) {
+    const cancelTx = isZeroPaymentTx(lockTx)
+      ? ZERO_PAYMENT_TX
+      : await escrow
+          .cancelExpiredLock(pack.chainId, bucketId, pack.feeToken, payer)
+          .catch((): string | null => null)
+    if (!cancelTx) {
+      return {
+        response: err(
+          409,
+          `Payment aborted: the intent could not be persisted AND the escrow lock ${lockTx} could not be refunded — contact the node operator`
+        )
+      }
+    }
+    return {
+      response: err(
+        402,
+        'Payment aborted before charging: the intent could not be persisted — the escrow lock was refunded'
+      )
+    }
+  }
+
+  // Claim
+  let claimTx: string | null
+  let claimThrew = false
+  try {
+    claimTx = await escrow.claimLock(
+      pack.chainId,
+      bucketId,
+      pack.feeToken,
+      payer,
+      cost,
+      `storage-pay:${bucketId}`,
+      JobType.STORAGE,
+      subsidyProviders,
+      lockTx
+    )
+  } catch (e: any) {
+    claimTx = null
+    claimThrew = true
+    CORE_LOGGER.error(
+      `Bucket ${bucketId} claimLock failed for lock ${lockTx} (chain ${pack.chainId}): ${e.message}`
+    )
+  }
+  if (!claimTx) {
+    if (!claimThrew) {
+      CORE_LOGGER.error(
+        `Bucket ${bucketId}: claimLock returned no tx for lock ${lockTx} (chain ${pack.chainId})`
+      )
+    }
+    const cancelTx = await escrow
+      .cancelExpiredLock(pack.chainId, bucketId, pack.feeToken, payer)
+      .catch((): string | null => null)
+    if (cancelTx) {
+      // Lock positively refunded — no funds moved, safe to roll back a pay-at-create bucket.
+      intent.cancelTx = cancelTx
+      await persistBilling(storage, bucket, bucket.expiresAt ?? null, payments)
+      return { response: err(402, 'Escrow claim failed — lock cancelled') }
+    }
+    // Could NOT refund the lock: the claim may actually have settled on-chain (e.g. the node lost
+    // the tx response). Persist the intent (lockTx recorded, no claim/cancel) so the unresolved-lock
+    // recovery path / operator can resolve it, and mark committed so a pay-at-create caller keeps the
+    // row rather than deleting the only record of a possibly-debited payment.
+    await persistBilling(storage, bucket, bucket.expiresAt ?? null, payments)
+    return {
+      committed: true,
+      response: err(
+        402,
+        'Escrow claim failed and the lock could not be refunded — retry shortly; if funds were debited contact the node operator'
+      )
+    }
+  }
+
+  // Payment successful — funds moved. Settle in TWO durable writes so a crash between them is
+  // recoverable WITHOUT a re-charge: (A) claimTx alone, then (B) expiresAt bump + credited.
+  intent.claimTx = claimTx
+  await persistBilling(storage, bucket, bucket.expiresAt ?? null, payments)
+
+  const now = Date.now()
+  const base = bucket.expiresAt && bucket.expiresAt > now ? bucket.expiresAt : now
+  let newExpiresAt = base + durationMs
+  const maxAt = now + storage.maxValidityMs()
+  if (newExpiresAt > maxAt) newExpiresAt = maxAt
+  intent.credited = true
+
+  // Upgrade: a pack larger than the bucket's current size raises the size + re-applies the quota.
+  let newSize: number | null | undefined
+  if (pack.sizeGB > (bucket.sizeGB ?? 0)) {
+    newSize = pack.sizeGB
+    await applyUpgradeQuota(storage, bucketId, newSize * BYTES_PER_GB)
+  }
+
+  const finalized = await persistBilling(storage, bucket, newExpiresAt, payments, newSize)
+  if (!finalized) {
+    CORE_LOGGER.error(
+      `Bucket ${bucketId}: claim ${claimTx} succeeded but the validity write failed — recoverable on retry`
+    )
+    // Funds moved and the claimTx is recorded (write A above). committed:true so a pay-at-create
+    // caller keeps the row; the claimed-uncredited recovery path credits it on the next retry.
+    return {
+      committed: true,
+      response: err(
+        500,
+        'Payment claimed but the bucket validity could not be updated yet — retry shortly to apply it, or contact the node operator'
+      )
+    }
+  }
+
+  CORE_LOGGER.info(
+    `Bucket ${bucketId} paid: pack=${pack.id} (expires ${new Date(
+      newExpiresAt
+    ).toISOString()}, claimTx=${claimTx})`
+  )
+  return { newExpiresAt, claimTx, recovered: false }
+}
+
+/**
+ * Preview the escrow authorization + amount to buy a pack, for a NEW bucket (omit bucketId) or to
+ * renew/upgrade an existing one (give bucketId). Read-only; charges nothing.
+ */
+export class PersistentStorageInitializePaymentHandler extends CommandHandler {
+  validate(command: PersistentStorageInitializePaymentCommand): ValidateParams {
+    return validateCommandParameters(command, ['chainId', 'feeToken', 'packId'])
+  }
+
+  async handle(
+    task: PersistentStorageInitializePaymentCommand
+  ): Promise<P2PCommandResponse> {
+    const validationResponse = await this.verifyParamsAndRateLimits(task)
+    if (this.shouldDenyTaskHandling(validationResponse)) return validationResponse
+
+    const isAuthRequestValid = await this.validateTokenOrSignature(
+      task.authorization,
+      task.consumerAddress,
+      task.nonce,
+      task.signature,
+      task.command
+    )
+    if (isAuthRequestValid.status.httpStatus !== 200) return isAuthRequestValid
+
+    try {
+      const storage = requirePersistentStorage(this)
+      const resolved = resolvePackOrError(
+        storage,
+        task.chainId,
+        task.feeToken,
+        task.packId
+      )
+      if (resolved.response) return resolved.response
+      const { pack } = resolved
+
+      // Access gate: a restricted pack cannot be quoted for a non-member (same answer /pay gives).
+      const gate = await assertPackAllowedOrError(
+        storage,
+        pack,
+        isAuthRequestValid.consumerAddress
+      )
+      if (gate) return gate
+
+      // Renewal preview: the chosen pack must be same-or-larger than the current bucket size.
+      if (task.bucketId) {
+        const loaded = await loadOwnedBucket(
+          storage,
+          task.bucketId,
+          isAuthRequestValid.consumerAddress
+        )
+        if (loaded.response) return loaded.response
+        if (pack.sizeGB < (loaded.bucket.sizeGB ?? 0)) {
+          return err(
+            400,
+            `Downgrade not allowed: pack size ${pack.sizeGB} GB is smaller than the bucket's ${loaded.bucket.sizeGB} GB`
+          )
+        }
+        // Mirror the maxValidity cap that /pay enforces, so a preview never returns 200 for a
+        // renewal that the subsequent /pay would reject with 400.
+        const now = Date.now()
+        const base =
+          loaded.bucket.expiresAt && loaded.bucket.expiresAt > now
+            ? loaded.bucket.expiresAt
+            : now
+        if (base + pack.durationDays * DAY_MS > now + storage.maxValidityMs()) {
+          return err(
+            400,
+            `Renewal rejected: it would extend validity beyond the ${
+              storage.maxValidityMs() / DAY_MS
+            }-day maximum — renew closer to expiry`
+          )
+        }
+      }
+
+      const node = this.getOceanNode()
+
+      // FREE pack (price 0): no escrow is involved, so the quote must NOT require an escrow contract
+      // (create/pay take the cost===0 branch and never touch escrow). Return a zero-cost quote with no
+      // escrow fields, so a free pack on a chain with no escrow configured still previews cleanly and a
+      // client does not set up an authorization it will never use.
+      if (pack.price === 0) {
+        const freePayload = {
+          packId: pack.id,
+          sizeGB: pack.sizeGB,
+          durationDays: pack.durationDays,
+          chainId: pack.chainId,
+          token: pack.feeToken,
+          payee: node.getKeyManager().getEthAddress(),
+          cost: 0,
+          amount: '0',
+          free: true
+        }
+        return {
+          stream: Readable.from(JSON.stringify(freePayload)),
+          status: { httpStatus: 200, error: null }
+        }
+      }
+
+      const escrowAddress = node.escrow.getEscrowContractAddressForChain(pack.chainId)
+      if (!escrowAddress) {
+        return err(400, `No escrow contract configured for chain ${pack.chainId}`)
+      }
+      // Human-readable amount in the feeToken's own units (NOT wei): clients get chainId + feeToken,
+      // so decimals are resolvable and there is no reason to expose base units. It is the exact
+      // amount the escrow locks (rounded to the token's decimals).
+      const amount = await node.escrow.getPaymentAmount(
+        pack.price,
+        pack.chainId,
+        pack.feeToken
+      )
+      if (pack.price > 0 && Number(amount) === 0) {
+        return err(
+          400,
+          'Configured pack price rounds to zero at the payment token precision — contact the node operator'
+        )
+      }
+
+      const payload = {
+        packId: pack.id,
+        sizeGB: pack.sizeGB,
+        durationDays: pack.durationDays,
+        chainId: pack.chainId,
+        token: pack.feeToken,
+        escrowAddress,
+        payee: node.getKeyManager().getEthAddress(),
+        // `cost` is the configured pack price; `amount` is the same value normalised to the token's
+        // decimals (what actually gets locked). Both are human units in the feeToken — no wei.
+        cost: pack.price,
+        amount,
+        // Lock window the payer must authorize (short — claimed immediately), NOT the pack duration.
+        minLockSeconds: node.escrow.getMinLockTime(STORAGE_LOCK_MIN_SECONDS)
+      }
+      return {
+        stream: Readable.from(JSON.stringify(payload)),
+        status: { httpStatus: 200, error: null }
+      }
+    } catch (e) {
+      if (e instanceof PersistentStorageAccessDeniedError) return err(403, e.message)
+      const message = e instanceof Error ? e.message : String(e)
+      CORE_LOGGER.error(`PersistentStorageInitializePaymentHandler error: ${message}`)
+      return err(500, message)
+    }
+  }
+}
+
+/** Renew or upgrade an existing paid bucket with a pack (same-or-larger size). */
+export class PersistentStoragePayBucketHandler extends CommandHandler {
+  validate(command: PersistentStoragePayBucketCommand): ValidateParams {
+    return validateCommandParameters(command, [
+      'bucketId',
+      'chainId',
+      'feeToken',
+      'packId'
+    ])
+  }
+
+  async handle(task: PersistentStoragePayBucketCommand): Promise<P2PCommandResponse> {
+    const validationResponse = await this.verifyParamsAndRateLimits(task)
+    if (this.shouldDenyTaskHandling(validationResponse)) return validationResponse
+
+    const isAuthRequestValid = await this.validateTokenOrSignature(
+      task.authorization,
+      task.consumerAddress,
+      task.nonce,
+      task.signature,
+      task.command
+    )
+    if (isAuthRequestValid.status.httpStatus !== 200) return isAuthRequestValid
+
+    let storage: PersistentStorageFactory
+    try {
+      storage = requirePersistentStorage(this)
+    } catch (e) {
+      return err(500, e instanceof Error ? e.message : String(e))
+    }
+
+    const resolved = resolvePackOrError(storage, task.chainId, task.feeToken, task.packId)
+    if (resolved.response) return resolved.response
+    const { pack } = resolved
+
+    // Access gate: only a member may renew/upgrade with a restricted pack (owner-check is separate).
+    const payGate = await assertPackAllowedOrError(
+      storage,
+      pack,
+      isAuthRequestValid.consumerAddress
+    )
+    if (payGate) return payGate
+
+    let loaded: LoadBucketResult
+    try {
+      loaded = await loadOwnedBucket(
+        storage,
+        task.bucketId,
+        isAuthRequestValid.consumerAddress
+      )
+    } catch (e) {
+      if (e instanceof PersistentStorageAccessDeniedError) return err(403, e.message)
+      const message = e instanceof Error ? e.message : String(e)
+      CORE_LOGGER.error(`PersistentStoragePayBucketHandler error: ${message}`)
+      return err(500, message)
+    }
+    if (loaded.response) return loaded.response
+    if (pack.sizeGB < (loaded.bucket.sizeGB ?? 0)) {
+      return err(
+        400,
+        `Downgrade not allowed: pack size ${pack.sizeGB} GB is smaller than the bucket's ${loaded.bucket.sizeGB} GB`
+      )
+    }
+
+    const { bucketId } = task
+    const subsidyResolution = resolveUserSubsidyProviders(
+      task.subsidyProviders,
+      pack.chainId,
+      this.getOceanNode().getConfig()
+    )
+    if (!subsidyResolution.valid) {
+      return err(400, subsidyResolution.reason || 'Invalid subsidyProviders')
+    }
+    const subsidyProviders = subsidyResolution.resolved ?? null
+
+    if (!tryLockBucket(bucketId)) {
+      return err(409, 'A payment for this bucket is already in progress — retry shortly')
+    }
+    try {
+      // Re-read inside the guard so we act on the freshest validity/size.
+      const bucket = await storage.getBucket(bucketId)
+      if (!bucket) return err(404, `Bucket not found: ${bucketId}`)
+      const settled = await settlePackPayment(
+        this.getOceanNode(),
+        storage,
+        bucket,
+        pack,
+        getAddress(isAuthRequestValid.consumerAddress),
+        subsidyProviders
+      )
+      if (settled.response) return settled.response
+      return {
+        stream: Readable.from(
+          JSON.stringify({
+            bucketId,
+            packId: pack.id,
+            sizeGB: pack.sizeGB,
+            expiresAt: settled.newExpiresAt,
+            chainId: pack.chainId,
+            token: pack.feeToken,
+            claimTx: settled.claimTx,
+            recovered: settled.recovered === true
+          })
+        ),
+        status: { httpStatus: 200, error: null }
+      }
+    } catch (e) {
+      if (e instanceof PersistentStorageAccessDeniedError) return err(403, e.message)
+      const message = e instanceof Error ? e.message : String(e)
+      CORE_LOGGER.error(`PersistentStoragePayBucketHandler error: ${message}`)
+      return err(500, message)
+    } finally {
+      unlockBucket(bucketId)
+    }
+  }
+}
+
+/** List the storage packs this node offers (per chain + token). Public read; no payment. */
+export class PersistentStorageListPacksHandler extends CommandHandler {
+  validate(command: PersistentStorageListPacksCommand): ValidateParams {
+    return validateCommandParameters(command, [])
+  }
+
+  async handle(task: PersistentStorageListPacksCommand): Promise<P2PCommandResponse> {
+    const validationResponse = await this.verifyParamsAndRateLimits(task)
+    if (this.shouldDenyTaskHandling(validationResponse)) return validationResponse
+
+    try {
+      const storage = requirePersistentStorage(this)
+      let packs = storage.listPacks()
+      if (task.chainId !== undefined && task.chainId !== null) {
+        packs = packs.filter((p) => p.chainId === task.chainId)
+      }
+      const payload = {
+        paid: storage.isPaidMode(),
+        deleteGraceDays: storage.graceMs() / DAY_MS,
+        maxValidityDays: storage.maxValidityMs() / DAY_MS,
+        packs
+      }
+      return {
+        stream: Readable.from(JSON.stringify(payload)),
+        status: { httpStatus: 200, error: null }
+      }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      CORE_LOGGER.error(`PersistentStorageListPacksHandler error: ${message}`)
+      return err(500, message)
+    }
+  }
+}

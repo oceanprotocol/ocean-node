@@ -33,7 +33,9 @@ class InMemoryBucketRegistry implements BucketRegistry {
     createdAt: number,
     label: string | null,
     maxSizeBytes: number | null = null,
-    projectId: number | null = null
+    projectId: number | null = null,
+    realBucketName: string | null = null,
+    sizeGB: number | null = null
   ): Promise<void> {
     const existing = this.rows.get(bucketId)
     if (existing) {
@@ -49,7 +51,11 @@ class InMemoryBucketRegistry implements BucketRegistry {
       createdAt,
       label,
       maxSizeBytes,
-      projectId
+      projectId,
+      realBucketName,
+      sizeGB,
+      expiresAt: null,
+      paymentJson: null
     })
   }
 
@@ -120,6 +126,42 @@ class InMemoryBucketRegistry implements BucketRegistry {
     row.maxSizeBytes = maxSizeBytes
     row.projectId = projectId
     return true
+  }
+
+  // eslint-disable-next-line require-await
+  async updateBucketBilling(
+    bucketId: string,
+    owner: string,
+    expiresAt: number | null,
+    paymentJson: string | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row || row.owner !== owner) return false
+    row.expiresAt = expiresAt
+    row.paymentJson = paymentJson
+    return true
+  }
+
+  // eslint-disable-next-line require-await
+  async listExpiredBuckets(cutoffMs: number): Promise<BucketRow[]> {
+    return [...this.rows.values()].filter(
+      (r) => r.expiresAt !== null && r.expiresAt !== undefined && r.expiresAt < cutoffMs
+    )
+  }
+
+  // eslint-disable-next-line require-await
+  async listUnpaidBuckets(
+    createdBeforeSeconds: number,
+    minSizeGB: number
+  ): Promise<BucketRow[]> {
+    return [...this.rows.values()].filter(
+      (r) =>
+        (r.expiresAt === null || r.expiresAt === undefined) &&
+        r.sizeGB !== null &&
+        r.sizeGB !== undefined &&
+        r.sizeGB > minSizeGB &&
+        r.createdAt < createdBeforeSeconds
+    )
   }
 }
 
@@ -870,4 +912,144 @@ describe('Persistent storage — completion marker across re-walks (CodeRabbit)'
       ).to.not.include(bid)
     })
   }
+})
+
+// Paid-mode per-bucket quota (B1): a bucket's kernel disk cap is derived from its paid `sizeGB`, so
+// the quota path engages even when the node-wide flat quota (maxBucketSizeBytes) is 0. As in the
+// quota-reservation suite above, fsType 'unknown' makes the apply itself fail deterministically, so
+// the per-bucket path's ENGAGEMENT is asserted via the project-id reservation (reserved before the
+// tag) rather than a successful kernel cap (covered by integration on a real XFS/ext4 mount).
+describe('Persistent storage — paid-mode per-bucket quota (sizeGB)', () => {
+  const owner = Wallet.createRandom().address
+  let folder: string
+  let registry: InMemoryBucketRegistry
+  let backend: PersistentStorageLocalFS
+  let node: OceanNode
+  let cfg: any
+
+  beforeEach(async () => {
+    folder = await fsp.mkdtemp(path.join(os.tmpdir(), 'ocean-ps-paidq-'))
+    const ref: { backend?: PersistentStorageLocalFS } = {}
+    ;({ node, cfg } = makeNode(folder, ref))
+    registry = new InMemoryBucketRegistry()
+    backend = new PersistentStorageLocalFS(node, registry)
+    ref.backend = backend
+    setQuotaRuntimeSupport({
+      ok: true,
+      reason: 'ok',
+      fsType: 'unknown',
+      mountPoint: folder
+    })
+    // Node-wide flat quota OFF; paid mode ON — the only cap source is the bucket's sizeGB.
+    cfg.persistentStorage.maxBucketSizeBytes = 0
+    cfg.persistentStorage.pricing = {
+      packs: {
+        '8996': [
+          {
+            feeToken: '0x0000000000000000000000000000000000000001',
+            packs: [{ id: 'p10', sizeGB: 10, durationDays: 30, price: 1 }]
+          }
+        ]
+      },
+      deleteGraceDays: 7,
+      maxValidityDays: 365
+    }
+  })
+
+  afterEach(async () => {
+    setQuotaRuntimeSupport(null)
+    await fsp.rm(folder, { recursive: true, force: true })
+  })
+
+  it('hasPerBucketQuota() is true in paid mode even with the flat quota at 0', () => {
+    expect(backend.hasPerBucketQuota()).to.equal(true)
+  })
+
+  it('a sized bucket engages the quota path from its sizeGB (flat quota 0)', async () => {
+    const { bucketId } = await backend.createNewBucket(
+      [],
+      owner,
+      undefined,
+      undefined,
+      10
+    )
+    const row = await registry.getBucket(bucketId)
+    expect(row, 'row persisted').to.not.equal(null)
+    // Paid sizeGB drives the cap: a project id is reserved before tagging (the apply itself fails on
+    // fsType 'unknown', best-effort), exactly as when a flat quota is configured.
+    expect(typeof row!.projectId, 'project id reserved from sizeGB').to.equal('number')
+    expect(row!.projectId!).to.be.greaterThanOrEqual(PROJECT_ID_BASE)
+    expect(row!.sizeGB).to.equal(10)
+  })
+
+  it('bucketIsHardCappable: true for a sized bucket, false for an unsized one (flat quota 0)', async () => {
+    const sized = await backend.createNewBucket([], owner, undefined, undefined, 10)
+    const unsized = await backend.createNewBucket([], owner, undefined, undefined, null)
+    expect(await backend.bucketIsHardCappable(sized.bucketId)).to.equal(true)
+    expect(await backend.bucketIsHardCappable(unsized.bucketId)).to.equal(false)
+  })
+
+  it('rw mount of an UNPAID paid bucket is refused with 402; ro is allowed', async () => {
+    // A sized but unpaid bucket (expiresAt null). A rw mount is a write path and must be gated by
+    // the payment state exactly like an output bucket / upload — otherwise a job writes for free.
+    const { bucketId } = await backend.createNewBucket(
+      [],
+      owner,
+      undefined,
+      undefined,
+      10
+    )
+    const rw = await validateBucketMounts(
+      node,
+      [{ bucketId, mode: 'rw' }],
+      undefined,
+      undefined,
+      owner
+    )
+    expect(rw.status.httpStatus).to.equal(402)
+    // A read-only mount stays allowed (reads are open; only writes are gated).
+    const ro = await validateBucketMounts(
+      node,
+      [{ bucketId, mode: 'ro' }],
+      undefined,
+      undefined,
+      owner
+    )
+    expect(ro.status.httpStatus).to.equal(200)
+  })
+
+  it('rw mount of an ACTIVE (paid) bucket is allowed', async () => {
+    const { bucketId } = await backend.createNewBucket(
+      [],
+      owner,
+      undefined,
+      undefined,
+      10
+    )
+    // Mark it paid (active) directly in the registry.
+    await backend.dbUpdateBucketBilling(bucketId, owner, Date.now() + 100000, '[]')
+    const rw = await validateBucketMounts(
+      node,
+      [{ bucketId, mode: 'rw' }],
+      undefined,
+      undefined,
+      owner
+    )
+    expect(rw.status.httpStatus).to.equal(200)
+  })
+
+  it('an unsized (legacy) bucket does NOT engage the quota path when the flat quota is 0', async () => {
+    const { bucketId } = await backend.createNewBucket(
+      [],
+      owner,
+      undefined,
+      undefined,
+      null
+    )
+    const row = await registry.getBucket(bucketId)
+    expect(row, 'row persisted').to.not.equal(null)
+    // sizeGB null + flat 0 ⇒ no cap ⇒ no project id reserved (unchanged legacy behaviour).
+    expect(row!.projectId ?? null, 'no quota path for an unsized bucket').to.equal(null)
+    expect(row!.sizeGB ?? null).to.equal(null)
+  })
 })

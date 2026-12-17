@@ -12,6 +12,7 @@ import type {
 import {
   PersistentStorageAccessDeniedError,
   PersistentStorageQuotaExceededError,
+  PersistentStoragePaymentRequiredError,
   type PersistentStorageFactory
 } from '../../persistentStorage/PersistentStorageFactory.js'
 import type { P2PCommandResponse } from '../../../@types/OceanNode.js'
@@ -26,6 +27,14 @@ import {
   type ValidateParams
 } from '../../httpRoutes/validateCommands.js'
 import { CommandHandler } from './handler.js'
+import {
+  resolvePackOrError,
+  assertPackAllowedOrError,
+  settlePackPayment,
+  tryLockBucket,
+  unlockBucket
+} from './persistentStoragePayment.js'
+import { resolveUserSubsidyProviders } from '../utils/subsidyProviders.js'
 
 const MAX_BUCKET_LABEL_LENGTH = 256
 
@@ -58,6 +67,33 @@ function logHandlerError(handlerName: string, message: string): void {
   CORE_LOGGER.error(`${handlerName} error: ${message}`)
 }
 
+// Maps the two access-related errors to their HTTP codes: 403 for ACL denial, 402 (Payment
+// Required) for an unpaid/expired paid bucket. Returns null for anything else.
+function mapAccessError(e: unknown): P2PCommandResponse | null {
+  if (e instanceof PersistentStorageAccessDeniedError) {
+    return { stream: null, status: { httpStatus: 403, error: e.message } }
+  }
+  if (e instanceof PersistentStoragePaymentRequiredError) {
+    return { stream: null, status: { httpStatus: 402, error: e.message } }
+  }
+  if (e instanceof PersistentStorageQuotaExceededError) {
+    // 507 Insufficient Storage: the bucket quota (or host disk) is full.
+    return { stream: null, status: { httpStatus: 507, error: e.message } }
+  }
+  return null
+}
+
+// Parse a stored JSON access list defensively (a malformed/empty value ⇒ []).
+function parseAccessListJson(json?: string | null): AccessList[] {
+  if (!json) return []
+  try {
+    const parsed = JSON.parse(json)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
 export class PersistentStorageCreateBucketHandler extends CommandHandler {
   validate(command: PersistentStorageCreateBucketCommand): ValidateParams {
     const base = validateCommandParameters(command, ['accessLists'])
@@ -77,6 +113,38 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
     }
     const labelError = validateOptionalLabel(command.label)
     if (labelError) return labelError
+    // Pack selection (paid mode): chainId/feeToken/packId are type-checked here; whether they are
+    // REQUIRED is decided in handle() (only when the node runs in paid mode).
+    if (
+      command.chainId !== undefined &&
+      command.chainId !== null &&
+      (typeof command.chainId !== 'number' || !Number.isInteger(command.chainId))
+    ) {
+      return buildInvalidRequestMessage('Invalid parameter: "chainId" must be an integer')
+    }
+    if (
+      command.feeToken !== undefined &&
+      command.feeToken !== null &&
+      typeof command.feeToken !== 'string'
+    ) {
+      return buildInvalidRequestMessage('Invalid parameter: "feeToken" must be a string')
+    }
+    if (
+      command.packId !== undefined &&
+      command.packId !== null &&
+      typeof command.packId !== 'string'
+    ) {
+      return buildInvalidRequestMessage('Invalid parameter: "packId" must be a string')
+    }
+    if (
+      command.idempotencyKey !== undefined &&
+      command.idempotencyKey !== null &&
+      typeof command.idempotencyKey !== 'string'
+    ) {
+      return buildInvalidRequestMessage(
+        'Invalid parameter: "idempotencyKey" must be a string'
+      )
+    }
     return { valid: true }
   }
 
@@ -142,15 +210,214 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
         }
       }
 
-      const result = await storage.createNewBucket(
+      // Idempotent create: when the caller supplies an idempotencyKey (used as the bucketId), a retry
+      // after a lost response must NOT create a second bucket or charge again. If a bucket with that id
+      // already exists for this owner, return its current state instead. A paid-but-unfinalized bucket
+      // (no expiresAt) is reported as pendingRecovery so the client finishes it via `.../:bucketId/pay`
+      // — which credits the already-claimed payment without charging again — rather than re-creating.
+      // (The client chose the id, so it already knows the bucketId even if the first response was lost.)
+      if (task.idempotencyKey !== undefined && task.idempotencyKey !== null) {
+        try {
+          storage.validateBucket(task.idempotencyKey)
+        } catch {
+          return {
+            stream: null,
+            status: {
+              httpStatus: 400,
+              error: 'Invalid parameter: "idempotencyKey" must be a UUIDv4'
+            }
+          }
+        }
+        const existing = await storage.getBucket(task.idempotencyKey)
+        if (existing) {
+          let existingOwner: string
+          try {
+            existingOwner = getAddress(existing.owner)
+          } catch {
+            existingOwner = existing.owner
+          }
+          if (existingOwner !== ownerNormalized) {
+            return {
+              stream: null,
+              status: {
+                httpStatus: 409,
+                error: 'idempotencyKey already in use by another bucket'
+              }
+            }
+          }
+          const paidPending = storage.isPaidMode() && existing.expiresAt == null
+          const replay = {
+            bucketId: existing.bucketId,
+            owner: existing.owner,
+            accessList: parseAccessListJson(existing.accessListJson),
+            writeAccessList: parseAccessListJson(existing.writeAccessListJson),
+            label: existing.label,
+            sizeGB: existing.sizeGB ?? null,
+            expiresAt: existing.expiresAt ?? null,
+            ...(paidPending ? { pendingRecovery: true } : {})
+          }
+          return {
+            stream: Readable.from(JSON.stringify(replay)),
+            status: { httpStatus: 200, error: null }
+          }
+        }
+      }
+
+      // Per-owner bucket cap (0 = unlimited): bounds row/inode growth from repeated creates
+      // (notably unpaid buckets in paid mode, only reclaimed after the grace window).
+      const maxBuckets = storage.getMaxBucketsPerOwner()
+      if (maxBuckets > 0) {
+        const owned = await storage.listBuckets(ownerNormalized)
+        if (owned.length >= maxBuckets) {
+          return {
+            stream: null,
+            status: {
+              httpStatus: 400,
+              error: `Bucket limit reached: an owner may hold at most ${maxBuckets} bucket(s)`
+            }
+          }
+        }
+      }
+
+      // FREE mode: create the bucket with no size / no expiry, exactly as before.
+      if (!storage.isPaidMode()) {
+        const result = await storage.createNewBucket(
+          task.accessLists,
+          ownerNormalized,
+          task.label,
+          writeAccessLists,
+          null,
+          task.idempotencyKey
+        )
+        return {
+          stream: Readable.from(JSON.stringify(result)),
+          status: { httpStatus: 200, error: null }
+        }
+      }
+
+      // PAID mode: a bucket cannot be created without a valid escrow payment. Resolve the chosen
+      // pack, create the bucket as a PENDING row (sizeGB from the pack, expiresAt=null), then settle
+      // the payment atomically. On any payment failure the pending row is rolled back so no unpaid
+      // bucket lingers; a crash between create and claim leaves an `unpaid` row the sweep reclaims.
+      const resolved = resolvePackOrError(
+        storage,
+        task.chainId,
+        task.feeToken,
+        task.packId
+      )
+      if (resolved.response) return resolved.response
+      const { pack } = resolved
+
+      // Access gate: a restricted pack may be bought only by an on-chain access-list member. Enforced
+      // before any row is created or any payment attempted (public packs pass straight through).
+      const packGate = await assertPackAllowedOrError(storage, pack, ownerNormalized)
+      if (packGate) return packGate
+
+      const subsidyResolution = resolveUserSubsidyProviders(
+        task.subsidyProviders,
+        pack.chainId,
+        config
+      )
+      if (!subsidyResolution.valid) {
+        return {
+          stream: null,
+          status: {
+            httpStatus: 400,
+            error: subsidyResolution.reason || 'Invalid subsidyProviders'
+          }
+        }
+      }
+      const subsidyProviders = subsidyResolution.resolved ?? null
+
+      const created = await storage.createNewBucket(
         task.accessLists,
         ownerNormalized,
         task.label,
-        writeAccessLists
+        writeAccessLists,
+        pack.sizeGB,
+        task.idempotencyKey
       )
-      return {
-        stream: Readable.from(JSON.stringify(result)),
-        status: { httpStatus: 200, error: null }
+      const { bucketId } = created
+      if (!tryLockBucket(bucketId)) {
+        // Extremely unlikely for a freshly-created id; be safe and roll back.
+        await storage.deleteBucket(bucketId).catch(() => {})
+        return {
+          stream: null,
+          status: { httpStatus: 409, error: 'Bucket creation collided — retry' }
+        }
+      }
+      try {
+        const bucketRow = await storage.getBucket(bucketId)
+        if (!bucketRow) {
+          return {
+            stream: null,
+            status: { httpStatus: 500, error: 'Bucket row missing after creation' }
+          }
+        }
+        const settled = await settlePackPayment(
+          node,
+          storage,
+          bucketRow,
+          pack,
+          ownerNormalized,
+          subsidyProviders
+        )
+        if (settled.response) {
+          if (settled.committed) {
+            // Funds moved (or may have) — the pending row carries the only record of the claimed
+            // payment (claimTx / lockTx in paymentJson). Deleting it would make the funds
+            // unrecoverable, so KEEP the row: the owner retries via `.../:bucketId/pay` (the
+            // claimed-uncredited recovery credits it without re-charging), or an operator reconciles.
+            // The bucket stays `unpaid` until credited; the unpaid sweep skips claimed rows.
+            CORE_LOGGER.error(
+              `Bucket ${bucketId}: create-time payment settled but could not be finalized — kept for recovery (bucketId returned to caller)`
+            )
+            // 200 with the bucketId so the owner can retry `.../:bucketId/pay` to credit it;
+            // `pendingRecovery` + absent `expiresAt` tell the client it is not yet usable.
+            return {
+              stream: Readable.from(
+                JSON.stringify({
+                  ...created,
+                  sizeGB: pack.sizeGB,
+                  packId: pack.id,
+                  chainId: pack.chainId,
+                  token: pack.feeToken,
+                  expiresAt: null,
+                  pendingRecovery: true,
+                  error: settled.response.status.error
+                })
+              ),
+              status: { httpStatus: 200, error: null }
+            }
+          }
+          // Clean pre-claim failure: no funds moved. Roll back so creation is all-or-nothing.
+          await storage
+            .deleteBucket(bucketId)
+            .catch((e) =>
+              CORE_LOGGER.error(
+                `Failed to roll back unpaid bucket ${bucketId} after payment failure: ${
+                  e instanceof Error ? e.message : String(e)
+                }`
+              )
+            )
+          return settled.response
+        }
+        return {
+          stream: Readable.from(
+            JSON.stringify({
+              ...created,
+              sizeGB: pack.sizeGB,
+              expiresAt: settled.newExpiresAt,
+              packId: pack.id,
+              chainId: pack.chainId,
+              token: pack.feeToken,
+              claimTx: settled.claimTx
+            })
+          ),
+          status: { httpStatus: 200, error: null }
+        }
+      } finally {
+        unlockBucket(bucketId)
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
@@ -427,6 +694,11 @@ export class PersistentStorageUploadFileHandler extends CommandHandler {
         }
       }
       const ownerNormalized = getAddress(isAuthRequestValid.consumerAddress)
+      // Access (403) is checked BEFORE the payment gate (402) so a non-owner never learns a
+      // bucket's billing state. uploadFile re-checks access internally (defence in depth).
+      await storage.assertConsumerAllowedForBucket(ownerNormalized, task.bucketId, 'rw')
+      // Paid mode: an unpaid/expired bucket may not be written to (402). No-op in free mode.
+      await storage.assertBucketWritable(task.bucketId)
       const result = await storage.uploadFile(
         task.bucketId,
         task.fileName,
@@ -439,16 +711,8 @@ export class PersistentStorageUploadFileHandler extends CommandHandler {
         status: { httpStatus: 200, error: null }
       }
     } catch (e) {
-      if (e instanceof PersistentStorageAccessDeniedError) {
-        return {
-          stream: null,
-          status: { httpStatus: 403, error: e.message }
-        }
-      }
-      if (e instanceof PersistentStorageQuotaExceededError) {
-        // 507 Insufficient Storage: the bucket quota (or host disk) is full.
-        return { stream: null, status: { httpStatus: 507, error: e.message } }
-      }
+      const mapped = mapAccessError(e)
+      if (mapped) return mapped
       const message = e instanceof Error ? e.message : String(e)
       logHandlerError('PersistentStorageUploadFileHandler', message)
       return { stream: null, status: { httpStatus: 500, error: message } }
@@ -479,18 +743,18 @@ export class PersistentStorageDeleteFileHandler extends CommandHandler {
     try {
       const storage = requirePersistentStorage(this)
       const ownerNormalized = getAddress(isAuthRequestValid.consumerAddress)
+      // Access (403) before the payment gate (402); see the upload handler.
+      await storage.assertConsumerAllowedForBucket(ownerNormalized, task.bucketId, 'rw')
+      // Deleting a file mutates the bucket, so it follows the same writable gate as upload.
+      await storage.assertBucketWritable(task.bucketId)
       await storage.deleteFile(task.bucketId, task.fileName, ownerNormalized)
       return {
         stream: Readable.from(JSON.stringify({ success: true })),
         status: { httpStatus: 200, error: null }
       }
     } catch (e) {
-      if (e instanceof PersistentStorageAccessDeniedError) {
-        return {
-          stream: null,
-          status: { httpStatus: 403, error: e.message }
-        }
-      }
+      const mapped = mapAccessError(e)
+      if (mapped) return mapped
       const message = e instanceof Error ? e.message : String(e)
       logHandlerError('PersistentStorageDeleteFileHandler', message)
       return { stream: null, status: { httpStatus: 500, error: message } }

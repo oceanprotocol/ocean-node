@@ -27,6 +27,7 @@ import { FindDdoHandler } from '../../core/handler/ddoHandler.js'
 import { DDOManager, VersionedDDO, evaluateAlgorithmTrust } from '@oceanprotocol/ddo-js'
 
 import { P2PCommandResponse } from '../../../@types/index.js'
+import { PersistentStoragePaymentRequiredError } from '../../persistentStorage/PersistentStorageFactory.js'
 
 export function generateUniqueID(jobStructure: any): string {
   const timestamp =
@@ -441,6 +442,18 @@ export async function validateOutputBucket(
     const message = e instanceof Error ? e.message : String(e)
     return failure(403, message)
   }
+  // Paid mode: an output bucket is mounted read-WRITE, so it must be paid (not unpaid/expired),
+  // exactly like the uploadFile/deleteFile write paths. Otherwise a job could write into an
+  // unpaid bucket for free. No-op in free mode.
+  try {
+    await persistentStorage.assertBucketWritable(outputBucketId)
+  } catch (e) {
+    if (e instanceof PersistentStoragePaymentRequiredError) {
+      return failure(402, e.message)
+    }
+    const message = e instanceof Error ? e.message : String(e)
+    return failure(400, message)
+  }
   return success
 }
 
@@ -500,7 +513,7 @@ export async function validateBucketMounts(
   if (outputBucketId) {
     const ps = node.getPersistentStorage()
     const quotaInEffect =
-      !!getQuotaRuntimeSupport()?.ok && (ps?.getPerBucketQuotaBytes?.() ?? 0) > 0
+      !!getQuotaRuntimeSupport()?.ok && (ps?.hasPerBucketQuota?.() ?? false)
     if (quotaInEffect) {
       const cfg = node.getConfig()
       const guardRelied = isBucketQuotaSeccompEnabled(cfg?.c2dBucketSeccompGuard, true)
@@ -550,8 +563,9 @@ export async function validateBucketMounts(
     if (!persistentStorage.canBoundRwMounts()) {
       return failure(
         400,
-        'Read-write bucket mounts cannot be bounded on this node: on the localfs backend set ' +
-          'PERSISTENT_STORAGE_MAX_BUCKET_SIZE on a quota-capable node, or request mode "ro"'
+        'Read-write bucket mounts cannot be bounded on this node: set ' +
+          'PERSISTENT_STORAGE_MAX_BUCKET_SIZE on a quota-capable localfs node, enable paid pricing ' +
+          '(each bucket is then capped at its paid sizeGB), or request mode "ro"'
       )
     }
     // The localfs kernel cap is escapable via an owner project-id re-tag that can go through
@@ -622,6 +636,34 @@ export async function validateBucketMounts(
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
       return failure(403, message)
+    }
+    // Per-bucket rw cap (pre-escrow): in paid mode a bucket is capped at its paid sizeGB, so a
+    // legacy (unsized) bucket has no cap and an rw mount of it would be unbounded host writes. The
+    // blanket wantsRw gate above only proves the node CAN cap buckets; verify THIS bucket can be,
+    // before any payment is claimed, so a mount that would fail at ensureRwBucketQuota never strands
+    // an escrow lock.
+    if (mode === 'rw' && !(await persistentStorage.bucketIsHardCappable(bucketId))) {
+      return failure(
+        400,
+        `Read-write mount of bucket ${bucketId} is refused: it is not covered by a per-bucket ` +
+          `disk quota (an unsized/legacy bucket in paid mode). Request mode "ro", or use a bucket ` +
+          `created with a paid size.`
+      )
+    }
+    // Paid mode: a read-WRITE mount is a write path, exactly like an output bucket or an upload, so
+    // the bucket must be currently payable-to-write (not unpaid/expired/grace-readonly). Without this
+    // a job could mount an unpaid or lapsed paid bucket rw and write into it for free. ro mounts are
+    // reads and stay open through the grace window. No-op in free mode.
+    if (mode === 'rw') {
+      try {
+        await persistentStorage.assertBucketWritable(bucketId)
+      } catch (e) {
+        if (e instanceof PersistentStoragePaymentRequiredError) {
+          return failure(402, e.message)
+        }
+        const message = e instanceof Error ? e.message : String(e)
+        return failure(400, message)
+      }
     }
   }
 

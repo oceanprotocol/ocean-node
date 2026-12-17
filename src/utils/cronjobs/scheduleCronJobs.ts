@@ -10,6 +10,11 @@ import { p2pAnnounceDDOS } from './p2pAnnounceDDOS.js'
 import { p2pAnnounceC2D } from './p2pAnnounceC2D.js'
 import { p2pAnnounceIndexing } from './p2pAnnounceIndexing.js'
 import { scheduleNodeMetricsJobs } from './nodeMetricsJobs.js'
+import {
+  tryLockBucket,
+  unlockBucket,
+  parsePayments
+} from '../../components/core/handler/persistentStoragePayment.js'
 import { sleep } from '../util.js'
 
 // re-announce the C2D capability to the network every 4 hours
@@ -17,6 +22,7 @@ import { sleep } from '../util.js'
 const REPUBLISH_INTERVAL_HOURS = 1000 * 60 * 60 * 4 // 4 hours
 const CLEAN_EXPIRED_JOBS_THROTTLE_KEY = 'cron:cleanExpiredC2DJobs'
 const CLEAN_EXPIRED_AUTH_TOKENS_THROTTLE_KEY = 'cron:cleanExpiredAuthTokens'
+const CLEAN_EXPIRED_BUCKETS_THROTTLE_KEY = 'cron:cleanExpiredBuckets'
 // daily, at a quiet off-the-hour minute
 const CLEAN_EXPIRED_AUTH_TOKENS_SCHEDULE = '17 2 * * *'
 
@@ -41,6 +47,11 @@ export async function scheduleCronJobs(node: OceanNode) {
     scheduleNodeMetricsJobs(node, await node.getDatabase())
   } catch (e) {
     OCEAN_NODE_LOGGER.error(`Error when scheduling node metrics jobs: ${e.message}`)
+  }
+  try {
+    scheduleCleanExpiredBuckets(node)
+  } catch (e) {
+    OCEAN_NODE_LOGGER.error(`Error when scheduling expired bucket cleanup: ${e.message}`)
   }
   // Both announce jobs are started fire-and-forget, so nothing awaits their promise: a
   // rejection would be an unhandled rejection, and this process installs an
@@ -132,6 +143,136 @@ function scheduleCleanExpiredC2DJobs(dbconn: Database | null) {
       'C2D CronJob: Database connection not established or C2D instance not available (skipped).'
     )
   }
+}
+
+// Deletes paid buckets whose validity ended more than the configured grace period ago.
+// Acts only in paid mode (pricing configured); a free-mode node has no expiring buckets.
+// The sweep is idempotent and catch-up-safe: deleteBucket treats a missing bucket as a no-op.
+function scheduleCleanExpiredBuckets(node: OceanNode) {
+  const storage = node.getPersistentStorage()
+  if (!storage) {
+    OCEAN_NODE_LOGGER.debug(
+      'Expired-bucket CronJob: persistent storage not configured (not scheduled).'
+    )
+    return
+  }
+  const expression =
+    process.env[ENVIRONMENT_VARIABLES.CRON_CLEANUP_EXPIRED_BUCKETS.name] || '*/10 * * * *'
+  // Always schedule; decide paid-vs-free on each tick (reading live config) so enabling pricing
+  // at runtime (pushConfig) starts the sweep without a restart, and disabling it stops deletions
+  // immediately. isPaidMode()/graceMs()/getUsability() all read live config.
+  scheduleCron(expression, async () => {
+    try {
+      await sweepExpiredBuckets(node)
+    } catch (err) {
+      OCEAN_NODE_LOGGER.throttled(
+        CLEAN_EXPIRED_BUCKETS_THROTTLE_KEY,
+        LOG_LEVELS_STR.LEVEL_ERROR,
+        `Error sweeping expired buckets: ${err.message}`
+      )
+    }
+  })
+}
+
+/**
+ * Delete paid buckets whose validity ended more than the grace period ago, plus pending buckets
+ * abandoned before their first payment credited. Exported for testing. Returns the count deleted;
+ * a no-op (0) when storage is absent or the node is not in paid mode. A bucket is skipped when it is
+ * locked by an in-flight payment, no longer genuinely expired/unpaid on re-read, holds a
+ * claimed-but-uncredited payment, or is still mounted by a running compute/service job.
+ */
+export async function sweepExpiredBuckets(node: OceanNode): Promise<number> {
+  const storage = node.getPersistentStorage()
+  if (!storage || !storage.isPaidMode()) return 0
+  // A bucket still mounted into a running compute/service job must NOT be deleted out from under
+  // the live container: skip it this run and let a later sweep reclaim it once the job ends.
+  const engines = node.getC2DEngines()
+  const isBucketInUse = (bucketId: string): Promise<boolean> =>
+    engines ? engines.isBucketInUse(bucketId) : Promise.resolve(false)
+  const cutoff = Date.now() - storage.graceMs()
+  const expired = await storage.dbListExpiredBuckets(cutoff)
+  let deleted = 0
+  for (const bucket of expired) {
+    // Hold the SAME per-bucket lock a pay/extend takes, so the read→delete below cannot
+    // interleave with a renewal: if a payment holds the lock we skip this run; while we hold
+    // it a payment is rejected (409). Inside the lock, re-read and only delete if still
+    // genuinely expired past grace (defends against a renewal that finished before the lock).
+    if (!tryLockBucket(bucket.bucketId)) continue
+    try {
+      const fresh = await storage.getBucket(bucket.bucketId)
+      if (!fresh || storage.getUsability(fresh) !== 'expired') continue
+      if (await isBucketInUse(bucket.bucketId)) {
+        OCEAN_NODE_LOGGER.throttled(
+          CLEAN_EXPIRED_BUCKETS_THROTTLE_KEY,
+          LOG_LEVELS_STR.LEVEL_INFO,
+          `Deferring deletion of expired bucket ${bucket.bucketId}: still mounted by a running job`
+        )
+        continue
+      }
+      await storage.deleteBucket(bucket.bucketId)
+      deleted++
+    } catch (e) {
+      OCEAN_NODE_LOGGER.throttled(
+        CLEAN_EXPIRED_BUCKETS_THROTTLE_KEY,
+        LOG_LEVELS_STR.LEVEL_ERROR,
+        `Error deleting expired bucket ${bucket.bucketId}: ${e.message}`
+      )
+    } finally {
+      unlockBucket(bucket.bucketId)
+    }
+  }
+  // Also reclaim PENDING buckets abandoned before their first payment credited (expiresAt null),
+  // older than the grace window. With pay-at-create a bucket row is persisted only transiently
+  // while its first escrow claim is in flight, so an `unpaid` row older than the grace window is
+  // one a crash left behind before the claim completed — reclaim it rather than leak the row/dir.
+  const createdCutoffSeconds = Math.floor((Date.now() - storage.graceMs()) / 1000)
+  const unpaid = await storage.dbListUnpaidBuckets(createdCutoffSeconds)
+  for (const bucket of unpaid) {
+    // Same per-bucket lock as above: a first payment in flight blocks deletion, and the
+    // re-read ensures we only delete a bucket that is still genuinely unpaid.
+    if (!tryLockBucket(bucket.bucketId)) continue
+    try {
+      const fresh = await storage.getBucket(bucket.bucketId)
+      if (!fresh || storage.getUsability(fresh) !== 'unpaid') continue
+      // NEVER delete a bucket whose ledger holds a CLAIMED (funds-moved) but not-yet-credited
+      // payment — e.g. a pay-at-create that claimed escrow then crashed/failed before the
+      // validity write. Deleting it would erase the only record of the paid claim and lose the
+      // funds; it must be credited via a `.../pay` retry or operator reconciliation instead.
+      const hasClaimedPayment = parsePayments(fresh.paymentJson).some(
+        (p) => p.claimTx && !p.cancelTx
+      )
+      if (hasClaimedPayment) {
+        OCEAN_NODE_LOGGER.throttled(
+          CLEAN_EXPIRED_BUCKETS_THROTTLE_KEY,
+          LOG_LEVELS_STR.LEVEL_INFO,
+          `Skipping sweep of unpaid bucket ${bucket.bucketId}: it holds a claimed-but-uncredited payment (awaiting recovery)`
+        )
+        continue
+      }
+      if (await isBucketInUse(bucket.bucketId)) {
+        OCEAN_NODE_LOGGER.throttled(
+          CLEAN_EXPIRED_BUCKETS_THROTTLE_KEY,
+          LOG_LEVELS_STR.LEVEL_INFO,
+          `Deferring deletion of unpaid bucket ${bucket.bucketId}: still mounted by a running job`
+        )
+        continue
+      }
+      await storage.deleteBucket(bucket.bucketId)
+      deleted++
+    } catch (e) {
+      OCEAN_NODE_LOGGER.throttled(
+        CLEAN_EXPIRED_BUCKETS_THROTTLE_KEY,
+        LOG_LEVELS_STR.LEVEL_ERROR,
+        `Error deleting abandoned unpaid bucket ${bucket.bucketId}: ${e.message}`
+      )
+    } finally {
+      unlockBucket(bucket.bucketId)
+    }
+  }
+  OCEAN_NODE_LOGGER.resetThrottle(CLEAN_EXPIRED_BUCKETS_THROTTLE_KEY)
+  if (deleted > 0)
+    OCEAN_NODE_LOGGER.info(`${deleted} expired/abandoned bucket(s) deleted`)
+  return deleted
 }
 
 function scheduleAuthTokenCleanup(dbconn: Database | null) {

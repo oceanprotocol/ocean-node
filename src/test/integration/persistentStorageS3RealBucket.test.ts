@@ -118,7 +118,11 @@ class MemoryBucketRegistry implements BucketRegistry {
       createdAt,
       label,
       maxSizeBytes: maxSizeBytes ?? null,
-      projectId: projectId ?? null
+      projectId: projectId ?? null,
+      realBucketName: null,
+      sizeGB: null,
+      expiresAt: null,
+      paymentJson: null
     })
   }
 
@@ -179,6 +183,45 @@ class MemoryBucketRegistry implements BucketRegistry {
     row.maxSizeBytes = maxSizeBytes
     row.projectId = projectId
     return true
+  }
+
+  updateBucketBilling(
+    bucketId: string,
+    owner: string,
+    expiresAt: number | null,
+    paymentJson: string | null,
+    sizeGB?: number | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row || row.owner !== owner) return Promise.resolve(false)
+    row.expiresAt = expiresAt
+    row.paymentJson = paymentJson
+    if (sizeGB !== undefined) row.sizeGB = sizeGB
+    return Promise.resolve(true)
+  }
+
+  listExpiredBuckets(cutoffMs: number): Promise<BucketRow[]> {
+    return Promise.resolve(
+      [...this.rows.values()].filter(
+        (r) => r.expiresAt !== null && r.expiresAt !== undefined && r.expiresAt < cutoffMs
+      )
+    )
+  }
+
+  listUnpaidBuckets(
+    createdBeforeSeconds: number,
+    minSizeGB: number
+  ): Promise<BucketRow[]> {
+    return Promise.resolve(
+      [...this.rows.values()].filter(
+        (r) =>
+          (r.expiresAt === null || r.expiresAt === undefined) &&
+          r.sizeGB !== null &&
+          r.sizeGB !== undefined &&
+          r.sizeGB > minSizeGB &&
+          r.createdAt < createdBeforeSeconds
+      )
+    )
   }
 }
 

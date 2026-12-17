@@ -298,6 +298,44 @@ export const PersistentStorageConfigSchema = z
     quotaEnforced: booleanFromString.optional().default(false),
     // Node-defined per-bucket disk quota (bytes) applied to every bucket. 0 = no quota.
     maxBucketSizeBytes: z.coerce.number().int().nonnegative().optional().default(0),
+    // Max buckets per owner; 0 = unlimited (default). Bounds row/inode growth from repeated creates.
+    maxBucketsPerOwner: z.coerce.number().int().nonnegative().optional().default(0),
+    // Optional paid-bucket billing as operator-defined PACKS, configured like compute env `fees`:
+    // keyed by chainId -> list of per-token groups -> list of packs. Absent / no packs => free mode.
+    pricing: z
+      .object({
+        // { [chainId]: [ { feeToken, packs: [ { id, sizeGB, durationDays, price } ] } ] }
+        packs: z.record(
+          z.string(),
+          z.array(
+            z.object({
+              feeToken: z.string().min(1),
+              packs: z
+                .array(
+                  z.object({
+                    id: z.string().min(1),
+                    // Whole GB (the sizeGB column is an integer: BIGINT / ES long).
+                    sizeGB: z.coerce.number().int().positive(),
+                    durationDays: z.coerce.number().int().positive(),
+                    // Price may be fractional (e.g. 0.5 token); charged whole per purchase.
+                    // 0 = FREE pack (no escrow payment; may be gated by `accessList`).
+                    price: z.coerce.number().nonnegative(),
+                    // Optional access gate: array of { [chainId]: [accessListContractAddress, ...] }.
+                    // When present (non-empty), only on-chain members of one of these access lists may
+                    // buy/renew this pack. Omitted/empty => public pack.
+                    accessList: z
+                      .array(z.record(z.string(), z.array(z.string())))
+                      .optional()
+                  })
+                )
+                .min(1, 'each pricing.packs group must list at least one pack')
+            })
+          )
+        ),
+        deleteGraceDays: z.coerce.number().int().nonnegative().optional().default(7),
+        maxValidityDays: z.coerce.number().int().positive().optional().default(365)
+      })
+      .optional(),
     options: z.any().optional()
   })
   .superRefine((data, ctx) => {
@@ -318,6 +356,98 @@ export const PersistentStorageConfigSchema = z
           `can round down to an unlimited quota on XFS`,
         path: ['maxBucketSizeBytes']
       })
+    }
+
+    // Validate packs: numeric chain keys, one group per token per chain (resolvePack takes the FIRST
+    // matching token group, so a second group for the same token — even case-variant — would hide its
+    // packs), unique ids within each group, and no pack whose single duration exceeds the max validity
+    // window (it could then never be purchased).
+    if (data.pricing && data.pricing.packs) {
+      const maxValidityDays = data.pricing.maxValidityDays ?? 365
+      const isAddr = (a: unknown): boolean =>
+        typeof a === 'string' && /^0x[0-9a-fA-F]{40}$/.test(a)
+      // Track whether any PUBLIC (ungated) free pack (price 0) is offered — combined with an
+      // unlimited per-owner cap it is a free-bucket flood DoS (checked after the loop).
+      let hasPublicFreePack = false
+      for (const [chainId, groups] of Object.entries(data.pricing.packs)) {
+        if (!/^\d+$/.test(chainId)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `persistentStorage.pricing.packs: chain key "${chainId}" must be a numeric chain id`,
+            path: ['pricing', 'packs', chainId]
+          })
+        }
+        const seenTokens = new Set<string>()
+        for (const group of groups as any[]) {
+          const tokenKey = String(group.feeToken ?? '').toLowerCase()
+          if (seenTokens.has(tokenKey)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `persistentStorage.pricing.packs: duplicate feeToken group "${group.feeToken}" on chain ${chainId} (merge them — later groups are unreachable)`,
+              path: ['pricing', 'packs', chainId]
+            })
+          }
+          seenTokens.add(tokenKey)
+          const seen = new Set<string>()
+          for (const pack of group.packs as any[]) {
+            if (seen.has(pack.id)) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: `persistentStorage.pricing.packs: duplicate pack id "${pack.id}" for token ${group.feeToken} on chain ${chainId}`,
+                path: ['pricing', 'packs', chainId]
+              })
+            }
+            seen.add(pack.id)
+            if (pack.durationDays > maxValidityDays) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: `persistentStorage.pricing: pack "${pack.id}" duration (${pack.durationDays}d) exceeds maxValidityDays (${maxValidityDays}d) — it could never be purchased`,
+                path: ['pricing', 'packs', chainId]
+              })
+            }
+            // Validate an optional access gate: if `accessList` is present, it must actually gate —
+            // at least one entry carrying at least one valid contract address. A non-empty list with
+            // no usable address (`[{}]`, `[{ "8996": [] }]`, a bad address) would make the pack
+            // silently unbuyable by EVERYONE (fail-closed deny-all) with no startup signal, so reject
+            // it at config time instead.
+            const lists = pack.accessList
+            const gated = Array.isArray(lists) && lists.length > 0
+            if (gated) {
+              const anyAddress = (lists as any[]).some(
+                (m) =>
+                  m &&
+                  typeof m === 'object' &&
+                  Object.values(m).some(
+                    (addrs) => Array.isArray(addrs) && (addrs as any[]).some(isAddr)
+                  )
+              )
+              if (!anyAddress) {
+                ctx.addIssue({
+                  code: z.ZodIssueCode.custom,
+                  message: `persistentStorage.pricing: pack "${pack.id}" has an accessList with no valid contract address — it would be unbuyable by everyone. Add an access-list contract address, or remove accessList to make the pack public.`,
+                  path: ['pricing', 'packs', chainId]
+                })
+              }
+            }
+            // A public (ungated) free pack has no barrier to creation at all.
+            if (pack.price === 0 && !gated) hasPublicFreePack = true
+          }
+        }
+      }
+      // DoS guard: a public free pack with an unlimited per-owner cap lets one address create
+      // unbounded free buckets (each reserving its full sizeGB quota) — the escrow charge that
+      // otherwise bounds creation is absent at price 0. Require a finite cap in that pairing. (A
+      // GATED free pack is bounded to its on-chain access-list members, so it is exempt.)
+      if (hasPublicFreePack && (data.maxBucketsPerOwner ?? 0) === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'persistentStorage: a public (ungated) free pack (price 0) requires a non-zero ' +
+            'maxBucketsPerOwner, otherwise one address can create unlimited free buckets. Set ' +
+            'maxBucketsPerOwner > 0, or gate the free pack with an accessList.',
+          path: ['maxBucketsPerOwner']
+        })
+      }
     }
 
     if (data.type === 'localfs') {

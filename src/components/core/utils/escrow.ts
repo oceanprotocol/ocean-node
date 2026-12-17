@@ -123,6 +123,15 @@ export class Escrow {
     return parseUnits(roundedCost, decimals).toString()
   }
 
+  // Human-readable payment amount in the token's own units (the value that actually gets locked,
+  // rounded to the token's decimals — same rounding as getPaymentAmountInWei). For public API
+  // responses: chainId + token are always known, so decimals are resolvable and wei never needs to
+  // leak out. Returns '0' when the cost rounds below the token's smallest unit.
+  async getPaymentAmount(cost: number, chain: number, token: string): Promise<string> {
+    const decimals = await this.getDecimals(chain, token)
+    return Number(cost.toFixed(decimals)).toString()
+  }
+
   async getNumberFromWei(wei: string, chain: number, token: string) {
     const decimals = await this.getDecimals(chain, token)
     return parseFloat(formatUnits(wei, decimals))

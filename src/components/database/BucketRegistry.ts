@@ -6,7 +6,7 @@ export type BucketRow = {
   // Write access list (JSON-encoded AccessList[]). A member may additionally mount it rw and
   // upload/delete. Write implies read. null/'' ⇒ only the owner can write.
   writeAccessListJson?: string | null
-  createdAt: number
+  createdAt: number // Unix SECONDS (set by the backend at creation)
   label: string | null
   // Per-bucket kernel-enforced disk quota in bytes. null/undefined ⇒ no quota requested.
   maxSizeBytes?: number | null
@@ -19,11 +19,20 @@ export type BucketRow = {
   // guard reads it instead of reconstructing the name from mutable config. null/undefined ⇒ the
   // bucket was created under `prefix` mode (shared bucket, key prefix) or by a non-S3 backend.
   realBucketName?: string | null
+  // Paid buckets (null/absent on free-mode or legacy buckets):
+  // requested size in whole GB, fixed at creation; the billing + quota basis.
+  sizeGB: number | null
+  // Unix MILLISECONDS the paid validity ends; null = never paid yet (or free mode / free-tier).
+  // NOTE the unit mismatch with createdAt (seconds): expiresAt is compared against Date.now().
+  expiresAt: number | null
+  // JSON array of payment records (chainId, token, lockTx, claimTx, cancelTx, cost, packId, durationDays).
+  paymentJson: string | null
 }
 
 // persistent-storage bucket metadata; the bucket files live in the storage backend
 export interface BucketRegistry {
-  // a conflict updates accessListJson only, so a re-create never clobbers a rename
+  // a conflict updates accessListJson only, so a re-create never clobbers a rename, the bucket
+  // size, or an already-paid validity (sizeGB / expiresAt / paymentJson preserved on conflict).
   upsertBucket(
     bucketId: string,
     owner: string,
@@ -33,8 +42,27 @@ export interface BucketRegistry {
     label: string | null,
     maxSizeBytes?: number | null,
     projectId?: number | null,
-    realBucketName?: string | null
+    realBucketName?: string | null,
+    sizeGB?: number | null
   ): Promise<void>
+  // Set the paid validity + payment ledger after a successful escrow claim. Owner-scoped:
+  // false when the bucket is unknown or the owner does not match.
+  updateBucketBilling(
+    bucketId: string,
+    owner: string,
+    expiresAt: number | null,
+    paymentJson: string | null,
+    // Optional: the new paid size (pack upgrade). Omitted => the size column is left unchanged.
+    sizeGB?: number | null
+  ): Promise<boolean>
+  // Buckets whose paid validity ended before `cutoffMs` (expiresAt IS NOT NULL AND < cutoff).
+  // The sweep passes `now - graceMs`, so only buckets past their grace window are returned.
+  listExpiredBuckets(cutoffMs: number): Promise<BucketRow[]>
+  // Never-paid, chargeable buckets created before `createdBeforeSeconds` (createdAt is Unix
+  // SECONDS): expiresAt IS NULL AND a real size strictly above `minSizeGB` (the free quota).
+  // Excluding legacy (null size) and free (size ≤ quota) buckets in SQL — not just in the sweep —
+  // keeps them from filling the LIMIT and starving genuinely-unpaid buckets behind them.
+  listUnpaidBuckets(createdBeforeSeconds: number, minSizeGB: number): Promise<BucketRow[]>
   getBucket(bucketId: string): Promise<BucketRow | null>
   // exact owner match, createdAt ascending
   listBucketsByOwner(owner: string): Promise<BucketRow[]>

@@ -180,10 +180,12 @@ async function checkAndApplyPersistentStorageQuota(
     // Enforcement with a zero/unset per-bucket limit is contradictory: the host can hard-cap,
     // but reconcileQuotas / createNewBucket apply NO limit, so the node would run "enforced" yet
     // leave every bucket uncapped. Refuse to start rather than present a false guarantee.
-    if (enforced && storage.getPerBucketQuotaBytes() <= 0) {
+    if (enforced && !storage.hasPerBucketQuota()) {
       OCEAN_NODE_LOGGER.error(
-        `FATAL: PERSISTENT_STORAGE_QUOTA_ENFORCED is on but PERSISTENT_STORAGE_MAX_BUCKET_SIZE is 0 ` +
-          `(no per-bucket limit). Set a positive limit or disable enforcement. Refusing to start.`
+        `FATAL: PERSISTENT_STORAGE_QUOTA_ENFORCED is on but the node caps no buckets: ` +
+          `PERSISTENT_STORAGE_MAX_BUCKET_SIZE is 0 and paid mode is not configured ` +
+          `(no per-bucket limit). Set a positive limit, enable paid pricing, or disable ` +
+          `enforcement. Refusing to start.`
       )
       await flushLogs()
       process.exit(1)

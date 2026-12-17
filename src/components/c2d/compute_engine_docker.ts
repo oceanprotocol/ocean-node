@@ -5638,7 +5638,7 @@ export class C2DEngineDocker extends C2DEngine {
     // Kernel-quota state only (localfs): the file_setattr guard below protects a kernel project-id
     // re-tag, which does not exist on S3 — so this stays keyed on the kernel quota, not canBoundRwMounts.
     const quotaInEffect =
-      !!getQuotaRuntimeSupport()?.ok && (ps.getPerBucketQuotaBytes?.() ?? 0) > 0
+      !!getQuotaRuntimeSupport()?.ok && (ps.hasPerBucketQuota?.() ?? false)
     if (quotaInEffect) {
       const guardRelied = isBucketQuotaSeccompEnabled(cfg?.c2dBucketSeccompGuard, true)
       if (

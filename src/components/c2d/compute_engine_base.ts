@@ -1160,10 +1160,21 @@ export abstract class C2DEngine {
     if (!hasRwBucketMount) return null
     const cfg = this.getConfig()
     const perBucketQuota = cfg?.persistentStorage?.maxBucketSizeBytes
+    // A hard per-bucket cap is in effect when the quota runtime is available AND the node caps
+    // buckets: either a node-wide flat quota, OR paid mode (each sized bucket is capped at its paid
+    // sizeGB). Either cap is escapable via an owner project-id re-tag, so the guard must engage for
+    // both — not just the flat-quota case.
+    const pricing = cfg?.persistentStorage?.pricing
+    // Paid mode = at least one pack configured on some chain/token (mirrors factory.isPaidMode()).
+    const paidMode =
+      !!pricing &&
+      !!pricing.packs &&
+      Object.values(pricing.packs).some((groups) =>
+        (groups ?? []).some((g) => (g.packs ?? []).length > 0)
+      )
     const hardQuotasInEffect =
       getQuotaRuntimeSupport()?.ok === true &&
-      typeof perBucketQuota === 'number' &&
-      perBucketQuota > 0
+      ((typeof perBucketQuota === 'number' && perBucketQuota > 0) || paidMode)
     const enabled = isBucketQuotaSeccompEnabled(
       cfg?.c2dBucketSeccompGuard,
       hardQuotasInEffect

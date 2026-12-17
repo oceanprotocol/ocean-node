@@ -242,9 +242,20 @@ async function stateTables(
           b.maxSizeBytes ?? null,
           b.projectId ?? null,
           // preserve the S3 realBucket layout marker, else a migrated node would refuse to start
-          b.realBucketName ?? null
+          b.realBucketName ?? null,
+          b.sizeGB ?? null
         )
         await target.buckets.updateBucketLabel(bucketId, owner, label)
+        // Preserve paid-bucket billing (expiresAt/paymentJson): upsert's ON CONFLICT only rewrites
+        // the access lists, so the validity ledger must be re-applied explicitly.
+        if (b.expiresAt != null || b.paymentJson != null) {
+          await target.buckets.updateBucketBilling(
+            bucketId,
+            owner,
+            b.expiresAt ?? null,
+            b.paymentJson ?? null
+          )
+        }
       },
       check: async (b) => (await target.buckets.getBucket(b.bucketId)) !== null
     },

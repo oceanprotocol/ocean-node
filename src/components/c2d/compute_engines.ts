@@ -15,6 +15,7 @@ import type {
   ServiceTemplatePublic
 } from '../../@types/C2D/ServiceOnDemand.js'
 import { loadServiceTemplates } from '../core/service/templateLoader.js'
+import { jobBucketMounts } from './bucketPolicy.js'
 
 export class C2DEngines {
   public engines: C2DEngine[]
@@ -75,6 +76,33 @@ export class C2DEngines {
 
   getAllEngines() {
     return this.engines
+  }
+
+  /**
+   * True if `bucketId` is currently mounted (ro or rw, incl. as an output bucket) by any RUNNING
+   * compute job or active service job across every engine. The expired-bucket sweep calls this so it
+   * never deletes a bucket's backing data out from under a live container — it defers the delete to a
+   * later run, once the job has ended. Best-effort: a per-engine query error is logged and treated as
+   * "not found here" so one unhealthy engine cannot make the sweep believe a bucket is free; callers
+   * delete only after the lock + a fresh usability re-check, so a transient miss is self-correcting.
+   */
+  async isBucketInUse(bucketId: string): Promise<boolean> {
+    for (const engine of this.engines) {
+      try {
+        const [computeJobs, serviceJobs] = await Promise.all([
+          engine.db.getRunningJobs(),
+          engine.db.getRunningServiceJobs()
+        ])
+        for (const job of [...computeJobs, ...serviceJobs]) {
+          if (jobBucketMounts(job).some((m) => m.bucketId === bucketId)) return true
+        }
+      } catch (e: any) {
+        CORE_LOGGER.error(
+          `isBucketInUse: could not list running jobs on an engine (${e?.message ?? e})`
+        )
+      }
+    }
+    return false
   }
 
   async startAllEngines(): Promise<void> {

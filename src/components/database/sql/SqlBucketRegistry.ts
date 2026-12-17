@@ -2,7 +2,7 @@ import type { BucketRegistry, BucketRow } from '../BucketRegistry.js'
 import type { SqlClient } from './SqlClient.js'
 
 const COLUMNS =
-  '"bucketId", "owner", "accessListJson", "writeAccessListJson", "createdAt", "label", "maxSizeBytes", "projectId", "realBucketName"'
+  '"bucketId", "owner", "accessListJson", "writeAccessListJson", "createdAt", "label", "maxSizeBytes", "projectId", "realBucketName", "sizeGB", "expiresAt", "paymentJson"'
 
 // one row per persistent-storage bucket
 export class SqlBucketRegistry implements BucketRegistry {
@@ -19,16 +19,24 @@ export class SqlBucketRegistry implements BucketRegistry {
         "label" TEXT,
         "maxSizeBytes" BIGINT,
         "projectId" BIGINT,
-        "realBucketName" TEXT
+        "realBucketName" TEXT,
+        "sizeGB" BIGINT,
+        "expiresAt" BIGINT,
+        "paymentJson" TEXT
       )`)
     // Bring an older table (created before these columns) up to date. Idempotent and
     // dialect-agnostic on both SQLite and PostgreSQL: a re-run that finds the column already
     // present throws a "duplicate/already exists" error, which we swallow. New databases got
-    // the columns from CREATE TABLE above, so this is a no-op there.
+    // the columns from CREATE TABLE above, so this is a no-op there. The PostgreSQL startup path
+    // does not run the SQLite legacy upgrade, so without this an existing PostgreSQL table would
+    // be missing the columns and every COLUMNS projection/insert would fail.
     await this.addColumnIfMissing('writeAccessListJson', 'TEXT')
     await this.addColumnIfMissing('maxSizeBytes', 'BIGINT')
     await this.addColumnIfMissing('projectId', 'BIGINT')
     await this.addColumnIfMissing('realBucketName', 'TEXT')
+    await this.addColumnIfMissing('sizeGB', 'BIGINT')
+    await this.addColumnIfMissing('expiresAt', 'BIGINT')
+    await this.addColumnIfMissing('paymentJson', 'TEXT')
   }
 
   private async addColumnIfMissing(column: string, type: string): Promise<void> {
@@ -44,7 +52,9 @@ export class SqlBucketRegistry implements BucketRegistry {
     }
   }
 
-  // a conflict changes the access list only, so a second create never removes a new name
+  // A conflict changes the access list only, so a second create never removes a new name, nor
+  // the bucket's size, nor an already-paid validity (sizeGB / expiresAt / paymentJson are all
+  // fixed at creation / set by billing and preserved on conflict).
   async upsertBucket(
     bucketId: string,
     owner: string,
@@ -54,10 +64,11 @@ export class SqlBucketRegistry implements BucketRegistry {
     label: string | null,
     maxSizeBytes: number | null = null,
     projectId: number | null = null,
-    realBucketName: string | null = null
+    realBucketName: string | null = null,
+    sizeGB: number | null = null
   ): Promise<void> {
     await this.db.run(
-      `INSERT INTO persistent_storage_buckets (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO persistent_storage_buckets (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT ("bucketId") DO UPDATE SET "accessListJson" = excluded."accessListJson",
          "writeAccessListJson" = excluded."writeAccessListJson"`,
       [
@@ -69,8 +80,62 @@ export class SqlBucketRegistry implements BucketRegistry {
         label,
         maxSizeBytes,
         projectId,
-        realBucketName
+        realBucketName,
+        sizeGB,
+        null,
+        null
       ]
+    )
+  }
+
+  async updateBucketBilling(
+    bucketId: string,
+    owner: string,
+    expiresAt: number | null,
+    paymentJson: string | null,
+    sizeGB?: number | null
+  ): Promise<boolean> {
+    // sizeGB is updated only when explicitly provided (pack upgrade); omitted => size unchanged.
+    if (sizeGB === undefined) {
+      const { changes } = await this.db.run(
+        `UPDATE persistent_storage_buckets SET "expiresAt" = ?, "paymentJson" = ?
+         WHERE "bucketId" = ? AND "owner" = ?`,
+        [expiresAt, paymentJson, bucketId, owner]
+      )
+      return changes === 1
+    }
+    const { changes } = await this.db.run(
+      `UPDATE persistent_storage_buckets SET "expiresAt" = ?, "paymentJson" = ?, "sizeGB" = ?
+       WHERE "bucketId" = ? AND "owner" = ?`,
+      [expiresAt, paymentJson, sizeGB, bucketId, owner]
+    )
+    return changes === 1
+  }
+
+  listExpiredBuckets(cutoffMs: number): Promise<BucketRow[]> {
+    // Bounded: the sweep is idempotent and runs on a schedule, so a large backlog is drained
+    // over successive runs rather than loaded all at once.
+    return this.db.all<BucketRow>(
+      `SELECT ${COLUMNS} FROM persistent_storage_buckets
+       WHERE "expiresAt" IS NOT NULL AND "expiresAt" < ? ORDER BY "expiresAt" ASC
+       LIMIT 1000`,
+      [cutoffMs]
+    )
+  }
+
+  listUnpaidBuckets(
+    createdBeforeSeconds: number,
+    minSizeGB: number
+  ): Promise<BucketRow[]> {
+    // Only chargeable, never-paid buckets: a real size above the free quota, no validity yet.
+    // Legacy (NULL size) and free (size ≤ quota) buckets are excluded here so they neither get
+    // deleted nor consume the LIMIT ahead of genuinely-unpaid ones.
+    return this.db.all<BucketRow>(
+      `SELECT ${COLUMNS} FROM persistent_storage_buckets
+       WHERE "expiresAt" IS NULL AND "sizeGB" IS NOT NULL AND "sizeGB" > ?
+         AND "createdAt" < ? ORDER BY "createdAt" ASC
+       LIMIT 1000`,
+      [minSizeGB, createdBeforeSeconds]
     )
   }
 

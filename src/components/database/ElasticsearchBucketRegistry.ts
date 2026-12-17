@@ -26,7 +26,10 @@ function toRow(bucketId: string, doc: BucketDoc): BucketRow {
     label: doc.label ?? null,
     maxSizeBytes: doc.maxSizeBytes ?? null,
     projectId: doc.projectId ?? null,
-    realBucketName: doc.realBucketName ?? null
+    realBucketName: doc.realBucketName ?? null,
+    sizeGB: doc.sizeGB ?? null,
+    expiresAt: doc.expiresAt ?? null,
+    paymentJson: doc.paymentJson ?? null
   }
 }
 
@@ -53,8 +56,12 @@ export class ElasticsearchBucketRegistry implements BucketRegistry {
     label: string | null,
     maxSizeBytes: number | null = null,
     projectId: number | null = null,
-    realBucketName: string | null = null
+    realBucketName: string | null = null,
+    sizeGB: number | null = null
   ): Promise<void> {
+    // On create: full doc incl. quota, size and null billing. On conflict: update the access
+    // lists only, preserving the bucket's fixed size, applied quota, and any already-paid
+    // expiresAt / paymentJson.
     const upsert: BucketDoc = {
       owner,
       accessListJson,
@@ -63,7 +70,10 @@ export class ElasticsearchBucketRegistry implements BucketRegistry {
       label,
       maxSizeBytes,
       projectId,
-      realBucketName
+      realBucketName,
+      sizeGB,
+      expiresAt: null,
+      paymentJson: null
     }
     const client = await this.client()
     await client.update({
@@ -73,6 +83,69 @@ export class ElasticsearchBucketRegistry implements BucketRegistry {
       upsert,
       refresh: 'wait_for'
     })
+  }
+
+  async updateBucketBilling(
+    bucketId: string,
+    owner: string,
+    expiresAt: number | null,
+    paymentJson: string | null,
+    sizeGB?: number | null
+  ): Promise<boolean> {
+    const client = await this.client()
+    const row = await getOrNull<BucketDoc>(client, INDEX, bucketId)
+    if (!row || row.source.owner !== owner) return false
+    // sizeGB is updated only when explicitly provided (pack upgrade); omitted => size unchanged.
+    const doc =
+      sizeGB === undefined
+        ? { expiresAt, paymentJson }
+        : { expiresAt, paymentJson, sizeGB }
+    await client.update({
+      index: INDEX,
+      id: bucketId,
+      doc,
+      refresh: 'wait_for'
+    })
+    return true
+  }
+
+  async listExpiredBuckets(cutoffMs: number): Promise<BucketRow[]> {
+    const client = await this.client()
+    const result = await client.search<BucketDoc>({
+      index: INDEX,
+      // A missing/null expiresAt never matches a range query, so free/unpaid buckets are excluded.
+      query: { range: { expiresAt: { lt: cutoffMs } } },
+      // unmapped_type lets the sort succeed (returning empty) on an index created by an older
+      // release whose mapping predates the expiresAt field, instead of throwing.
+      sort: [{ expiresAt: { order: 'asc', unmapped_type: 'long' } }],
+      size: MAX_RESULT_WINDOW
+    })
+    return result.hits.hits.map((hit) => toRow(hit._id, hit._source))
+  }
+
+  async listUnpaidBuckets(
+    createdBeforeSeconds: number,
+    minSizeGB: number
+  ): Promise<BucketRow[]> {
+    const client = await this.client()
+    const result = await client.search<BucketDoc>({
+      index: INDEX,
+      // Chargeable, never-paid buckets only: a real size above the free quota and no expiry yet.
+      // Excludes legacy (no size) and free buckets so they are neither deleted nor starve the sweep.
+      query: {
+        bool: {
+          must: { exists: { field: 'sizeGB' } },
+          must_not: { exists: { field: 'expiresAt' } },
+          filter: [
+            { range: { sizeGB: { gt: minSizeGB } } },
+            { range: { createdAt: { lt: createdBeforeSeconds } } }
+          ]
+        }
+      },
+      sort: [{ createdAt: { order: 'asc' } }],
+      size: MAX_RESULT_WINDOW
+    })
+    return result.hits.hits.map((hit) => toRow(hit._id, hit._source))
   }
 
   async getBucket(bucketId: string): Promise<BucketRow | null> {

@@ -2795,6 +2795,13 @@ File content
 
 Create a new persistent storage bucket. Bucket ownership is set to the request `consumerAddress`.
 
+In **paid mode** (node configured with `persistentStorage.pricing.packs`), a bucket **cannot be
+created without a valid escrow payment**: the request must select a pack (`chainId` + `feeToken` +
+`packId`, after authorizing the amount from the payment-initialize endpoint), and the node creates
+the bucket and settles the payment atomically before returning it. If the payment fails the bucket
+is rolled back. In **free mode** no pack is needed and the bucket is immediately usable and
+permanent. See [persistent storage](../persistentStorage.md#paid-buckets-escrow-backed-billing).
+
 #### Request Headers
 
 | name          | type   | required | description                                               |
@@ -2810,7 +2817,11 @@ Create a new persistent storage bucket. Bucket ownership is set to the request `
   "nonce": "123",
   "accessLists": [],
   "writeAccessLists": [],
-  "label": "my-bucket"
+  "label": "my-bucket",
+  "chainId": 8996,
+  "feeToken": "0x...",
+  "packId": "10gb-30d",
+  "subsidyProviders": []
 }
 ```
 
@@ -2819,8 +2830,10 @@ Create a new persistent storage bucket. Bucket ownership is set to the request `
 | accessLists      | object[] | v        | **read** access lists for sharing — members may read and mount `ro` (send `[]` when sharing is disabled)                                       |
 | writeAccessLists | object[] |          | **write** access lists — members may additionally upload/delete and mount `rw`. Write implies read. Requires sharing enabled. Default `[]`     |
 | label            | string   |          | optional human-readable name (≤256 chars)                                                                                                     |
-
-The node applies its configured [per-bucket disk quota](persistentStorage.md#per-bucket-disk-quotas) (`PERSISTENT_STORAGE_MAX_BUCKET_SIZE`) automatically; it is **not** a caller parameter in this phase.
+| chainId          | number   | paid     | Paid mode only: chain of the selected pack. Required in paid mode; ignored in free mode.                                                       |
+| feeToken         | string   | paid     | Paid mode only: payment-token address of the selected pack.                                                                                    |
+| packId           | string   | paid     | Paid mode only: id of the pack to purchase (see `GET …/persistentStorage/packs`). The pack's `sizeGB` becomes the bucket's hard size limit. A pack with `price: 0` is **free** (no escrow). A pack carrying an `accessList` is restricted to on-chain members (non-member → `403`). |
+| subsidyProviders | string[] |          | Optional subsidy-provider addresses for the pack's chain (validated by the node).                                                              |
 
 #### Response (200)
 
@@ -2829,9 +2842,207 @@ The node applies its configured [per-bucket disk quota](persistentStorage.md#per
   "bucketId": "uuid",
   "owner": "0x...",
   "accessList": [],
-  "label": "my-bucket"
+  "writeAccessList": [],
+  "label": "my-bucket",
+  "sizeGB": 10,
+  "expiresAt": 1710000000000,
+  "packId": "10gb-30d",
+  "chainId": 8996,
+  "token": "0x...",
+  "claimTx": "0x..."
 }
 ```
+
+In free mode `sizeGB`/`expiresAt` are `null` and the pack/`claimTx` fields are absent. In paid mode
+the bucket is already paid: `expiresAt` (Unix ms) and `sizeGB` reflect the purchased pack.
+
+**Partial-failure (`pendingRecovery`).** If the escrow claim succeeds but the node cannot finalize the
+validity write (e.g. a DB blip), the response is still `200` but carries `"pendingRecovery": true`,
+`"expiresAt": null`, and an `error` message, with the real `bucketId`. The bucket is NOT rolled back
+(that would lose the claimed funds) and is not yet usable: the owner completes it by calling
+`POST .../buckets/:bucketId/pay` with the same pack (credits the claimed payment without re-charging).
+
+#### Errors
+
+| status | when                                                                                   |
+| ------ | -------------------------------------------------------------------------------------- |
+| 400    | paid mode: missing/unknown pack (`chainId`/`feeToken`/`packId`), invalid `subsidyProviders`, or configured price rounds to zero; non-empty `accessLists` while sharing is off; per-owner bucket limit (`maxBucketsPerOwner`) reached |
+| 402    | paid mode: escrow lock/claim failed **before funds moved** (e.g. insufficient authorized funds) — the bucket is rolled back |
+| 403    | caller not on the node's bucket-creation access list, **or** the selected pack is restricted to an access list the caller is not a member of (gated pack) |
+
+(After a claim has moved funds, a finalize failure returns `200` with `pendingRecovery: true` rather than an error — see above.)
+
+---
+
+### `HTTP` GET /api/services/persistentStorage/packs
+
+#### Description
+
+Lists the storage packs this node offers. **Public read — no auth, no payment.** Returns every pack
+with its chain, token, size, duration and price, plus its `accessList` when the pack is gated.
+P2P command: `persistentStorageListPacks`.
+
+#### Query
+
+| field   | type   | required | description                         |
+| ------- | ------ | -------- | ----------------------------------- |
+| chainId | number |          | Optional filter: only packs on this chain. |
+
+#### Response (200)
+
+```json
+{
+  "paid": true,
+  "deleteGraceDays": 7,
+  "maxValidityDays": 365,
+  "packs": [
+    { "chainId": 8996, "feeToken": "0x...", "id": "10gb-30d", "sizeGB": 10, "durationDays": 30, "price": 9 },
+    { "chainId": 8996, "feeToken": "0x...", "id": "free-1gb", "sizeGB": 1, "durationDays": 30, "price": 0 },
+    { "chainId": 8996, "feeToken": "0x...", "id": "staff-5gb", "sizeGB": 5, "durationDays": 30, "price": 2,
+      "accessList": [{ "8996": ["0x<access-list-contract>"] }] }
+  ]
+}
+```
+
+`paid` is `false` (and `packs` empty) in free mode. A pack with `price: 0` is **free** (no escrow
+payment). A pack with an `accessList` is restricted to on-chain members of those access-list
+contracts — a non-member is refused (`403`) on create/pay/quote; check it before offering the pack.
+
+---
+
+### `HTTP` POST /api/services/persistentStorage/payment/initialize
+
+(and `POST /api/services/persistentStorage/buckets/:bucketId/payment/initialize` for a renewal)
+
+#### Description
+
+Paid mode only. Returns the escrow authorization the caller must set up (and the amount) to buy a
+pack — for a **new** bucket (no `:bucketId`) or to **renew/upgrade** an existing one
+(`:bucketId`). **Read-only preview — charges nothing.** For a renewal the pack must be the same
+size or larger than the bucket; only the bucket owner may call it.
+P2P command: `persistentStorageInitializePayment`.
+
+#### Request Body
+
+```json
+{
+  "consumerAddress": "0x...",
+  "signature": "0x...",
+  "nonce": "123",
+  "chainId": 8996,
+  "feeToken": "0x...",
+  "packId": "10gb-30d"
+}
+```
+
+| field    | type   | required | description                         |
+| -------- | ------ | -------- | ----------------------------------- |
+| chainId  | number | v        | Chain of the pack to quote.         |
+| feeToken | string | v        | Payment-token address of the pack.  |
+| packId   | string | v        | Id of the pack to quote.            |
+
+#### Response (200)
+
+```json
+{
+  "packId": "10gb-30d",
+  "sizeGB": 10,
+  "durationDays": 30,
+  "chainId": 8996,
+  "token": "0x...",
+  "escrowAddress": "0x...",
+  "payee": "0x...",
+  "cost": 9,
+  "amount": "9",
+  "minLockSeconds": 360
+}
+```
+
+`cost` is the configured pack price and `amount` is the same value normalised to `token`'s decimals
+(what actually gets locked) — **both are human-readable `token` units, not wei** (the client has
+`chainId` + `token`, so it converts to base units itself when authorizing escrow). `minLockSeconds` is
+the short lock window the payer must authorize (the lock is claimed immediately — NOT the pack duration).
+
+For a **free** pack (`price: 0`) the preview returns `{ ..., "cost": 0, "amount": "0", "free": true }`
+with **no** `escrowAddress`/`minLockSeconds` — there is nothing to fund or authorize; just call
+create/pay.
+
+#### Errors
+
+| status | when                                                                              |
+| ------ | --------------------------------------------------------------------------------- |
+| 400    | node not in paid mode; unknown pack; renewal downgrade (pack smaller than the bucket); renewal beyond `maxValidityDays`; legacy (unsized) bucket; no escrow configured for the chain (priced pack only); configured price rounds to zero at token precision |
+| 403    | caller is not the bucket owner (renewal), **or** the pack is restricted to an access list the caller is not a member of |
+| 404    | bucket not found (renewal)                                                        |
+
+---
+
+### `HTTP` POST /api/services/persistentStorage/buckets/:bucketId/pay
+
+#### Description
+
+Paid mode only. **Renew or upgrade** an existing bucket: the node runs an escrow
+`createLock → claim` for the pack's `price` (job type `STORAGE`) and adds the pack's `durationDays`
+to the bucket's **current** `expiresAt`. The pack may be the same size or **larger** (an upgrade
+raises the bucket's `sizeGB`); downgrades are rejected, and a renewal that would exceed
+`maxValidityDays` ahead of now is rejected. Only the bucket owner may pay. The payment intent is
+persisted before the claim, so a retry after a crash credits the stuck payment rather than charging
+again. (First payment happens at **create** time — see the create endpoint.)
+P2P command: `persistentStoragePayBucket`.
+
+#### Request Body
+
+```json
+{
+  "consumerAddress": "0x...",
+  "signature": "0x...",
+  "nonce": "123",
+  "chainId": 8996,
+  "feeToken": "0x...",
+  "packId": "10gb-30d",
+  "subsidyProviders": []
+}
+```
+
+| field            | type     | required | description                                                     |
+| ---------------- | -------- | -------- | --------------------------------------------------------------- |
+| chainId          | number   | v        | Chain of the pack.                                              |
+| feeToken         | string   | v        | Payment-token address of the pack.                             |
+| packId           | string   | v        | Id of the pack to renew/upgrade with (same size or larger).     |
+| subsidyProviders | string[] |          | Optional subsidy-provider addresses for the bucket's chain (validated by the node). |
+
+#### Response (200)
+
+```json
+{
+  "bucketId": "uuid",
+  "packId": "10gb-30d",
+  "sizeGB": 10,
+  "expiresAt": 1710000000000,
+  "chainId": 8996,
+  "token": "0x...",
+  "claimTx": "0x...",
+  "recovered": false
+}
+```
+
+`expiresAt` is Unix **milliseconds**. `recovered: true` means the call completed a previously-paid
+but un-applied payment (after a prior crash) rather than making a new charge.
+
+A **free** pack (`price: 0`) renews with no escrow lock/claim (`claimTx` is the zero-payment
+sentinel). Note that a free renewal is **not idempotent** — each call adds `durationDays` (bounded by
+`maxValidityDays`), so a client should not blindly retry a free `/pay` on a lost response.
+
+#### Errors
+
+| status | when                                                                                      |
+| ------ | ----------------------------------------------------------------------------------------- |
+| 400    | node not in paid mode; unknown pack; downgrade (pack smaller than the bucket); renewal beyond `maxValidityDays`; legacy (unsized) bucket; invalid `subsidyProviders`; configured price rounds to zero at token precision |
+| 402    | escrow lock/claim failed (e.g. insufficient authorized funds); lock not confirmed         |
+| 403    | caller is not the bucket owner, **or** the pack is restricted to an access list the caller is not a member of |
+| 404    | bucket not found                                                                          |
+| 409    | a payment for this bucket is already in progress; or a prior payment is in an unresolved/ambiguous state needing operator reconciliation |
+| 500    | payment claimed but the validity write did not complete — retry to apply it               |
 
 ---
 
@@ -2898,7 +3109,9 @@ List buckets for a given `owner`. Results are filtered by bucket access lists fo
     "bucketId": "uuid",
     "owner": "0x...",
     "createdAt": 1710000000,
-    "accessLists": []
+    "accessLists": [],
+    "sizeGB": 10,
+    "expiresAt": 1710000000000
   }
 ]
 ```
@@ -3023,6 +3236,13 @@ Raw bytes (any content-type).
 }
 ```
 
+#### Errors
+
+| status | when                                                                                 |
+| ------ | ------------------------------------------------------------------------------------ |
+| 402    | paid mode: bucket is unpaid, expired, or in the read-only grace window — pay/extend it first (same gate applies to a bucket mounted read-write as a compute `outputBucketId`) |
+| 403    | caller is neither the owner nor on the bucket's access list                          |
+
 ---
 
 ### `HTTP` DELETE /api/services/persistentStorage/buckets/:bucketId/files/:fileName
@@ -3045,6 +3265,13 @@ Delete a file from a bucket.
 ```json
 { "success": true }
 ```
+
+#### Errors
+
+| status | when                                                                      |
+| ------ | ------------------------------------------------------------------------- |
+| 402    | paid mode: bucket is unpaid, expired, or in the read-only grace window    |
+| 403    | caller is neither the owner nor on the bucket's access list               |
 
 ---
 

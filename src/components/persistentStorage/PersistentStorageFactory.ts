@@ -4,7 +4,9 @@ import type { AccessList } from '../../@types/AccessList.js'
 import type {
   BucketMountMode,
   DockerMountObject,
-  PersistentStorageObject
+  PersistentStorageObject,
+  PersistentStoragePricing,
+  StoragePack
 } from '../../@types/PersistentStorage.js'
 
 import type { BucketRegistry, BucketRow } from '../database/BucketRegistry.js'
@@ -60,6 +62,8 @@ export type CreateBucketResult = {
   accessList: AccessList[]
   writeAccessList?: AccessList[]
   label?: string | null
+  sizeGB?: number | null
+  expiresAt?: number | null
 }
 
 /** Bucket metadata from registry (list APIs and internal filtering). */
@@ -70,7 +74,59 @@ export type PersistentStorageBucketRecord = {
   accessLists: AccessList[]
   writeAccessLists?: AccessList[]
   label?: string | null
+  sizeGB?: number | null
+  expiresAt?: number | null
 }
+
+/** One escrow settlement for a paid bucket, appended to the bucket's payment ledger. */
+export type BucketPaymentRecord = {
+  chainId: number
+  token: string
+  lockTx: string
+  claimTx: string
+  cancelTx: string
+  cost: number
+  /** The pack purchased in this settlement (id within the chain+token group). */
+  packId: string
+  /** Validity (days) this pack grants; added to the bucket's expiresAt when credited. */
+  durationDays: number
+  paidAt: number // Unix ms
+  subsidyProviders?: string[]
+  // Tri-state, tracking whether this record's `durationDays` have been applied to the bucket's
+  // expiresAt: `true` = applied; `false` = NOT yet applied (set at intent creation, flipped to
+  // true only when the validity write succeeds); `undefined` = a legacy record written before
+  // this field existed, whose validity was applied in the same single write and so must be
+  // treated as already credited. A record that is claimed (claimTx set, cancelTx unset) with
+  // `credited === false` is a payment whose funds moved but whose validity bump did not persist
+  // (crash/DB-outage between the two writes); the pay() retry path completes it (idempotently)
+  // rather than charging again. The strict `=== false` check is what keeps legacy records from
+  // being re-credited.
+  credited?: boolean
+}
+
+/**
+ * Usability of a bucket under the node's current (free or paid) mode:
+ * - `nonbilled`: free mode, or a legacy/unpriced bucket — full access (pre-feature behaviour).
+ * - `active`: paid mode, paid and inside the validity window — full access.
+ * - `readonly`: paid mode, past expiry but inside the grace window — reads only, no writes.
+ * - `unpaid`: paid mode, a pending bucket whose first payment has not been credited yet (the
+ *   transient create-time state before the escrow claim, or a crash-abandoned create) — no WRITES
+ *   until paid; reclaimed by the sweep if never completed.
+ * - `expired`: paid mode, past expiry + grace — awaiting deletion by the sweep.
+ * Only WRITE access (upload / delete / rw + output mounts) is gated, via assertBucketWritable;
+ * reads stay open through the grace window so an owner can retrieve data before paying again.
+ */
+export type BucketUsability = 'nonbilled' | 'active' | 'readonly' | 'unpaid' | 'expired'
+
+export class PersistentStoragePaymentRequiredError extends Error {
+  constructor(message = 'This bucket requires a valid payment') {
+    super(message)
+    this.name = 'PersistentStoragePaymentRequiredError'
+  }
+}
+
+const DEFAULT_DELETE_GRACE_DAYS = 7
+const DEFAULT_MAX_VALIDITY_DAYS = 365
 
 export abstract class PersistentStorageFactory {
   private node: OceanNode
@@ -108,8 +164,18 @@ export abstract class PersistentStorageFactory {
     accessList: AccessList[],
     owner: string,
     label?: string,
-    writeAccessList?: AccessList[]
+    writeAccessList?: AccessList[],
+    sizeGB?: number | null,
+    // Optional caller-chosen bucket id (a UUIDv4), for idempotent create. Omitted ⇒ a random id.
+    bucketId?: string
   ): Promise<CreateBucketResult>
+
+  /**
+   * Permanently remove a bucket and all its backing data from the storage backend, then
+   * delete its registry row. Used by the expired-bucket sweep. Idempotent: a missing bucket
+   * is not an error.
+   */
+  public abstract deleteBucket(bucketId: string): Promise<boolean>
 
   public abstract listFiles(
     bucketId: string,
@@ -277,7 +343,9 @@ export abstract class PersistentStorageFactory {
       createdAt: row.createdAt,
       accessLists: parseBucketAccessListsJson(row.accessListJson),
       writeAccessLists: parseBucketAccessListsJson(row.writeAccessListJson ?? '[]'),
-      label: row.label ?? null
+      label: row.label ?? null,
+      sizeGB: row.sizeGB ?? null,
+      expiresAt: row.expiresAt ?? null
     }))
   }
 
@@ -322,7 +390,8 @@ export abstract class PersistentStorageFactory {
     label: string | null,
     maxSizeBytes: number | null = null,
     projectId: number | null = null,
-    realBucketName: string | null = null
+    realBucketName: string | null = null,
+    sizeGB: number | null = null
   ): Promise<void> {
     return this.buckets.upsertBucket(
       bucketId,
@@ -333,7 +402,8 @@ export abstract class PersistentStorageFactory {
       label,
       maxSizeBytes,
       projectId,
-      realBucketName
+      realBucketName,
+      sizeGB
     )
   }
 
@@ -387,6 +457,31 @@ export abstract class PersistentStorageFactory {
       { maxBucketSizeBytes?: number } | undefined
     const max = cfg?.maxBucketSizeBytes
     return typeof max === 'number' && max > 0 ? Math.floor(max) : 0
+  }
+
+  /**
+   * Whether the node assigns a hard per-bucket disk cap to at least some buckets, so quota-dependent
+   * features (rw bucket mounts, the enforced-startup guarantee) are in effect. True when either a
+   * node-wide flat quota (PERSISTENT_STORAGE_MAX_BUCKET_SIZE) is configured, OR the node runs in paid
+   * mode — where each sized bucket's cap is derived from its paid `sizeGB`. Note this is a node-level
+   * predicate: in paid mode a specific legacy (unsized) bucket may still be uncapped, which the
+   * per-bucket apply/mount paths check individually.
+   */
+  public hasPerBucketQuota(): boolean {
+    return this.getPerBucketQuotaBytes() > 0 || this.isPaidMode()
+  }
+
+  /**
+   * Whether THIS bucket would receive a kernel-enforced hard disk cap on this node — i.e. an rw
+   * mount of it can be bounded. A node-wide flat quota caps every bucket; otherwise, in paid mode,
+   * the cap comes from the bucket's paid `sizeGB`, so an unsized (legacy) bucket is NOT cappable.
+   * Used pre-escrow to reject an uncappable rw mount before any payment is claimed.
+   */
+  public async bucketIsHardCappable(bucketId: string): Promise<boolean> {
+    if (this.getPerBucketQuotaBytes() > 0) return true
+    if (!this.isPaidMode()) return false
+    const row = await this.getBucket(bucketId)
+    return !!row && typeof row.sizeGB === 'number' && row.sizeGB > 0
   }
 
   /** Whether the node refuses to operate without hard quotas (PERSISTENT_STORAGE_QUOTA_ENFORCED). */
@@ -450,9 +545,164 @@ export abstract class PersistentStorageFactory {
     return checkAddressOnAccessList(consumerAddress, accessLists, this.node, throwOnError)
   }
 
+  dbUpdateBucketBilling(
+    bucketId: string,
+    owner: string,
+    expiresAt: number | null,
+    paymentJson: string | null,
+    sizeGB?: number | null
+  ): Promise<boolean> {
+    return this.buckets.updateBucketBilling(
+      bucketId,
+      owner,
+      expiresAt,
+      paymentJson,
+      sizeGB
+    )
+  }
+
+  dbListExpiredBuckets(cutoffMs: number): Promise<BucketRow[]> {
+    return this.buckets.listExpiredBuckets(cutoffMs)
+  }
+
+  dbListUnpaidBuckets(createdBeforeSeconds: number): Promise<BucketRow[]> {
+    // In pay-at-create mode a bucket row is persisted only transiently (expiresAt NULL) while its
+    // first escrow claim is in flight; this reclaims one abandoned by a crash before the claim
+    // credited. `minSizeGB = 0` sweeps every unsized-expiry bucket above 0 GB (no free tier exists).
+    return this.buckets.listUnpaidBuckets(createdBeforeSeconds, 0)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Paid-bucket billing (operator-defined packs)
+  // ---------------------------------------------------------------------------
+
+  /** The configured pricing (packs), or null when the node runs in FREE mode (no packs). */
+  public getPricing(): PersistentStoragePricing | null {
+    const pricing = this.node.getConfig().persistentStorage?.pricing
+    if (!pricing || !pricing.packs) return null
+    // At least one pack must be offered on some chain/token, else it is effectively free mode.
+    const hasAny = Object.values(pricing.packs).some((groups) =>
+      (groups ?? []).some((g) => (g.packs ?? []).length > 0)
+    )
+    return hasAny ? pricing : null
+  }
+
+  /** True when the node charges for buckets (at least one pack configured). */
+  public isPaidMode(): boolean {
+    return this.getPricing() !== null
+  }
+
+  /** Grace window in ms: read-only after expiry, before deletion. */
+  public graceMs(): number {
+    const days = this.getPricing()?.deleteGraceDays ?? DEFAULT_DELETE_GRACE_DAYS
+    return days * 24 * 60 * 60 * 1000
+  }
+
+  /** Max total validity ahead of now, in ms, a bucket's expiresAt may be extended to. */
+  public maxValidityMs(): number {
+    const days = this.getPricing()?.maxValidityDays ?? DEFAULT_MAX_VALIDITY_DAYS
+    return days * 24 * 60 * 60 * 1000
+  }
+
+  /**
+   * All packs offered, flattened for client listing: one entry per (chainId, feeToken, pack).
+   * Empty in free mode.
+   */
+  public listPacks(): Array<StoragePack & { chainId: number; feeToken: string }> {
+    const pricing = this.getPricing()
+    if (!pricing) return []
+    const out: Array<StoragePack & { chainId: number; feeToken: string }> = []
+    for (const [chainIdStr, groups] of Object.entries(pricing.packs)) {
+      const chainId = Number(chainIdStr)
+      for (const group of groups ?? []) {
+        for (const pack of group.packs ?? []) {
+          out.push({ ...pack, chainId, feeToken: group.feeToken })
+        }
+      }
+    }
+    return out
+  }
+
+  /**
+   * Resolve a specific pack by chain + token + pack id. Returns null when not offered (paid mode) or
+   * always null in free mode. feeToken is compared case-insensitively (EVM address).
+   */
+  public resolvePack(
+    chainId: number,
+    feeToken: string,
+    packId: string
+  ): (StoragePack & { chainId: number; feeToken: string }) | null {
+    const pricing = this.getPricing()
+    if (!pricing || !feeToken || !packId) return null
+    const groups = pricing.packs[String(chainId)] ?? []
+    const token = feeToken.toLowerCase()
+    for (const group of groups) {
+      if ((group.feeToken ?? '').toLowerCase() !== token) continue
+      const pack = (group.packs ?? []).find((p) => p.id === packId)
+      if (pack) return { ...pack, chainId, feeToken: group.feeToken }
+    }
+    return null
+  }
+
+  /**
+   * Whether `buyer` may purchase/renew `pack`. A public pack (no `accessList`, or an empty one) is
+   * always purchasable; a gated pack requires the buyer to hold a token in one of the pack's on-chain
+   * access-list contracts. Fail-closed: a transient RPC/lookup failure denies (returns false), so a
+   * restricted pack is never sold to a non-member on an inconclusive check. The node enforces this
+   * authoritatively on create/pay (clients may preflight it as advisory).
+   */
+  public async isPackPurchasable(pack: StoragePack, buyer: string): Promise<boolean> {
+    const lists = pack.accessList
+    if (!lists || lists.length === 0) return true // public pack
+    try {
+      // throwOnError:false => an RPC blip is treated as "not a member" (deny), i.e. fail-closed.
+      return await this.isAllowed(buyer, lists, false)
+    } catch {
+      return false
+    }
+  }
+
+  /** Classify a bucket's current usability under the node's billing mode. */
+  public getUsability(bucket: BucketRow, now: number = Date.now()): BucketUsability {
+    if (!this.isPaidMode()) return 'nonbilled'
+    // A bucket with no size is a legacy/unpriced bucket (created before pricing was enabled):
+    // it is never charged and keeps full access, as documented. Paid-mode buckets always carry
+    // a size (from the purchased pack), so this never masks a genuinely unpaid bucket.
+    if (bucket.sizeGB === null || bucket.sizeGB === undefined) return 'nonbilled'
+    if (bucket.expiresAt === null || bucket.expiresAt === undefined) return 'unpaid'
+    if (now <= bucket.expiresAt) return 'active'
+    if (now <= bucket.expiresAt + this.graceMs()) return 'readonly'
+    return 'expired'
+  }
+
+  /**
+   * Throw {@link PersistentStoragePaymentRequiredError} unless the bucket may currently be
+   * WRITTEN (upload/delete/rw-mount). Allowed for `nonbilled`, `active`; denied for
+   * `unpaid`, `readonly`, `expired`.
+   */
+  public async assertBucketWritable(bucketId: string): Promise<void> {
+    const bucket = await this.getBucket(bucketId)
+    if (!bucket) throw new Error(`Bucket not found: ${bucketId}`)
+    const state = this.getUsability(bucket)
+    if (state === 'nonbilled' || state === 'active') return
+    const reason =
+      state === 'unpaid'
+        ? 'Bucket has not been paid for yet'
+        : state === 'readonly'
+          ? 'Bucket payment has expired (read-only during grace period) — extend it to write again'
+          : 'Bucket payment has expired'
+    throw new PersistentStoragePaymentRequiredError(reason)
+  }
+
   /** Whether bucket access lists are honoured (off by default). When off, only the bucket owner can use a bucket. */
   public isBucketSharingAllowed(): boolean {
     return this.node.getConfig().persistentStorage?.allowBucketSharing === true
+  }
+
+  /** Max buckets a single owner may hold; 0 = unlimited (default). */
+  public getMaxBucketsPerOwner(): number {
+    const max = this.node.getConfig().persistentStorage?.maxBucketsPerOwner
+    return typeof max === 'number' && max > 0 ? max : 0
   }
 
   /**

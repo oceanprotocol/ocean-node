@@ -46,6 +46,10 @@ import {
   isValidRealBucketPrefix
 } from './realBucketNaming.js'
 
+// Bytes per paid GB tier when deriving a realBucket's hard RGW quota from its `sizeGB`. GiB (1024^3),
+// matching the localfs kernel-quota basis so the same pack size means the same cap on either backend.
+const BYTES_PER_GB = 1024 * 1024 * 1024
+
 function normalizeEndpoint(endpoint: string): string {
   // Only treat the value as already-schemed if it has a real http(s):// prefix (case-insensitive);
   // a scheme-less host such as `httpstore.example.com` must still get `https://` prepended.
@@ -403,33 +407,44 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     accessList: AccessList[],
     owner: string,
     label?: string,
-    writeAccessList?: AccessList[]
+    writeAccessList?: AccessList[],
+    sizeGB?: number | null,
+    providedBucketId?: string
   ): Promise<CreateBucketResult> {
     // Verify S3 is reachable before registering a bucket the operator cannot actually serve.
     await this.init()
-    const bucketId = randomUUID()
+    // Caller-chosen id (idempotent create) must still be a valid UUIDv4 (it names the real bucket).
+    if (providedBucketId !== undefined) this.validateBucket(providedBucketId)
+    const bucketId = providedBucketId ?? randomUUID()
     const createdAt = Math.floor(Date.now() / 1000)
     const finalLabel =
       label && label.trim()
         ? label.trim()
         : uniqueNamesGenerator({ dictionaries: [adjectives, animals], separator: '-' })
 
-    // realBucket mode: provision the real bucket FIRST, then its hard quota (guaranteed > 0 by the
-    // constructor/schema), then the registry row — so a logical bucket never "exists" in the DB
-    // pointing at a bucket that was not created. Any failure AFTER the real bucket is created rolls it
-    // back, so a failed quota call OR a failed registry write never leaks an orphan bucket (or quota).
-    // prefix mode needs no per-bucket object (the key prefix is implicit).
+    // realBucket mode: provision the real bucket FIRST, then its hard quota, then the registry row —
+    // so a logical bucket never "exists" in the DB pointing at a bucket that was not created. Any
+    // failure AFTER the real bucket is created rolls it back, so a failed quota call OR a failed
+    // registry write never leaks an orphan bucket (or quota). prefix mode needs no per-bucket object.
     if (this.realBucketMode) {
       await this.createRealBucket(bucketId)
     }
     try {
       if (this.realBucketMode) {
-        await this.setBucketQuota(bucketId, this.getPerBucketQuotaBytes())
+        // Hard per-bucket quota: the paid pack size when given (paid mode), else the node-wide
+        // per-bucket quota (free mode). Both are guaranteed > 0 (schema/constructor), so the
+        // positive-only setBucketQuota never locks the bucket.
+        const quotaBytes =
+          sizeGB != null && sizeGB > 0
+            ? sizeGB * BYTES_PER_GB
+            : this.getPerBucketQuotaBytes()
+        await this.setBucketQuota(bucketId, quotaBytes)
       }
       // Persist the read AND write access lists, mirroring the localfs backend (bucket sharing).
-      // S3 applies no kernel disk quota, so maxSizeBytes/projectId are left at their defaults.
-      // realBucket mode records the dedicated real bucket name as the persisted layout marker (the
-      // startup guard reads it instead of re-deriving the name from config); prefix mode records null.
+      // S3 applies no kernel disk quota, so maxSizeBytes/projectId are left null. realBucket mode
+      // records the dedicated real bucket name as the persisted layout marker (the startup guard reads
+      // it instead of re-deriving the name from config); prefix mode records null. sizeGB is recorded
+      // as the paid-bucket billing basis in both modes.
       await super.dbUpsertBucket(
         bucketId,
         owner,
@@ -439,7 +454,8 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
         finalLabel,
         null,
         null,
-        this.realBucketMode ? this.realBucketName(bucketId) : null
+        this.realBucketMode ? this.realBucketName(bucketId) : null,
+        sizeGB ?? null
       )
     } catch (e) {
       // Roll back the just-created real bucket so a failed quota/registry write does not leak a bucket.
@@ -457,7 +473,15 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       }
       throw e
     }
-    return { bucketId, owner, accessList, label: finalLabel }
+    return {
+      bucketId,
+      owner,
+      accessList,
+      writeAccessList: writeAccessList ?? [],
+      label: finalLabel,
+      sizeGB: sizeGB ?? null,
+      expiresAt: null
+    }
   }
 
   /**
@@ -480,6 +504,53 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       this.realBucketName(bucketId),
       this.options.bucketOwnerUid as string,
       maxSizeBytes
+    )
+  }
+
+  /**
+   * Re-apply every bucket's hard RGW quota at startup (realBucket mode only) from its recorded size —
+   * the paid `sizeGB` when set, else the node-wide per-bucket quota. This self-heals a bucket whose
+   * quota apply did not stick at create/upgrade (e.g. a transient RGW failure): without it the bucket
+   * would stay at the old cap until the next successful `setBucketQuota`. Best-effort and idempotent:
+   * a per-bucket failure is logged and skipped so one bad bucket never aborts startup. No-op in prefix
+   * mode (no per-logical-bucket object to cap) and for non-realBucket/foreign rows.
+   */
+  public async reconcileQuotas(): Promise<void> {
+    if (!this.realBucketMode) return
+    let rows: BucketRow[]
+    try {
+      rows = await this.dbListAllBuckets()
+    } catch (e: any) {
+      CORE_LOGGER.error(
+        `PersistentStorageS3 realBucket quota reconcile: cannot list buckets (${e?.name ?? 'Error'})`
+      )
+      return
+    }
+    const nodeWide = this.getPerBucketQuotaBytes()
+    let applied = 0
+    let failed = 0
+    for (const row of rows) {
+      // Only buckets created on THIS node under realBucket mode carry a real bucket to cap
+      // (verifyLayoutForMode already refused startup on a mode mismatch, so a null marker is prefix data).
+      if (!row.realBucketName) continue
+      const bytes =
+        typeof row.sizeGB === 'number' && row.sizeGB > 0
+          ? row.sizeGB * BYTES_PER_GB
+          : nodeWide
+      if (!(bytes > 0)) continue
+      try {
+        await this.setBucketQuota(row.bucketId, bytes)
+        applied++
+      } catch (e: any) {
+        failed++
+        CORE_LOGGER.error(
+          `PersistentStorageS3 realBucket quota reconcile: bucket ${row.bucketId} re-apply failed (${e?.name ?? 'Error'})`
+        )
+      }
+    }
+    CORE_LOGGER.info(
+      `PersistentStorageS3 realBucket quota reconcile: re-applied ${applied} quota(s)` +
+        (failed ? `, ${failed} failed` : '')
     )
   }
 
