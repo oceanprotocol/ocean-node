@@ -176,8 +176,15 @@ class MockS3Client {
   public headError: { name?: string; status?: number } | null = null
   // Buckets returned by ListBuckets (realBucket connectivity probe).
   public buckets: string[] = []
-  // Bucket names for which HeadBucket should 404 (NotFound); others return {} (exist).
+  // Bucket names for which HeadBucket should 404 (NotFound) even if present — legacy override.
   public missingBuckets = new Set<string>()
+  // Real buckets that already exist: HeadBucket returns 200 for these (and CreateBucket adds to the
+  // set, DeleteBucket removes). Models Ceph RGW's idempotent PUT Bucket, where a pre-existing owned
+  // bucket is detected via HeadBucket, NOT via a CreateBucket error.
+  public existingBuckets = new Set<string>()
+  // When set, HeadBucket rejects with this (AWS-style) error for ANY bucket — used to test the
+  // 403 (owned-by-another) and transient-error branches of the create-time existence probe.
+  public headBucketError: { name?: string; status?: number } | null = null
   // When set, ListObjectsV2 rejects with this (AWS-style) error — used to test delete idempotency.
   public listError: { name?: string; status?: number } | null = null
   // When set, CreateBucket rejects with this (AWS-style) error — used to test TooManyBuckets mapping.
@@ -196,13 +203,23 @@ class MockS3Client {
     this.sent.push({ name, input: command.input })
     switch (name) {
       case 'HeadBucketCommand': {
-        if (this.missingBuckets.has(command.input.Bucket)) {
-          const err: any = new Error('NotFound')
-          err.name = 'NotFound'
-          err.$metadata = { httpStatusCode: 404 }
+        if (this.headBucketError) {
+          const err: any = new Error(this.headBucketError.name ?? 'error')
+          err.name = this.headBucketError.name
+          err.$metadata = { httpStatusCode: this.headBucketError.status }
           throw err
         }
-        return {}
+        // Exists only if explicitly present and not force-missing; otherwise 404 (NotFound).
+        if (
+          this.existingBuckets.has(command.input.Bucket) &&
+          !this.missingBuckets.has(command.input.Bucket)
+        ) {
+          return {}
+        }
+        const err: any = new Error('NotFound')
+        err.name = 'NotFound'
+        err.$metadata = { httpStatusCode: 404 }
+        throw err
       }
       case 'HeadObjectCommand': {
         if (this.headError) {
@@ -262,9 +279,12 @@ class MockS3Client {
           err.$metadata = { httpStatusCode: this.createBucketError.status }
           throw err
         }
+        // Mirror RGW: PUT Bucket succeeds whether or not the bucket already existed (idempotent).
+        this.existingBuckets.add(command.input.Bucket)
         return {}
       }
       case 'DeleteBucketCommand':
+        this.existingBuckets.delete(command.input.Bucket)
         return {}
       case 'PutBucketLifecycleConfigurationCommand':
         return {}
@@ -1362,35 +1382,55 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
     expect(await registry.listAllBuckets()).to.have.length(0)
   })
 
-  it('rejects (does NOT reuse) a pre-existing real bucket with no registry row; leaves it intact', async () => {
-    // A real bucket already exists for a freshly-reserved id (the registry insert succeeded, so there
-    // was no prior row): an orphan from an earlier failed rollback. Adopting it would expose its existing
-    // objects under a new logical owner, so the create must be REJECTED (conflict). The pre-existing real
-    // bucket is NEVER destroyed (not ours), and the reservation row we inserted is rolled back.
+  it('rejects a pre-existing real bucket even when RGW CreateBucket would SUCCEED (idempotent PUT)', async () => {
+    // Ceph RGW returns 200 on PUT Bucket for an already-owned bucket, so a successful CreateBucket is NOT
+    // proof we created it. The create-time HeadBucket probe detects the pre-existing real bucket and the
+    // create is REJECTED (conflict): CreateBucket is never attempted, no quota is applied, the bucket is
+    // never destroyed, and the reservation row is rolled back. CreateBucket is left to SUCCEED (the RGW
+    // behaviour), proving the guard does NOT rely on a CreateBucket error.
+    const id = '11111111-2222-4333-8444-555555555555'
     const { backend, registry, client, admin } = makeRealBucketBackend()
-    client.createBucketError = { name: 'BucketAlreadyOwnedByYou' }
+    client.existingBuckets.add(REAL(id)) // orphan real bucket, no registry row
     let err: any
     try {
-      await backend.createNewBucket([], OWNER, 'lbl')
+      await backend.createNewBucket([], OWNER, 'lbl', undefined, 10, id)
     } catch (e) {
       err = e
     }
     expect(err).to.be.instanceOf(BucketIdConflictError)
-    // Quota was never applied to the foreign bucket, and it was never deleted.
-    expect(admin.calls).to.have.length(0)
-    expect(client.lastOfType('DeleteBucketCommand')).to.equal(undefined)
-    // The reservation row we inserted was rolled back — no half-created bucket left behind.
-    expect(await registry.listAllBuckets()).to.have.length(0)
+    // Existence was detected via HeadBucket, so CreateBucket was never even attempted.
+    expect(client.lastOfType('CreateBucketCommand')).to.equal(undefined)
+    expect(admin.calls).to.have.length(0) // quota never applied to a bucket we did not create
+    expect(client.lastOfType('DeleteBucketCommand')).to.equal(undefined) // never destroyed
+    expect(await registry.listAllBuckets()).to.have.length(0) // reservation row rolled back
   })
 
-  it('a pre-existing real bucket is left intact even if the quota step would fail (reject before quota)', async () => {
+  it('a pre-existing real bucket is left intact even if the quota backend is failing (reject before quota)', async () => {
     // The reuse is rejected BEFORE setBucketQuota runs, so even a failing quota apply can never trigger a
     // destroyRealBucket on the pre-existing bucket — its objects are safe regardless of the quota backend.
+    const id = '22222222-3333-4444-8555-666666666666'
     const { backend, registry, client, admin } = makeRealBucketBackend()
-    client.createBucketError = { name: 'BucketAlreadyOwnedByYou' }
+    client.existingBuckets.add(REAL(id))
     admin.setBucketQuota = async () => {
       throw new Error('rgw quota failed')
     }
+    let err: any
+    try {
+      await backend.createNewBucket([], OWNER, undefined, undefined, 10, id)
+    } catch (e) {
+      err = e
+    }
+    expect(err).to.be.instanceOf(BucketIdConflictError)
+    expect(admin.calls).to.have.length(0) // quota never attempted on a bucket we did not create
+    expect(client.lastOfType('CreateBucketCommand')).to.equal(undefined)
+    expect(client.lastOfType('DeleteBucketCommand')).to.equal(undefined) // never destroyed
+    expect(await registry.listAllBuckets()).to.have.length(0)
+  })
+
+  it('rejects when the real bucket name is owned by another user (HeadBucket 403); never creates/deletes', async () => {
+    // A 403 on the existence probe means the name exists under a different owner — never adopt it.
+    const { backend, registry, client, admin } = makeRealBucketBackend()
+    client.headBucketError = { name: 'AccessDenied', status: 403 }
     let err: any
     try {
       await backend.createNewBucket([], OWNER)
@@ -1398,8 +1438,28 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
       err = e
     }
     expect(err).to.be.instanceOf(BucketIdConflictError)
-    expect(admin.calls).to.have.length(0) // quota never attempted on a bucket we did not create
-    expect(client.lastOfType('DeleteBucketCommand')).to.equal(undefined) // never destroyed
+    expect(client.lastOfType('CreateBucketCommand')).to.equal(undefined)
+    expect(client.lastOfType('DeleteBucketCommand')).to.equal(undefined)
+    expect(admin.calls).to.have.length(0)
+    expect(await registry.listAllBuckets()).to.have.length(0)
+  })
+
+  it('aborts (not a conflict) and rolls back the reservation when the existence probe fails transiently', async () => {
+    // A transient HeadBucket failure (not a clean 404/403) must NOT be treated as "absent, safe to
+    // create": surface a generic error (so the caller retries) and roll back the reservation row, without
+    // creating or deleting anything.
+    const { backend, registry, client, admin } = makeRealBucketBackend()
+    client.headBucketError = { name: 'ServiceUnavailable', status: 503 }
+    let err: any
+    try {
+      await backend.createNewBucket([], OWNER)
+    } catch (e) {
+      err = e
+    }
+    expect(err).to.be.instanceOf(Error)
+    expect(err).to.not.be.instanceOf(BucketIdConflictError) // transient error, not a conflict
+    expect(client.lastOfType('CreateBucketCommand')).to.equal(undefined)
+    expect(admin.calls).to.have.length(0)
     expect(await registry.listAllBuckets()).to.have.length(0)
   })
 

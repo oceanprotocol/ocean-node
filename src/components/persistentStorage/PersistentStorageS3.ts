@@ -574,21 +574,48 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
   }
 
   /**
-   * Create the real bucket for a logical bucket. Returns true when THIS call created it, false when it
-   * already existed (BucketAlreadyOwnedByYou). The caller uses that to decide reuse + rollback: a real
-   * bucket that already exists for a freshly-reserved id is an orphan that must not be adopted, and only
-   * a bucket this request actually created may be destroyed on a later failure.
+   * Create the real bucket for a logical bucket. Returns true ONLY when this call exclusively created
+   * it, false when a real bucket of that name already exists (an orphan from a prior failed rollback, or
+   * one owned by someone else). The caller uses that to decide reuse + rollback: a pre-existing real
+   * bucket must not be adopted (it could expose its objects under a new owner), and only a bucket this
+   * request confirmed it created may be destroyed on a later failure.
+   *
+   * Exclusivity cannot be inferred from CreateBucket alone: S3/Ceph RGW PUT Bucket is IDEMPOTENT for an
+   * already-owned bucket — Ceph returns 200 (not an error), so a successful CreateBucket is NOT proof we
+   * created it. So probe with HeadBucket first and create only when the name is confirmed ABSENT
+   * (404/NotFound). Any other outcome — it exists (200) or is owned by another user (403) — means it is
+   * not ours to create. (Concurrent creates of the SAME id within a node are serialised by the per-id
+   * registry reservation; a cross-process/cross-node race on one id remains the documented limitation.)
    */
   private async createRealBucket(bucketId: string): Promise<boolean> {
     const client = await this.getClient()
     const Bucket = this.realBucketName(bucketId)
     try {
+      await client.send(new HeadBucketCommand({ Bucket }))
+      // HeadBucket succeeded => the real bucket already exists. Not ours to create or adopt.
+      return false
+    } catch (e: any) {
+      const status = e?.$metadata?.httpStatusCode
+      const name = e?.name
+      if (status === 403 || name === 'Forbidden' || name === 'AccessDenied') {
+        // Exists under another owner — never adopt it.
+        return false
+      }
+      if (!(status === 404 || name === 'NotFound' || name === 'NoSuchBucket')) {
+        // Not a clean "absent" (a transient/unknown error): do NOT guess it is free to create. Surface a
+        // safe error so the caller aborts + retries rather than racing onto a possibly-existing bucket.
+        throw PersistentStorageS3.mapS3Error(e)
+      }
+      // 404 => confirmed absent; fall through and create it exclusively.
+    }
+    try {
       await client.send(new CreateBucketCommand({ Bucket }))
       await this.applyAbortIncompleteUploadLifecycle(Bucket)
       return true
     } catch (e: any) {
-      // Already exists and owned by us: do NOT touch it (no lifecycle re-apply, no adoption) — report
-      // that we did not create it so the caller can reject reusing an orphaned/foreign real bucket.
+      // A concurrent creator won the race between the HeadBucket probe and here. RGW may throw
+      // BucketAlreadyOwnedByYou in that case — treat it as "not ours" so the caller rejects it rather
+      // than adopting/quota-ing/deleting a bucket this request did not exclusively create.
       if (e?.name === 'BucketAlreadyOwnedByYou') {
         return false
       }
