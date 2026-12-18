@@ -185,6 +185,10 @@ class MockS3Client {
   // When set, HeadBucket rejects with this (AWS-style) error for ANY bucket — used to test the
   // 403 (owned-by-another) and transient-error branches of the create-time existence probe.
   public headBucketError: { name?: string; status?: number } | null = null
+  // When true, HeadBucket reports EVERY bucket as already existing (200) — used to simulate the
+  // create-time probe finding the (randomly-named) real bucket already present, without having to
+  // predict the random name.
+  public forceHeadExists = false
   // When set, ListObjectsV2 rejects with this (AWS-style) error — used to test delete idempotency.
   public listError: { name?: string; status?: number } | null = null
   // When set, CreateBucket rejects with this (AWS-style) error — used to test TooManyBuckets mapping.
@@ -209,9 +213,9 @@ class MockS3Client {
           err.$metadata = { httpStatusCode: this.headBucketError.status }
           throw err
         }
-        // Exists only if explicitly present and not force-missing; otherwise 404 (NotFound).
+        // Exists if forced, or explicitly present and not force-missing; otherwise 404 (NotFound).
         if (
-          this.existingBuckets.has(command.input.Bucket) &&
+          (this.forceHeadExists || this.existingBuckets.has(command.input.Bucket)) &&
           !this.missingBuckets.has(command.input.Bucket)
         ) {
           return {}
@@ -1327,27 +1331,29 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
   const REAL = (id: string) => `on-ps-${id}`
   const GiB = 1024 * 1024 * 1024
 
-  it('createNewBucket creates a dedicated real bucket and sets its hard quota', async () => {
+  it('createNewBucket creates a dedicated real bucket (random name) and sets its hard quota', async () => {
     const { backend, registry, client, admin } = makeRealBucketBackend()
     const res = await backend.createNewBucket([], OWNER, 'lbl')
-    expect(client.lastOfType('CreateBucketCommand')?.input.Bucket).to.equal(
-      REAL(res.bucketId)
-    )
-    expect(admin.calls).to.have.length(1)
-    expect(admin.calls[0].bucket).to.equal(REAL(res.bucketId))
-    expect(admin.calls[0].uid).to.equal('ocean')
-    expect(admin.calls[0].bytes).to.equal(10 * GiB)
     const row = await registry.getBucket(res.bucketId)
     expect(row).to.not.equal(null)
-    // the persisted layout marker records the real bucket name created for this logical bucket
-    expect(row?.realBucketName).to.equal(REAL(res.bucketId))
+    // The real bucket name is a FRESH random name under the prefix — NOT derived from the logical id —
+    // recorded as the authoritative marker. CreateBucket and the quota both target that exact name.
+    const realName = row!.realBucketName as string
+    expect(realName).to.match(/^on-ps-[0-9a-f-]{36}$/)
+    expect(realName).to.not.equal(REAL(res.bucketId)) // independent of the logical id
+    expect(client.lastOfType('CreateBucketCommand')?.input.Bucket).to.equal(realName)
+    expect(admin.calls).to.have.length(1)
+    expect(admin.calls[0].bucket).to.equal(realName)
+    expect(admin.calls[0].uid).to.equal('ocean')
+    expect(admin.calls[0].bytes).to.equal(10 * GiB)
   })
 
   it('createNewBucket sets an abort-incomplete-multipart lifecycle rule on the real bucket', async () => {
-    const { backend, client } = makeRealBucketBackend()
+    const { backend, registry, client } = makeRealBucketBackend()
     const res = await backend.createNewBucket([], OWNER)
+    const realName = (await registry.getBucket(res.bucketId))!.realBucketName as string
     const lc = client.lastOfType('PutBucketLifecycleConfigurationCommand')
-    expect(lc?.input.Bucket).to.equal(REAL(res.bucketId))
+    expect(lc?.input.Bucket).to.equal(realName)
     const rule = lc?.input.LifecycleConfiguration?.Rules?.[0]
     expect(rule?.Status).to.equal('Enabled')
     expect(rule?.AbortIncompleteMultipartUpload?.DaysAfterInitiation).to.equal(1)
@@ -1388,12 +1394,11 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
     // create is REJECTED (conflict): CreateBucket is never attempted, no quota is applied, the bucket is
     // never destroyed, and the reservation row is rolled back. CreateBucket is left to SUCCEED (the RGW
     // behaviour), proving the guard does NOT rely on a CreateBucket error.
-    const id = '11111111-2222-4333-8444-555555555555'
     const { backend, registry, client, admin } = makeRealBucketBackend()
-    client.existingBuckets.add(REAL(id)) // orphan real bucket, no registry row
+    client.forceHeadExists = true // the (randomly-named) real bucket is reported already present
     let err: any
     try {
-      await backend.createNewBucket([], OWNER, 'lbl', undefined, 10, id)
+      await backend.createNewBucket([], OWNER, 'lbl', undefined, 10)
     } catch (e) {
       err = e
     }
@@ -1408,15 +1413,14 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
   it('a pre-existing real bucket is left intact even if the quota backend is failing (reject before quota)', async () => {
     // The reuse is rejected BEFORE setBucketQuota runs, so even a failing quota apply can never trigger a
     // destroyRealBucket on the pre-existing bucket — its objects are safe regardless of the quota backend.
-    const id = '22222222-3333-4444-8555-666666666666'
     const { backend, registry, client, admin } = makeRealBucketBackend()
-    client.existingBuckets.add(REAL(id))
+    client.forceHeadExists = true
     admin.setBucketQuota = async () => {
       throw new Error('rgw quota failed')
     }
     let err: any
     try {
-      await backend.createNewBucket([], OWNER, undefined, undefined, 10, id)
+      await backend.createNewBucket([], OWNER, undefined, undefined, 10)
     } catch (e) {
       err = e
     }
@@ -1463,6 +1467,39 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
     expect(await registry.listAllBuckets()).to.have.length(0)
   })
 
+  it('two nodes sharing one RGW + prefix but separate registries never collide on one logical id', async () => {
+    // The cross-node race: two Ocean nodes with SEPARATE registries but the SAME RGW data user + prefix
+    // receive the same caller-supplied id. Because each node names its real bucket with a FRESH random id
+    // (NOT derived from the logical id), their HeadBucket probes and CreateBucket calls target DIFFERENT
+    // real buckets — so even if node B creates between node A's probe and create (or after), neither can
+    // adopt or delete the other's objects. This namespace isolation closes the HeadBucket→CreateBucket
+    // TOCTOU that one-writer-per-registry could not.
+    const sharedRgw = new MockS3Client() // one RGW namespace shared by both nodes
+    const mk = () => {
+      const registry = new MemoryBucketRegistry()
+      const backend = new PersistentStorageS3(makeRealBucketNode(), registry)
+      ;(backend as any).client = sharedRgw
+      ;(backend as any).adminClient = new FakeAdmin()
+      backend.isAllowed = (_c, lists) => Promise.resolve(lists.length > 0)
+      return { backend, registry }
+    }
+    const a = mk()
+    const b = mk()
+    const sharedId = '99999999-8888-4777-8666-555555555555' // same caller-supplied id on both nodes
+
+    const ra = await a.backend.createNewBucket([], OWNER, 'a', undefined, 10, sharedId)
+    const rb = await b.backend.createNewBucket([], OWNER, 'b', undefined, 10, sharedId)
+
+    const rowA = await a.registry.getBucket(ra.bucketId)
+    const rowB = await b.registry.getBucket(rb.bucketId)
+    // Same logical id, but two DIFFERENT real buckets — no collision, no adoption.
+    expect(rowA!.realBucketName).to.not.equal(rowB!.realBucketName)
+    // Both real buckets exist in the shared RGW; neither create deleted or re-quota'd the other.
+    expect(sharedRgw.existingBuckets.has(rowA!.realBucketName as string)).to.equal(true)
+    expect(sharedRgw.existingBuckets.has(rowB!.realBucketName as string)).to.equal(true)
+    expect(sharedRgw.existingBuckets.size).to.equal(2)
+  })
+
   it('deleteBucket is idempotent when the real bucket is already gone (NoSuchBucket)', async () => {
     const { backend, registry, client } = makeRealBucketBackend()
     const bucketId = await seedBucket(registry)
@@ -1496,17 +1533,13 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
     expect(threw).to.equal(true)
   })
 
-  it('realBucket mode: refuses when the marker does not match the current prefix (prefix changed)', async () => {
+  it('realBucket mode: tolerates a marker that does not match the current prefix (names are read, not derived)', async () => {
+    // Real bucket names are READ from the marker, not derived from the id + prefix, so a later
+    // realBucketPrefix change does NOT strand existing buckets (their ops still target the stored name).
+    // Startup proceeds; the prefix only governs the random name of NEW buckets.
     const { backend, registry } = makeRealBucketBackend()
     await seedBucket(registry, OWNER, [], `old-prefix-${SEED_ID}`)
-    let threw = false
-    try {
-      await (backend as any).verifyLayoutForMode()
-    } catch (e: any) {
-      threw = true
-      expect(e.message).to.match(/realBucketPrefix changed|stranding/i)
-    }
-    expect(threw).to.equal(true)
+    await (backend as any).verifyLayoutForMode() // resolves, no throw
   })
 
   it('realBucket mode: checks EVERY row, not just the first', async () => {
@@ -1608,15 +1641,6 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
       expect(threw, `size ${bad} must be rejected`).to.equal(true)
     }
     expect(admin.calls).to.have.length(0) // never forwarded to the admin client
-  })
-
-  it('lowercases an uppercase bucketId into a DNS-valid real bucket name', async () => {
-    const { backend, admin } = makeRealBucketBackend()
-    const upper = 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE'
-    await backend.setBucketQuota(upper, 5 * GiB)
-    expect(admin.calls[admin.calls.length - 1].bucket).to.equal(
-      `on-ps-${upper.toLowerCase()}`
-    )
   })
 
   it('maps RGW TooManyBuckets to a clear bucket-limit error (and leaves no registry row)', async () => {
