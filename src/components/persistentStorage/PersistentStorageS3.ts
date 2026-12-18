@@ -21,6 +21,7 @@ import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { Upload } from '@aws-sdk/lib-storage'
 
 import {
+  BucketIdConflictError,
   CreateBucketResult,
   PersistentStorageFactory,
   PersistentStorageFileInfo
@@ -445,7 +446,11 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       // records the dedicated real bucket name as the persisted layout marker (the startup guard reads
       // it instead of re-deriving the name from config); prefix mode records null. sizeGB is recorded
       // as the paid-bucket billing basis in both modes.
-      await super.dbUpsertBucket(
+      // Conflict-safe reservation insert (not an ACL-overwriting upsert): in prefix mode the registry
+      // row is the ONLY create-time write, so a colliding id must never rewrite another tenant's ACLs.
+      // realBucket mode already fails earlier at createRealBucket on a collision; this also guards a
+      // bucket-absent/row-present race. The catch below rolls back only the real bucket WE created.
+      const inserted = await super.dbInsertBucketIfAbsent(
         bucketId,
         owner,
         JSON.stringify(accessList ?? []),
@@ -457,9 +462,13 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
         this.realBucketMode ? this.realBucketName(bucketId) : null,
         sizeGB ?? null
       )
+      if (!inserted) throw new BucketIdConflictError(bucketId)
     } catch (e) {
       // Roll back the just-created real bucket so a failed quota/registry write does not leak a bucket.
-      if (this.realBucketMode) {
+      // EXCEPTION: on an id CONFLICT the row (and, since createRealBucket is idempotent on
+      // BucketAlreadyOwnedByYou, the real bucket) belong to ANOTHER tenant — destroying it would delete
+      // their data. Never roll back the real bucket on a conflict; just surface the 409.
+      if (this.realBucketMode && !(e instanceof BucketIdConflictError)) {
         await this.destroyRealBucket(bucketId).catch((rollbackErr: any) => {
           // Rollback itself failed (e.g. RGW briefly unavailable): the real bucket now exists with NO
           // registry row. Do not swallow this silently — log it (generic: no endpoint/keys) so an

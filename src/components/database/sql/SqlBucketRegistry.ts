@@ -88,6 +88,42 @@ export class SqlBucketRegistry implements BucketRegistry {
     )
   }
 
+  // Conflict-safe reservation insert: INSERT ... ON CONFLICT DO NOTHING never touches an existing
+  // row (so a colliding create cannot rewrite another bucket's ACLs). Returns true only when a row
+  // was actually inserted.
+  async insertBucketIfAbsent(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    writeAccessListJson: string | null,
+    createdAt: number,
+    label: string | null,
+    maxSizeBytes: number | null = null,
+    projectId: number | null = null,
+    realBucketName: string | null = null,
+    sizeGB: number | null = null
+  ): Promise<boolean> {
+    const { changes } = await this.db.run(
+      `INSERT INTO persistent_storage_buckets (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT ("bucketId") DO NOTHING`,
+      [
+        bucketId,
+        owner,
+        accessListJson,
+        writeAccessListJson,
+        createdAt,
+        label,
+        maxSizeBytes,
+        projectId,
+        realBucketName,
+        sizeGB,
+        null,
+        null
+      ]
+    )
+    return changes === 1
+  }
+
   async updateBucketBilling(
     bucketId: string,
     owner: string,

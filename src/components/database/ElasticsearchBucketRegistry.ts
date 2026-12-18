@@ -85,6 +85,50 @@ export class ElasticsearchBucketRegistry implements BucketRegistry {
     })
   }
 
+  // Conflict-safe reservation insert: `create` (op_type=create) fails with 409 if the document
+  // already exists, so it never overwrites an existing bucket's fields. Returns true only when the
+  // document was actually created.
+  async insertBucketIfAbsent(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    writeAccessListJson: string | null,
+    createdAt: number,
+    label: string | null,
+    maxSizeBytes: number | null = null,
+    projectId: number | null = null,
+    realBucketName: string | null = null,
+    sizeGB: number | null = null
+  ): Promise<boolean> {
+    const doc: BucketDoc = {
+      owner,
+      accessListJson,
+      writeAccessListJson,
+      createdAt,
+      label,
+      maxSizeBytes,
+      projectId,
+      realBucketName,
+      sizeGB,
+      expiresAt: null,
+      paymentJson: null
+    }
+    const client = await this.client()
+    try {
+      await client.create({
+        index: INDEX,
+        id: bucketId,
+        document: doc,
+        refresh: 'wait_for'
+      })
+      return true
+    } catch (error) {
+      // 409 = the document already exists: a conflict, not an error — report "not inserted".
+      if (isStatus(error, 409)) return false
+      throw error
+    }
+  }
+
   async updateBucketBilling(
     bucketId: string,
     owner: string,

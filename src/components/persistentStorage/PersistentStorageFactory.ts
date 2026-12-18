@@ -32,6 +32,18 @@ export class PersistentStorageQuotaExceededError extends Error {
   }
 }
 
+/**
+ * Thrown by createNewBucket when the bucket id it was asked to create ALREADY EXISTS in the registry
+ * (the conflict-safe reservation insert did not insert). It never overwrites or deletes the existing
+ * row — the caller rolls back only storage THIS request exclusively created and surfaces HTTP 409.
+ */
+export class BucketIdConflictError extends Error {
+  constructor(bucketId: string) {
+    super(`Bucket id ${bucketId} already exists`)
+    this.name = 'BucketIdConflictError'
+  }
+}
+
 function normalizeWeb3Address(addr: string): string {
   try {
     return getAddress(addr)
@@ -414,6 +426,54 @@ export abstract class PersistentStorageFactory {
       realBucketName,
       sizeGB
     )
+  }
+
+  /**
+   * Conflict-safe reservation insert: inserts the row only if bucketId is absent, returns true when
+   * it inserted and false when a row already existed (NEVER overwriting it). Used by createNewBucket
+   * so a (cross-process) id collision cannot clobber another tenant's ACLs. Falls back to upsertBucket
+   * for a registry that predates insertBucketIfAbsent — safe only in single-process test setups, where
+   * the per-bucket lock + absence-check already serialize creates; every real backend implements it.
+   */
+  async dbInsertBucketIfAbsent(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    writeAccessListJson: string | null,
+    createdAt: number,
+    label: string | null,
+    maxSizeBytes: number | null = null,
+    projectId: number | null = null,
+    realBucketName: string | null = null,
+    sizeGB: number | null = null
+  ): Promise<boolean> {
+    if (this.buckets.insertBucketIfAbsent) {
+      return this.buckets.insertBucketIfAbsent(
+        bucketId,
+        owner,
+        accessListJson,
+        writeAccessListJson,
+        createdAt,
+        label,
+        maxSizeBytes,
+        projectId,
+        realBucketName,
+        sizeGB
+      )
+    }
+    await this.buckets.upsertBucket(
+      bucketId,
+      owner,
+      accessListJson,
+      writeAccessListJson,
+      createdAt,
+      label,
+      maxSizeBytes,
+      projectId,
+      realBucketName,
+      sizeGB
+    )
+    return true
   }
 
   dbGetBucket(bucketId: string): Promise<BucketRow | null> {

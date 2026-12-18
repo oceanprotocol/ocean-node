@@ -45,6 +45,23 @@ export interface BucketRegistry {
     realBucketName?: string | null,
     sizeGB?: number | null
   ): Promise<void>
+  // Conflict-safe reservation insert: inserts the row ONLY when bucketId is absent and returns true;
+  // returns false when a row already exists and NEVER overwrites it (unlike upsertBucket, whose
+  // ON CONFLICT rewrites the access lists). createNewBucket uses this so a (cross-process) id
+  // collision can never clobber another tenant's ACLs. Optional: a registry that predates it makes
+  // the factory fall back to upsertBucket (safe only in single-process test setups).
+  insertBucketIfAbsent?(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    writeAccessListJson: string | null,
+    createdAt: number,
+    label: string | null,
+    maxSizeBytes?: number | null,
+    projectId?: number | null,
+    realBucketName?: string | null,
+    sizeGB?: number | null
+  ): Promise<boolean>
   // Set the paid validity + payment ledger after a successful escrow claim. Owner-scoped:
   // false when the bucket is unknown or the owner does not match.
   updateBucketBilling(

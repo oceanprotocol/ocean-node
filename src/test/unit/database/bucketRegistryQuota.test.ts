@@ -43,6 +43,42 @@ describe('SqlBucketRegistry quota columns', () => {
     await legacy.close()
   })
 
+  it('insertBucketIfAbsent: inserts once (true), then is conflict-safe (false) without overwriting', async () => {
+    const first = await reg.insertBucketIfAbsent(
+      'c1',
+      '0xowner',
+      '["a"]',
+      '["w"]',
+      1,
+      'orig',
+      123,
+      7,
+      'real-c1',
+      10
+    )
+    expect(first).to.equal(true)
+    // A colliding insert (different owner + ACLs) must NOT touch the existing row and must report false.
+    const second = await reg.insertBucketIfAbsent(
+      'c1',
+      '0xattacker',
+      '["evil"]',
+      '["evil"]',
+      2,
+      'hijacked',
+      999,
+      8,
+      'real-evil',
+      100
+    )
+    expect(second).to.equal(false)
+    const row = await reg.getBucket('c1')
+    expect(row.owner).to.equal('0xowner')
+    expect(row.accessListJson).to.equal('["a"]')
+    expect(row.writeAccessListJson).to.equal('["w"]')
+    expect(row.label).to.equal('orig')
+    expect(Number(row.sizeGB)).to.equal(10)
+  })
+
   it('round-trips maxSizeBytes/projectId; defaults to null', async () => {
     await reg.upsertBucket('a', '0xa', '[]', null, 1, null, 1048576, 123456)
     await reg.upsertBucket('b', '0xa', '[]', null, 2, null)

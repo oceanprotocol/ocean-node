@@ -15,6 +15,7 @@ import type {
 } from '../../@types/PersistentStorage.js'
 
 import {
+  BucketIdConflictError,
   CreateBucketResult,
   PersistentStorageBucketRecord,
   PersistentStorageFactory,
@@ -188,8 +189,11 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
 
     const accessJson = JSON.stringify(accessList ?? [])
     const writeJson = JSON.stringify(writeAccessList ?? [])
-    const persist = (maxSizeBytes: number | null, projectId: number | null) =>
-      super.dbUpsertBucket(
+    // Conflict-safe reservation insert (not an ACL-overwriting upsert): if the id already exists this
+    // throws BucketIdConflictError instead of clobbering the other bucket's row. The mkdir above is the
+    // primary collision guard (it fails on an existing dir); this closes a dir-absent/row-present race.
+    const persist = async (maxSizeBytes: number | null, projectId: number | null) => {
+      const inserted = await super.dbInsertBucketIfAbsent(
         bucketId,
         owner,
         accessJson,
@@ -201,6 +205,8 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         null, // realBucketName: localfs has no per-bucket real S3 bucket
         sizeGB
       )
+      if (!inserted) throw new BucketIdConflictError(bucketId)
+    }
 
     // The per-bucket disk cap: in paid mode it is derived from this bucket's paid `sizeGB`, so the
     // tenant gets exactly what they paid for; otherwise the node-wide flat quota applies. The size
@@ -250,9 +256,11 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
             .rm(dir, { recursive: true, force: true })
             .then(() => true)
             .catch(() => false)
-          if (removed) {
+          if (removed && !(e instanceof BucketIdConflictError)) {
+            // Our reserved row — safe to drop now that the dir is gone. On an id CONFLICT the row
+            // belongs to ANOTHER bucket, so never delete it: only the dir we just created is removed.
             await this.dbDeleteBucket(bucketId).catch(() => {})
-          } else {
+          } else if (!removed) {
             // The dir (and its reserved row) survive but were never capped. QUARANTINE the bucket so
             // a later upload re-verifies (not skips) and refuses the write until the cap can be
             // applied, rather than writing to an uncapped bucket under enforcement.
@@ -262,7 +270,13 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         }
       })
     } else {
-      await persist(null, null)
+      try {
+        await persist(null, null)
+      } catch (e) {
+        // Remove the dir we just created; never delete a row we did not insert (id conflict).
+        await fsp.rm(dir, { recursive: true, force: true }).catch(() => {})
+        throw e
+      }
     }
 
     return {

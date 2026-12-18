@@ -169,13 +169,19 @@ export async function assertPackAllowedOrError(
 // Plain nullable shape (not a discriminated union) because this project runs with strictNullChecks:false.
 type LoadBucketResult = { response?: P2PCommandResponse; bucket?: BucketRow }
 
-/** Load a bucket owned by `consumer` for a renewal/upgrade; paid-mode only. */
+/**
+ * Load a bucket owned by `consumer`. `requirePaid` (default true) gates the paid-mode + chargeable
+ * (non-legacy) checks needed for a NEW purchase; pass false to authenticate the owner for a recovery
+ * that must work even when the operator has removed every pack (isPaidMode() === false).
+ */
 async function loadOwnedBucket(
   storage: PersistentStorageFactory,
   bucketId: string,
-  consumer: string
+  consumer: string,
+  opts: { requirePaid?: boolean } = {}
 ): Promise<LoadBucketResult> {
-  if (!storage.isPaidMode()) {
+  const requirePaid = opts.requirePaid !== false
+  if (requirePaid && !storage.isPaidMode()) {
     return { response: err(400, 'This node does not charge for buckets') }
   }
   let owner: string
@@ -191,8 +197,8 @@ async function loadOwnedBucket(
     return { response: err(403, 'Only the bucket owner can pay for a bucket') }
   }
   // A legacy bucket (created before pricing was enabled) has no size and keeps full free access —
-  // it is not chargeable.
-  if (bucket.sizeGB === null || bucket.sizeGB === undefined) {
+  // it is not chargeable (a new purchase only; recovery of a prior claim is still allowed below).
+  if (requirePaid && (bucket.sizeGB === null || bucket.sizeGB === undefined)) {
     return {
       response: err(400, 'This bucket predates billing and is not chargeable (no size)')
     }
@@ -235,10 +241,18 @@ export async function reserveFreshBucketId(
   for (let attempt = 0; attempt < 5; attempt++) {
     const candidate = randomUUID()
     if (!tryLockBucket(candidate)) continue // an in-flight create already holds this id
-    // getBucket swallows backend errors as null; a false "absent" here cannot overwrite data,
-    // because createNewBucket's registry write is an insert for a genuinely new id and the realBucket
-    // backend refuses to re-create an existing bucket.
-    if (await storage.getBucket(candidate)) {
+    // Use dbGetBucket (NOT getBucket, which swallows backend errors as null): a FAILED lookup must
+    // ABORT the reservation, never be treated as "absent" — otherwise a transient registry error
+    // could let creation proceed onto an id that is actually taken. Release the lock before
+    // propagating so a retry is not blocked.
+    let existing: BucketRow | null
+    try {
+      existing = await storage.dbGetBucket(candidate)
+    } catch (e) {
+      unlockBucket(candidate)
+      throw e
+    }
+    if (existing) {
       unlockBucket(candidate) // already registered — release and try another id
       continue
     }
@@ -573,20 +587,35 @@ export async function settlePackPayment(
     CORE_LOGGER.error(
       `Bucket ${bucketId} lock ${lockTx} not confirmed on chain ${pack.chainId}: ${e.message}`
     )
-    // Try to refund the (possibly still-pending) lock. Only report "cancelled" — and let the caller
-    // roll back the bucket — when the refund is POSITIVELY confirmed. A zero-payment sentinel needs no
-    // on-chain refund. A null/throwing cancel means the lock is NOT known to be refunded.
-    const cancelTx = isZeroPaymentTx(lockTx)
-      ? ZERO_PAYMENT_TX
-      : await escrow
-          .cancelExpiredLock(pack.chainId, bucketId, pack.feeToken, payer)
-          .catch((err2: any): string | null => {
-            CORE_LOGGER.error(
-              `Bucket ${bucketId}: cancelExpiredLock failed for lock ${lockTx}: ${err2.message}`
-            )
-            return null
-          })
-    if (cancelTx) {
+    // Try to refund the (possibly still-pending) lock. cancelExpiredLock only SUBMITS a tx and
+    // returns its hash — a returned hash is NOT proof of refund (the cancel can itself revert or be
+    // dropped), so its RECEIPT must be confirmed before we trust it. Only a CONFIRMED cancel (or the
+    // zero-payment sentinel, which has nothing on-chain) lets us report "cancelled" and the caller
+    // roll back the bucket.
+    let cancelConfirmed = false
+    if (isZeroPaymentTx(lockTx)) {
+      cancelConfirmed = true
+    } else {
+      try {
+        const cancelTx = await escrow.cancelExpiredLock(
+          pack.chainId,
+          bucketId,
+          pack.feeToken,
+          payer
+        )
+        if (cancelTx) {
+          // waitForTransaction throws if the cancel does not mine within the window (and is a no-op
+          // for the sentinel), so reaching here means the refund is on-chain.
+          await escrow.waitForTransaction(pack.chainId, cancelTx)
+          cancelConfirmed = true
+        }
+      } catch (err2: any) {
+        CORE_LOGGER.error(
+          `Bucket ${bucketId}: cancel of unconfirmed lock ${lockTx} not confirmed: ${err2.message}`
+        )
+      }
+    }
+    if (cancelConfirmed) {
       return { response: err(402, 'Escrow lock not confirmed — lock cancelled') }
     }
     // Cancellation NOT confirmed: the lock may still settle on-chain. Persist the intent (lockTx
@@ -594,7 +623,28 @@ export async function settlePackPayment(
     // path / an operator to resolve, and report an UNRESOLVED state. committed:true so a pay-at-create
     // caller keeps the bucket row rather than deleting the only reference to the lock.
     payments.push(intent)
-    await persistBilling(storage, bucket, bucket.expiresAt ?? null, payments)
+    const unresolvedPersisted = await persistBilling(
+      storage,
+      bucket,
+      bucket.expiresAt ?? null,
+      payments
+    )
+    if (!unresolvedPersisted) {
+      // Worst case: a submitted lock that is NEITHER confirmed-cancelled NOR recorded in the ledger.
+      // Do not lose it silently — log the identity so an operator can reconcile it, and surface an
+      // explicit unresolved error (committed, so a pay-at-create caller keeps the bucket row).
+      CORE_LOGGER.error(
+        `Bucket ${bucketId}: lock ${lockTx} submitted but NEITHER confirmed-cancelled NOR recorded ` +
+          `in the ledger (chain ${pack.chainId}, token ${pack.feeToken}) — MANUAL reconciliation required`
+      )
+      return {
+        committed: true,
+        response: err(
+          402,
+          `Escrow lock ${lockTx} is unresolved and could not be recorded — contact the node operator`
+        )
+      }
+    }
     return {
       committed: true,
       response: err(
@@ -904,15 +954,17 @@ export class PersistentStoragePayBucketHandler extends CommandHandler {
       return err(500, e instanceof Error ? e.message : String(e))
     }
 
-    // Load + owner-check the bucket FIRST — this is pack-independent. The pack is resolved/validated
-    // only below, for a NEW purchase, so an owner can still recover an already-paid-but-uncredited
-    // payment even after the operator removed the pack they originally bought.
+    // Owner-check the bucket FIRST, WITHOUT the paid-mode / chargeable gate (requirePaid: false), so an
+    // owner can recover an already-paid-but-uncredited payment even after the operator removed every
+    // pack (isPaidMode() === false). The paid-mode + pack checks are re-applied below, only for a NEW
+    // purchase.
     let loaded: LoadBucketResult
     try {
       loaded = await loadOwnedBucket(
         storage,
         task.bucketId,
-        isAuthRequestValid.consumerAddress
+        isAuthRequestValid.consumerAddress,
+        { requirePaid: false }
       )
     } catch (e) {
       if (e instanceof PersistentStorageAccessDeniedError) return err(403, e.message)
@@ -954,7 +1006,16 @@ export class PersistentStoragePayBucketHandler extends CommandHandler {
         }
       }
 
-      // NEW purchase: resolve + validate the chosen pack now (inside the lock).
+      // NEW purchase from here: re-apply the gates loadOwnedBucket skipped for the recovery path —
+      // this node must charge (packs configured) and the bucket must be chargeable (non-legacy size).
+      if (!storage.isPaidMode()) {
+        return err(400, 'This node does not charge for buckets')
+      }
+      if (bucket.sizeGB === null || bucket.sizeGB === undefined) {
+        return err(400, 'This bucket predates billing and is not chargeable (no size)')
+      }
+
+      // Resolve + validate the chosen pack now (inside the lock).
       const resolved = resolvePackOrError(
         storage,
         task.chainId,

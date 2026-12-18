@@ -13,6 +13,7 @@ import {
   PersistentStorageAccessDeniedError,
   PersistentStorageQuotaExceededError,
   PersistentStoragePaymentRequiredError,
+  BucketIdConflictError,
   type PersistentStorageFactory
 } from '../../persistentStorage/PersistentStorageFactory.js'
 import type { P2PCommandResponse } from '../../../@types/OceanNode.js'
@@ -471,6 +472,16 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
+      // A bucket-id collision (the conflict-safe reservation insert found the id already taken) is a
+      // 409, not a 500: nothing of the existing bucket was overwritten or deleted, and a retry gets a
+      // fresh id. createNewBucket throws BEFORE returning, so the paid rollback (deleteBucket) that
+      // runs only after a successful create is never reached for a collided id.
+      if (e instanceof BucketIdConflictError) {
+        return {
+          stream: null,
+          status: { httpStatus: 409, error: 'Bucket creation collided — retry' }
+        }
+      }
       logHandlerError('PersistentStorageCreateBucketHandler', message)
       return { stream: null, status: { httpStatus: 500, error: message } }
     }
