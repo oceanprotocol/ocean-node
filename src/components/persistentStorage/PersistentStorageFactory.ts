@@ -90,6 +90,15 @@ export type BucketPaymentRecord = {
   packId: string
   /** Validity (days) this pack grants; added to the bucket's expiresAt when credited. */
   durationDays: number
+  /**
+   * The purchased pack size (GB) recorded at intent time. Recovery of a claimed-but-uncredited
+   * payment reads the size to apply from HERE — the owner-bound record of what was actually paid
+   * for — rather than re-resolving `packId` against live config, which could have been edited
+   * (pack removed, or its id reused for a different size) between the claim and the recovery.
+   * Optional: absent on records written before this field existed (recovery falls back to
+   * re-resolving the pack for those).
+   */
+  sizeGB?: number
   paidAt: number // Unix ms
   subsidyProviders?: string[]
   // Tri-state, tracking whether this record's `durationDays` have been applied to the bucket's

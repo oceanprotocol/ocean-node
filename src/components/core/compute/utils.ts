@@ -641,8 +641,14 @@ export async function validateBucketMounts(
     // legacy (unsized) bucket has no cap and an rw mount of it would be unbounded host writes. The
     // blanket wantsRw gate above only proves the node CAN cap buckets; verify THIS bucket can be,
     // before any payment is claimed, so a mount that would fail at ensureRwBucketQuota never strands
-    // an escrow lock.
-    if (mode === 'rw' && !(await persistentStorage.bucketIsHardCappable(bucketId))) {
+    // an escrow lock. FREE mode has no per-bucket sizes — rw mounts are bounded by the backend's own
+    // mechanism (localfs flat quota / S3 VFS-cache cap, both already asserted by the wantsRw gate),
+    // so this per-bucket-size check must NOT run there (it would reject valid free S3 rw mounts).
+    if (
+      mode === 'rw' &&
+      persistentStorage.isPaidMode() &&
+      !(await persistentStorage.bucketIsHardCappable(bucketId))
+    ) {
       return failure(
         400,
         `Read-write mount of bucket ${bucketId} is refused: it is not covered by a per-bucket ` +

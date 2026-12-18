@@ -3029,9 +3029,16 @@ P2P command: `persistentStoragePayBucket`.
 `expiresAt` is Unix **milliseconds**. `recovered: true` means the call completed a previously-paid
 but un-applied payment (after a prior crash) rather than making a new charge.
 
+**Do not blindly retry `/pay` on a lost response — neither paid nor free renewals are idempotent.**
+`recovered`/no-re-charge applies only to a payment whose escrow claim moved funds but whose validity
+was never applied (an _uncredited_ claim); it does **not** apply to a renewal that already completed.
+So a retry of an already-completed renewal with a fresh `nonce` starts a **new** purchase (another
+escrow charge for a paid pack, another `durationDays` for a free pack) whenever the `maxValidityDays`
+cap still allows it. If a response is lost, re-query the bucket (its `expiresAt`) before deciding
+whether a renewal is actually needed.
+
 A **free** pack (`price: 0`) renews with no escrow lock/claim (`claimTx` is the zero-payment
-sentinel). Note that a free renewal is **not idempotent** — each call adds `durationDays` (bounded by
-`maxValidityDays`), so a client should not blindly retry a free `/pay` on a lost response.
+sentinel); each free `/pay` likewise adds `durationDays` (bounded by `maxValidityDays`).
 
 #### Errors
 

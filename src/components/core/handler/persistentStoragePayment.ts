@@ -292,9 +292,15 @@ export async function settlePackPayment(
     for (const rec of claimedUncredited) {
       newExpiresAt += (rec.durationDays || 0) * DAY_MS
       rec.credited = true
-      // Best-effort size upgrade from the recorded pack (if it still resolves and is larger).
-      const recPack = storage.resolvePack(rec.chainId, rec.token, rec.packId)
-      if (recPack && recPack.sizeGB > (bucket.sizeGB ?? 0)) upgradeSize = recPack.sizeGB
+      // Apply the size the customer PAID for, read from the record itself so a later pack edit
+      // (pack removed, or its id reused for a different size) cannot change what recovery grants.
+      // Fall back to re-resolving the pack only for a legacy record with no recorded `sizeGB`.
+      let recSize = rec.sizeGB
+      if (recSize === undefined) {
+        const recPack = storage.resolvePack(rec.chainId, rec.token, rec.packId)
+        recSize = recPack ? recPack.sizeGB : undefined
+      }
+      if (recSize !== undefined && recSize > (bucket.sizeGB ?? 0)) upgradeSize = recSize
     }
     // Cap the recovered validity too.
     const maxAt = now + storage.maxValidityMs()
@@ -405,6 +411,7 @@ export async function settlePackPayment(
       cost: 0,
       packId: pack.id,
       durationDays: pack.durationDays,
+      sizeGB: pack.sizeGB,
       paidAt: Date.now(),
       credited: true,
       ...(subsidyProviders && subsidyProviders.length ? { subsidyProviders } : {})
@@ -505,6 +512,7 @@ export async function settlePackPayment(
     cost,
     packId: pack.id,
     durationDays: pack.durationDays,
+    sizeGB: pack.sizeGB,
     paidAt: Date.now(),
     credited: false,
     ...(subsidyProviders && subsidyProviders.length ? { subsidyProviders } : {})

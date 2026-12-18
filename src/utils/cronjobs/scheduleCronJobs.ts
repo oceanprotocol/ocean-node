@@ -15,7 +15,26 @@ import {
   unlockBucket,
   parsePayments
 } from '../../components/core/handler/persistentStoragePayment.js'
+import { isZeroPaymentTx } from '../constants.js'
+import type { BucketPaymentRecord } from '../../components/persistentStorage/PersistentStorageFactory.js'
 import { sleep } from '../util.js'
+
+// A bucket must NEVER be swept while its ledger holds a payment whose funds may have moved but
+// whose validity has not been applied — deleting it erases the only record of that payment and
+// loses the funds. Two such states, both recoverable via `.../pay` or operator reconciliation:
+//   • a CLAIMED but not-yet-credited record (funds moved, validity write pending), and
+//   • a LOCK-only unresolved record (lock submitted, no claim/cancel yet — the claim may actually
+//     have settled on-chain with the response lost; settlePackPayment refunds/credits it on retry).
+// The zero-payment sentinel (free pack) is excluded. A fully-credited record (normal expiry) and a
+// refunded one (cancelTx set) are NOT pending, so an ordinarily-expired bucket still sweeps.
+function hasPendingPayment(paymentJson: string | null): boolean {
+  return parsePayments(paymentJson).some(
+    (p: BucketPaymentRecord) =>
+      !isZeroPaymentTx(p.lockTx) &&
+      !p.cancelTx &&
+      ((p.claimTx && p.credited !== true) || !p.claimTx)
+  )
+}
 
 // re-announce the C2D capability to the network every 4 hours
 // (we can put smaller interval for testing purposes)
@@ -201,6 +220,17 @@ export async function sweepExpiredBuckets(node: OceanNode): Promise<number> {
     try {
       const fresh = await storage.getBucket(bucket.bucketId)
       if (!fresh || storage.getUsability(fresh) !== 'expired') continue
+      // Never delete an expired bucket whose ledger holds a claimed-but-uncredited or unresolved
+      // lock-only payment (e.g. a renewal that claimed/locked escrow then failed before the
+      // validity write): that must be credited/reconciled, not lost. Same guard the unpaid sweep uses.
+      if (hasPendingPayment(fresh.paymentJson)) {
+        OCEAN_NODE_LOGGER.throttled(
+          CLEAN_EXPIRED_BUCKETS_THROTTLE_KEY,
+          LOG_LEVELS_STR.LEVEL_INFO,
+          `Skipping sweep of expired bucket ${bucket.bucketId}: it holds a pending (claimed-but-uncredited or unresolved) payment (awaiting recovery)`
+        )
+        continue
+      }
       if (await isBucketInUse(bucket.bucketId)) {
         OCEAN_NODE_LOGGER.throttled(
           CLEAN_EXPIRED_BUCKETS_THROTTLE_KEY,
@@ -234,18 +264,17 @@ export async function sweepExpiredBuckets(node: OceanNode): Promise<number> {
     try {
       const fresh = await storage.getBucket(bucket.bucketId)
       if (!fresh || storage.getUsability(fresh) !== 'unpaid') continue
-      // NEVER delete a bucket whose ledger holds a CLAIMED (funds-moved) but not-yet-credited
-      // payment — e.g. a pay-at-create that claimed escrow then crashed/failed before the
-      // validity write. Deleting it would erase the only record of the paid claim and lose the
-      // funds; it must be credited via a `.../pay` retry or operator reconciliation instead.
-      const hasClaimedPayment = parsePayments(fresh.paymentJson).some(
-        (p) => p.claimTx && !p.cancelTx
-      )
-      if (hasClaimedPayment) {
+      // NEVER delete a bucket whose ledger holds a payment whose funds may have moved but are not
+      // yet credited — a CLAIMED-but-uncredited record (e.g. a pay-at-create that claimed escrow
+      // then crashed/failed before the validity write) OR a LOCK-only unresolved record (lock
+      // submitted, no claim/cancel yet — the claim may have settled on-chain with the response
+      // lost). Deleting it would erase the only record of the payment and lose the funds; it must
+      // be credited/refunded via a `.../pay` retry or operator reconciliation instead.
+      if (hasPendingPayment(fresh.paymentJson)) {
         OCEAN_NODE_LOGGER.throttled(
           CLEAN_EXPIRED_BUCKETS_THROTTLE_KEY,
           LOG_LEVELS_STR.LEVEL_INFO,
-          `Skipping sweep of unpaid bucket ${bucket.bucketId}: it holds a claimed-but-uncredited payment (awaiting recovery)`
+          `Skipping sweep of unpaid bucket ${bucket.bucketId}: it holds a pending (claimed-but-uncredited or unresolved) payment (awaiting recovery)`
         )
         continue
       }

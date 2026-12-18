@@ -386,7 +386,7 @@ Key fields:
 - `type`: `"localfs"` or `"s3"`
 - `accessLists`: AccessList[] — node-level allow list to create buckets
 - `allowBucketSharing`: boolean, default `false` — whether bucket access lists are honoured (see [Bucket sharing toggle](#bucket-sharing-toggle)). Env override: `PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING`
-- `quotaEnforced`: boolean, default `false` — if `true`, the node refuses to start unless kernel per-bucket disk quotas are available (localfs only). Env override: `PERSISTENT_STORAGE_QUOTA_ENFORCED`. See [Per-bucket disk quotas](#per-bucket-disk-quotas).
+- `quotaEnforced`: boolean, default `false` — if `true`, the node refuses to start unless kernel per-bucket disk quotas are available (localfs only). **In paid mode (`pricing.packs` configured) the node also refuses to start when quotas are unavailable, regardless of this setting** — a paid node must be able to enforce the sizes it charges for. Env override: `PERSISTENT_STORAGE_QUOTA_ENFORCED`. See [Per-bucket disk quotas](#per-bucket-disk-quotas).
 - `maxBucketSizeBytes`: number (bytes), default `0` (no quota) — the node-defined per-bucket size cap applied to every bucket at creation. On `localfs` it is the kernel project quota; on `s3` + `realBucket` it is the RGW per-bucket quota (and **must be > 0** in that mode — the node refuses to start otherwise); on `s3` + `prefix` it is **not** enforced per bucket. Env override: `PERSISTENT_STORAGE_MAX_BUCKET_SIZE`.
   > **Paid storage.** With `pricing.packs` configured (paid mode), the per-bucket quota is **payment-driven**: each paid bucket's quota is set from the owner's purchased pack `sizeGB` via the `setBucketQuota(bucketId, bytes)` seam at create and on upgrade. This node-wide value then serves as the create-time cap for free/legacy buckets and, in `realBucket` mode, as the required safety floor (the **"must be > 0"** guard is unchanged: a `realBucket` node still needs a positive `maxBucketSizeBytes`). See [Paid buckets](#paid-buckets-escrow-backed-billing).
 - `options`:
@@ -596,12 +596,19 @@ In this phase the quota is **node-defined, not caller-settable**: the operator s
 
 At startup the node **probes** the localfs folder for project-quota support (it tries to set a project id + limit on a temp subdir and classifies the result — it does not parse `/proc/mounts`). Then:
 
-| `PERSISTENT_STORAGE_QUOTA_ENFORCED` | quotas available | behavior |
-| --- | --- | --- |
-| `true`  | yes | hard quotas applied + existing buckets reconciled from the DB |
-| `true`  | **no** | **fatal log + the node exits** (refuses to start) |
-| `false` | yes | hard quotas applied (best-effort upgrade) |
-| `false` | no  | warn once, continue with soft `du` accounting; `ro` whole-bucket mounts stay available, `rw` whole-bucket mounts are **refused** (they cannot be hard-capped) |
+| `PERSISTENT_STORAGE_QUOTA_ENFORCED` | Paid mode (`pricing.packs`) | quotas available | behavior |
+| --- | --- | --- | --- |
+| `true`  | any | yes | hard quotas applied + existing buckets reconciled from the DB |
+| `true`  | any | **no** | **fatal — the node exits** |
+| `false` | **yes** | **no** | **fatal — the node exits**: a paid node cannot accept escrow payments for a size limit it cannot enforce |
+| `false` | no | yes | hard quotas applied (best-effort upgrade) |
+| `false` | no | no  | warn once, continue with soft `du` accounting; `ro` whole-bucket mounts stay available, `rw` whole-bucket mounts are **refused** (they cannot be hard-capped) |
+
+> **Paid mode always implies enforcement.** When `pricing.packs` is configured the node is selling
+> size-guaranteed storage and refusing to start is the safe default — a silent start would collect
+> escrow payments while the quota is not actually applied. Fix the quota setup (see
+> [Configuring XFS/ext4 project quotas](#configuring-xfsext4-project-quotas), especially the
+> LVM / device-mapper note) or remove `pricing.packs` to revert to free mode.
 
 Only the `localfs` backend supports quotas; for other backends `quotaEnforced: true` logs that it is not applicable instead of crashing.
 
@@ -618,6 +625,25 @@ Applying a project quota needs two things the node cannot do by itself inside a 
 A project quota binds the inode subtree, but a workload with an `rw` bucket mount **owns** the files it writes there, and the kernel lets a file's owner reassign its project id (`ioctl` `FS_IOC_FSSETXATTR`) — so a hostile algorithm could re-tag its files to project `0` (unaccounted → escape its own cap) or to another bucket's id (ids are sequential from `100000` → fill another tenant's quota). `CapDrop: [ALL]` does **not** stop this (the ioctl is owner-gated, not capability-gated).
 
 The **`C2D_BUCKET_SECCOMP_GUARD`** guard attaches a seccomp profile that denies the project-id / inode-flag ioctls (`FS_IOC_FSSETXATTR`, `FS_IOC_SETFLAGS`, `FS_IOC32_SETFLAGS`) **and the `file_setattr(2)` syscall** (Linux 6.17+, a non-ioctl path to the same re-tag), closing the escape on both XFS and ext4. (The `FS_IOC_SETFLAGS` deny also covers the owner-gated project-inherit flag; the `+i`-immutable flag it can carry needs `CAP_LINUX_IMMUTABLE`, which `CapDrop: [ALL]` already removes, so the `+i` trick is belt-and-suspenders rather than the primary concern.) `file_setattr` is denied **by name**, which the host's libseccomp must recognise (≥ 2.6.1); an older libseccomp (hence older `runc`/`containerd`) silently skips the unknown name, so on a ≥ 6.17 kernel with an older libseccomp that one vector would otherwise stay open. Because the node cannot introspect the (possibly remote) container runtime's libseccomp, this is **enforced at the mount gate rather than left as a caveat**: on a kernel with `file_setattr` (≥ 6.17) a **read-write bucket mount is refused** unless the operator sets **`C2D_SECCOMP_FILE_SETATTR_SUPPORTED=true`** to assert a capable runtime (confirm with `runc --version` reporting libseccomp ≥ 2.6.1). On kernels < 6.17 the syscall does not exist and nothing changes; `ro` mounts are never affected. The guard is attached **only to containers that actually mount a writable bucket** — a job with an `rw` `buckets[]` entry or an `outputBucketId` (mounted `rw` at `/data/outputs`); a job with no writable bucket mount owns no file on a quota tree, so the guard would be pointless and is not applied.
+
+> **Ubuntu 26.04 LTS / libseccomp 2.6.0 — read-write bucket mounts blocked by default.**
+> `file_setattr(2)` (syscall 469 on x86_64) was added in **Linux 6.17** (July 2025) as a
+> non-ioctl path to reassign inode project ids, the same escape the ioctl denials above close.
+> Support for filtering it by name was added to libseccomp in **v2.6.1** (released 1 July 2026,
+> syncing the syscall table to Linux 7.1-rc4). Ubuntu 26.04 LTS (released April 2026) shipped
+> before 2.6.1 existed and therefore carries **libseccomp 2.6.0** in both its system package
+> and in `docker-ce`. On such a host, `runc` resolves `file_setattr` to `-1` (unrecognised) and
+> silently skips the deny rule, leaving that syscall unblocked — so **`rw` bucket mounts are
+> refused by the node until `C2D_SECCOMP_FILE_SETATTR_SUPPORTED=true` is set, and that flag
+> must not be set unless the host's `runc` actually supports the syscall** (i.e. it was built
+> against libseccomp ≥ 2.6.1).
+>
+> **To verify:** run `runc --version` on the Docker host and check the `libseccomp:` line.
+>
+> **To fix on Ubuntu 26.04:** either (a) build libseccomp 2.6.1+ and runc from source, or
+> (b) wait for the Ubuntu backport of libseccomp 2.6.1 into the 26.04 security pocket
+> (expected; the quota-bypass implication makes it a security update). Nodes on kernels
+> < 6.17 are unaffected — the syscall does not exist and nothing changes.
 
 The guard **defaults ON whenever hard per-bucket quotas are in effect** — i.e. the quota runtime is available **and** a positive `PERSISTENT_STORAGE_MAX_BUCKET_SIZE` is configured, *independent of* `PERSISTENT_STORAGE_QUOTA_ENFORCED` (which only controls whether the node refuses to start / refuses uncapped writes). A quota any rw-bucket workload can trivially escape would be a false guarantee, so the guard tracks exactly the state that makes rw bucket mounts admissible. Set **`C2D_BUCKET_SECCOMP_GUARD=false`** to opt out (the node logs a warning at startup when enforcement is on), or **`=true`** to enable the guard even when quotas are not in effect.
 
@@ -665,6 +691,43 @@ XFS has project quotas built in.
    path differs from the host path, that source does not exist on the host and the workload bucket
    mount fails even though the quota probe passed.
 
+   > **LVM / device-mapper storage.** When `/srv/ocean-storage` is on an LVM logical volume
+   > (common on Ubuntu, cloud images, and most VMs), `xfs_quota` and `setquota`/`repquota` inside
+   > the container need direct access to the block device (e.g. `/dev/mapper/ubuntu--vg-storage--lv`).
+   > `privileged: true` alone does **not** propagate LVM device-mapper devices (`/dev/dm-N`) into the
+   > container — only `/dev/mapper/control` appears. You must explicitly map the device:
+   >
+   > ```bash
+   > # Find the block device backing your storage mount
+   > findmnt -o SOURCE /srv/ocean-storage
+   > # e.g. /dev/mapper/ubuntu--vg-storage--lv  (a symlink to ../dm-1 on the host)
+   > ls -la /dev/mapper/ubuntu--vg-storage--lv   # → ../dm-1
+   > ```
+   >
+   > Then add both `privileged: true` and a `devices:` mapping:
+   >
+   > ```yaml
+   > services:
+   >   ocean-node:
+   >     privileged: true          # replaces cap_add: [SYS_ADMIN]; also grants FOWNER/DAC_OVERRIDE
+   >     devices:
+   >       - /dev/dm-1:/dev/mapper/ubuntu--vg-storage--lv   # adjust dm-N and LV name to your host
+   >     volumes:
+   >       - /srv/ocean-storage:/srv/ocean-storage
+   >     environment:
+   >       PERSISTENT_STORAGE: '{"enabled":true,"type":"localfs","options":{"folder":"/srv/ocean-storage"}}'
+   >       PERSISTENT_STORAGE_QUOTA_ENFORCED: "true"
+   >       PERSISTENT_STORAGE_MAX_BUCKET_SIZE: "107374182400"
+   > ```
+   >
+   > Without the `devices:` entry the quota probe will fail at startup with
+   > `reason=unknown (project-tag verification failed … expected project 4294967290, got 0)` on XFS,
+   > or `Mountpoint (or device) /srv/ocean-storage not found or has no quota enabled` on ext4, and
+   > the node will start with quotas disabled (fail-open). Use `privileged: true` only where the
+   > extra capability surface is acceptable; on a socket-less node with no C2D that is a larger
+   > grant than `cap_add: [SYS_ADMIN]`. The `cap_add` form is correct for a **direct** (non-LVM)
+   > block device that appears in `/dev/` without device-mapper indirection.
+
 The node assigns a project id per bucket and runs `xfs_quota -x -c 'project -s -p <dir> <projid>'` then `xfs_quota -x -c 'limit -p bhard=<bytes> <projid>'`.
 
 #### ext4
@@ -685,7 +748,7 @@ ext4 needs the `project` quota feature enabled on the filesystem first.
    /dev/sdb1  /srv/ocean-storage  ext4  defaults,prjquota  0 0
    ```
 
-3. Run the container exactly as in the XFS example above.
+3. Run the container exactly as in the XFS example above, including the LVM device-mapper note if your filesystem is on an LVM volume.
 
 The node tags the subtree (recursively, so pre-existing files are covered too) with `chattr -R -p <projid> +P <dir>` and sets the limit with `setquota -P <projid> 0 <hardKB> 0 0 <filesystem>`.
 

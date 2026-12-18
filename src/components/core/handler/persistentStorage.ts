@@ -210,15 +210,34 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
         }
       }
 
+      // Canonicalize a caller-supplied id to lowercase BEFORE any lookup / create / ACL write. The id
+      // names the physical backing store (S3 realBucketName + deleteBucket already lowercase it, and
+      // prefix-mode object keys use it raw), so accepting mixed case would let an uppercase variant of
+      // an existing bucket's id create a SECOND registry row that maps to the SAME physical
+      // bucket/prefix — a cross-tenant hazard (quota/upload/delete would then target the victim's
+      // data). randomUUID() (the no-key path) is already lowercase.
+      const idempotencyKey =
+        task.idempotencyKey !== undefined && task.idempotencyKey !== null
+          ? String(task.idempotencyKey).toLowerCase()
+          : undefined
+
       // Idempotent create: when the caller supplies an idempotencyKey (used as the bucketId), a retry
       // after a lost response must NOT create a second bucket or charge again. If a bucket with that id
       // already exists for this owner, return its current state instead. A paid-but-unfinalized bucket
       // (no expiresAt) is reported as pendingRecovery so the client finishes it via `.../:bucketId/pay`
       // — which credits the already-claimed payment without charging again — rather than re-creating.
       // (The client chose the id, so it already knows the bucketId even if the first response was lost.)
-      if (task.idempotencyKey !== undefined && task.idempotencyKey !== null) {
+      //
+      // Reserve the id up front by taking its per-bucket lock here — before the absence check and
+      // createNewBucket — so two concurrent creates with the SAME id serialize: the second blocks
+      // (409) instead of both passing the absence check and racing createNewBucket (which could create
+      // a duplicate row, overwrite the winner's ACLs, or delete the winner's bucket mid-payment). The
+      // lock is released in the `finally` below. A random (no-key) id cannot collide, so it is locked
+      // later, right after it is generated.
+      let lockedId: string | undefined
+      if (idempotencyKey !== undefined) {
         try {
-          storage.validateBucket(task.idempotencyKey)
+          storage.validateBucket(idempotencyKey)
         } catch {
           return {
             stream: null,
@@ -228,125 +247,144 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
             }
           }
         }
-        const existing = await storage.getBucket(task.idempotencyKey)
-        if (existing) {
-          let existingOwner: string
-          try {
-            existingOwner = getAddress(existing.owner)
-          } catch {
-            existingOwner = existing.owner
+        if (!tryLockBucket(idempotencyKey)) {
+          return {
+            stream: null,
+            status: {
+              httpStatus: 409,
+              error:
+                'A create for this idempotencyKey is already in progress — retry shortly'
+            }
           }
-          if (existingOwner !== ownerNormalized) {
+        }
+        lockedId = idempotencyKey
+      }
+
+      try {
+        if (idempotencyKey !== undefined) {
+          const existing = await storage.getBucket(idempotencyKey)
+          if (existing) {
+            let existingOwner: string
+            try {
+              existingOwner = getAddress(existing.owner)
+            } catch {
+              existingOwner = existing.owner
+            }
+            if (existingOwner !== ownerNormalized) {
+              return {
+                stream: null,
+                status: {
+                  httpStatus: 409,
+                  error: 'idempotencyKey already in use by another bucket'
+                }
+              }
+            }
+            const paidPending = storage.isPaidMode() && existing.expiresAt == null
+            const replay = {
+              bucketId: existing.bucketId,
+              owner: existing.owner,
+              accessList: parseAccessListJson(existing.accessListJson),
+              writeAccessList: parseAccessListJson(existing.writeAccessListJson),
+              label: existing.label,
+              sizeGB: existing.sizeGB ?? null,
+              expiresAt: existing.expiresAt ?? null,
+              ...(paidPending ? { pendingRecovery: true } : {})
+            }
+            return {
+              stream: Readable.from(JSON.stringify(replay)),
+              status: { httpStatus: 200, error: null }
+            }
+          }
+        }
+
+        // Per-owner bucket cap (0 = unlimited): bounds row/inode growth from repeated creates
+        // (notably unpaid buckets in paid mode, only reclaimed after the grace window).
+        const maxBuckets = storage.getMaxBucketsPerOwner()
+        if (maxBuckets > 0) {
+          const owned = await storage.listBuckets(ownerNormalized)
+          if (owned.length >= maxBuckets) {
             return {
               stream: null,
               status: {
-                httpStatus: 409,
-                error: 'idempotencyKey already in use by another bucket'
+                httpStatus: 400,
+                error: `Bucket limit reached: an owner may hold at most ${maxBuckets} bucket(s)`
               }
             }
           }
-          const paidPending = storage.isPaidMode() && existing.expiresAt == null
-          const replay = {
-            bucketId: existing.bucketId,
-            owner: existing.owner,
-            accessList: parseAccessListJson(existing.accessListJson),
-            writeAccessList: parseAccessListJson(existing.writeAccessListJson),
-            label: existing.label,
-            sizeGB: existing.sizeGB ?? null,
-            expiresAt: existing.expiresAt ?? null,
-            ...(paidPending ? { pendingRecovery: true } : {})
-          }
+        }
+
+        // FREE mode: create the bucket with no size / no expiry, exactly as before.
+        if (!storage.isPaidMode()) {
+          const result = await storage.createNewBucket(
+            task.accessLists,
+            ownerNormalized,
+            task.label,
+            writeAccessLists,
+            null,
+            idempotencyKey
+          )
           return {
-            stream: Readable.from(JSON.stringify(replay)),
+            stream: Readable.from(JSON.stringify(result)),
             status: { httpStatus: 200, error: null }
           }
         }
-      }
 
-      // Per-owner bucket cap (0 = unlimited): bounds row/inode growth from repeated creates
-      // (notably unpaid buckets in paid mode, only reclaimed after the grace window).
-      const maxBuckets = storage.getMaxBucketsPerOwner()
-      if (maxBuckets > 0) {
-        const owned = await storage.listBuckets(ownerNormalized)
-        if (owned.length >= maxBuckets) {
+        // PAID mode: a bucket cannot be created without a valid escrow payment. Resolve the chosen
+        // pack, create the bucket as a PENDING row (sizeGB from the pack, expiresAt=null), then settle
+        // the payment atomically. On any payment failure the pending row is rolled back so no unpaid
+        // bucket lingers; a crash between create and claim leaves an `unpaid` row the sweep reclaims.
+        const resolved = resolvePackOrError(
+          storage,
+          task.chainId,
+          task.feeToken,
+          task.packId
+        )
+        if (resolved.response) return resolved.response
+        const { pack } = resolved
+
+        // Access gate: a restricted pack may be bought only by an on-chain access-list member. Enforced
+        // before any row is created or any payment attempted (public packs pass straight through).
+        const packGate = await assertPackAllowedOrError(storage, pack, ownerNormalized)
+        if (packGate) return packGate
+
+        const subsidyResolution = resolveUserSubsidyProviders(
+          task.subsidyProviders,
+          pack.chainId,
+          config
+        )
+        if (!subsidyResolution.valid) {
           return {
             stream: null,
             status: {
               httpStatus: 400,
-              error: `Bucket limit reached: an owner may hold at most ${maxBuckets} bucket(s)`
+              error: subsidyResolution.reason || 'Invalid subsidyProviders'
             }
           }
         }
-      }
+        const subsidyProviders = subsidyResolution.resolved ?? null
 
-      // FREE mode: create the bucket with no size / no expiry, exactly as before.
-      if (!storage.isPaidMode()) {
-        const result = await storage.createNewBucket(
+        const created = await storage.createNewBucket(
           task.accessLists,
           ownerNormalized,
           task.label,
           writeAccessLists,
-          null,
-          task.idempotencyKey
+          pack.sizeGB,
+          idempotencyKey
         )
-        return {
-          stream: Readable.from(JSON.stringify(result)),
-          status: { httpStatus: 200, error: null }
-        }
-      }
-
-      // PAID mode: a bucket cannot be created without a valid escrow payment. Resolve the chosen
-      // pack, create the bucket as a PENDING row (sizeGB from the pack, expiresAt=null), then settle
-      // the payment atomically. On any payment failure the pending row is rolled back so no unpaid
-      // bucket lingers; a crash between create and claim leaves an `unpaid` row the sweep reclaims.
-      const resolved = resolvePackOrError(
-        storage,
-        task.chainId,
-        task.feeToken,
-        task.packId
-      )
-      if (resolved.response) return resolved.response
-      const { pack } = resolved
-
-      // Access gate: a restricted pack may be bought only by an on-chain access-list member. Enforced
-      // before any row is created or any payment attempted (public packs pass straight through).
-      const packGate = await assertPackAllowedOrError(storage, pack, ownerNormalized)
-      if (packGate) return packGate
-
-      const subsidyResolution = resolveUserSubsidyProviders(
-        task.subsidyProviders,
-        pack.chainId,
-        config
-      )
-      if (!subsidyResolution.valid) {
-        return {
-          stream: null,
-          status: {
-            httpStatus: 400,
-            error: subsidyResolution.reason || 'Invalid subsidyProviders'
+        const { bucketId } = created
+        // A caller-supplied id is already reserved above (lockedId === bucketId). A random id is locked
+        // now; a collision on a freshly-generated random id is practically impossible, so roll it back if
+        // it ever happens rather than proceed on a bucket another request owns.
+        if (lockedId === undefined) {
+          if (!tryLockBucket(bucketId)) {
+            await storage.deleteBucket(bucketId).catch(() => {})
+            return {
+              stream: null,
+              status: { httpStatus: 409, error: 'Bucket creation collided — retry' }
+            }
           }
+          lockedId = bucketId
         }
-      }
-      const subsidyProviders = subsidyResolution.resolved ?? null
-
-      const created = await storage.createNewBucket(
-        task.accessLists,
-        ownerNormalized,
-        task.label,
-        writeAccessLists,
-        pack.sizeGB,
-        task.idempotencyKey
-      )
-      const { bucketId } = created
-      if (!tryLockBucket(bucketId)) {
-        // Extremely unlikely for a freshly-created id; be safe and roll back.
-        await storage.deleteBucket(bucketId).catch(() => {})
-        return {
-          stream: null,
-          status: { httpStatus: 409, error: 'Bucket creation collided — retry' }
-        }
-      }
-      try {
         const bucketRow = await storage.getBucket(bucketId)
         if (!bucketRow) {
           return {
@@ -417,7 +455,9 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
           status: { httpStatus: 200, error: null }
         }
       } finally {
-        unlockBucket(bucketId)
+        // Release whichever id we reserved: the caller-supplied id (locked up front) or the
+        // generated random id (locked after create). No-op in free mode with no idempotencyKey.
+        if (lockedId !== undefined) unlockBucket(lockedId)
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)

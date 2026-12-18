@@ -246,14 +246,17 @@ async function stateTables(
           b.sizeGB ?? null
         )
         await target.buckets.updateBucketLabel(bucketId, owner, label)
-        // Preserve paid-bucket billing (expiresAt/paymentJson): upsert's ON CONFLICT only rewrites
-        // the access lists, so the validity ledger must be re-applied explicitly.
+        // Preserve paid-bucket billing (expiresAt/paymentJson/sizeGB): upsert's ON CONFLICT only
+        // rewrites the access lists, so the validity ledger AND the size must be re-applied
+        // explicitly. Pass sizeGB too, so a re-run over a destination row left by a prior partial
+        // migration (where the owner since upgraded the pack) copies the current size, not a stale one.
         if (b.expiresAt != null || b.paymentJson != null) {
           await target.buckets.updateBucketBilling(
             bucketId,
             owner,
             b.expiresAt ?? null,
-            b.paymentJson ?? null
+            b.paymentJson ?? null,
+            b.sizeGB ?? null
           )
         }
       },

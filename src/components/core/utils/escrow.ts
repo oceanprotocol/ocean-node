@@ -119,8 +119,12 @@ export class Escrow {
 
   async getPaymentAmountInWei(cost: number, chain: number, token: string) {
     const decimals = await this.getDecimals(chain, token)
-    const roundedCost = Number(cost.toFixed(decimals)).toString()
-    return parseUnits(roundedCost, decimals).toString()
+    // Feed parseUnits the fixed-point string directly. Do NOT round-trip through
+    // `Number(...).toString()`: for a small cost (e.g. 0.0000001) that yields exponential notation
+    // ("1e-7"), which parseUnits rejects ("invalid FixedNumber string value") — so a perfectly valid
+    // sub-1e-6 price would throw here. toFixed(decimals) is always a plain decimal string with at
+    // most `decimals` fraction digits, which parseUnits accepts.
+    return parseUnits(cost.toFixed(decimals), decimals).toString()
   }
 
   // Human-readable payment amount in the token's own units (the value that actually gets locked,
@@ -129,7 +133,9 @@ export class Escrow {
   // leak out. Returns '0' when the cost rounds below the token's smallest unit.
   async getPaymentAmount(cost: number, chain: number, token: string): Promise<string> {
     const decimals = await this.getDecimals(chain, token)
-    return Number(cost.toFixed(decimals)).toString()
+    // Format from the SAME base-unit amount the charge locks, so the quote can never disagree with
+    // what getPaymentAmountInWei/createLock actually charge (and never emits exponential notation).
+    return formatUnits(parseUnits(cost.toFixed(decimals), decimals), decimals)
   }
 
   async getNumberFromWei(wei: string, chain: number, token: string) {
