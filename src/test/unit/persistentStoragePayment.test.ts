@@ -11,7 +11,10 @@ import { PersistentStorageLocalFS } from '../../components/persistentStorage/Per
 import {
   PersistentStorageInitializePaymentHandler,
   PersistentStoragePayBucketHandler,
-  PersistentStorageListPacksHandler
+  PersistentStorageListPacksHandler,
+  reserveFreshBucketId,
+  tryLockBucket,
+  unlockBucket
 } from '../../components/core/handler/persistentStoragePayment.js'
 import { PersistentStorageCreateBucketHandler } from '../../components/core/handler/persistentStorage.js'
 import { sweepExpiredBuckets } from '../../utils/cronjobs/scheduleCronJobs.js'
@@ -550,6 +553,129 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
     expect(ledger).to.have.length(2)
     // Exactly one new 30-day period on top of the legacy expiry — legacy not double-counted.
     expect(row!.expiresAt).to.be.closeTo(future + PERIOD_MS, 2000)
+  })
+
+  it('recovers a claimed-but-uncredited payment via /pay even after the pack is removed (D2)', async () => {
+    // Pricing pruned down to a single 'small' pack: the 'medium' pack the customer originally bought
+    // no longer resolves. /pay for that removed packId must still recover the already-claimed payment
+    // (terms read from the ledger record), charging nothing — not fail at pack validation.
+    const prunedPricing: PersistentStoragePricing = {
+      ...PRICING,
+      packs: {
+        '8996': [
+          {
+            feeToken: TOKEN,
+            packs: [{ id: 'small', sizeGB: 1, durationDays: 30, price: 1 }]
+          }
+        ]
+      }
+    }
+    const { node, storage, escrow, bucketId } = await setup({ pricing: prunedPricing })
+    const claimed = {
+      chainId: 8996,
+      token: TOKEN,
+      lockTx: '0xlk',
+      claimTx: '0xcl',
+      cancelTx: '',
+      cost: 10,
+      packId: 'medium',
+      durationDays: 30,
+      sizeGB: 10,
+      paidAt: Date.now(),
+      credited: false
+    }
+    await storage.dbUpdateBucketBilling(bucketId, owner, null, JSON.stringify([claimed]))
+
+    const before = Date.now()
+    // payTask targets packId 'medium', which is no longer offered.
+    const res = await bind(new PersistentStoragePayBucketHandler(node)).handle(
+      payTask(bucketId)
+    )
+    expect(res.status.httpStatus).to.equal(200)
+    expect(escrow.createLock.called).to.equal(false)
+    expect(escrow.claimLock.called).to.equal(false)
+    const body = await readJson(res)
+    expect(body.recovered).to.equal(true)
+    const row = await storage.getBucket(bucketId)
+    expect(row?.expiresAt).to.be.greaterThanOrEqual(before + PERIOD_MS)
+    const ledger = JSON.parse(row!.paymentJson!)
+    expect(ledger[0].credited).to.equal(true)
+  })
+
+  it('lock confirmation times out and refund fails => lock recorded in ledger, 402 (D3)', async () => {
+    // A submitted lock whose confirmation times out AND whose refund cannot be confirmed must leave a
+    // durable ledger record (lockTx, no claim, no cancel) so the lock is recoverable — not vanish with
+    // a misleading "lock cancelled".
+    const { node, storage, escrow, bucketId } = await setup()
+    escrow.waitForTransaction.rejects(new Error('confirmation timeout'))
+    escrow.cancelExpiredLock.rejects(new Error('rpc unavailable'))
+    const res = await bind(new PersistentStoragePayBucketHandler(node)).handle(
+      payTask(bucketId)
+    )
+    expect(res.status.httpStatus).to.equal(402)
+    expect(escrow.claimLock.called).to.equal(false)
+    const row = await storage.getBucket(bucketId)
+    expect(row?.expiresAt ?? null).to.equal(null)
+    const ledger = JSON.parse(row!.paymentJson!)
+    expect(ledger).to.have.length(1)
+    expect(ledger[0].lockTx).to.equal('0xlock')
+    expect(ledger[0].claimTx).to.equal('')
+    expect(ledger[0].cancelTx).to.equal('')
+  })
+
+  it('lock confirmation times out but refund IS confirmed => cancelled, nothing recorded (D3)', async () => {
+    // When the refund is positively confirmed, it is safe to report "cancelled" and persist nothing —
+    // no stranded lock remains. (cancelExpiredLock resolves '0xcancel' by default.)
+    const { node, storage, escrow, bucketId } = await setup()
+    escrow.waitForTransaction.rejects(new Error('confirmation timeout'))
+    const res = await bind(new PersistentStoragePayBucketHandler(node)).handle(
+      payTask(bucketId)
+    )
+    expect(res.status.httpStatus).to.equal(402)
+    expect(escrow.claimLock.called).to.equal(false)
+    expect(escrow.cancelExpiredLock.calledOnce).to.equal(true)
+    const row = await storage.getBucket(bucketId)
+    expect(row?.expiresAt ?? null).to.equal(null)
+    expect(row?.paymentJson ?? null).to.equal(null)
+  })
+
+  it('reserveFreshBucketId retries past a registered id and never reuses or touches it (D1)', async () => {
+    // A node-generated bucket id is reserved (generated + locked + absence-checked) BEFORE any backend
+    // creation, so a (practically impossible) UUID collision retries with a fresh id and never reaches
+    // the ACL-overwriting upsert or a delete. Backend/mode-agnostic, so this covers free + paid alike.
+    const { storage } = await setup({ createBucket: false })
+    const seen: string[] = []
+    const realGet = storage.getBucket.bind(storage)
+    sinon.stub(storage, 'getBucket').callsFake((id: string) => {
+      seen.push(id)
+      // First candidate reports as already-registered to force exactly one retry.
+      if (seen.length === 1) {
+        return Promise.resolve({
+          bucketId: id,
+          owner,
+          accessListJson: '[]',
+          writeAccessListJson: '[]',
+          createdAt: 0,
+          label: null,
+          maxSizeBytes: null,
+          projectId: null,
+          realBucketName: null,
+          sizeGB: 10,
+          expiresAt: null,
+          paymentJson: null
+        } as BucketRow)
+      }
+      return realGet(id)
+    })
+
+    const reserved = await reserveFreshBucketId(storage)
+    expect(reserved).to.be.a('string')
+    expect(seen.length).to.be.greaterThan(1) // retried past the collision
+    expect(reserved).to.not.equal(seen[0]) // did not reuse the colliding id
+    // The colliding id was released (not left locked) and was never deleted/overwritten.
+    expect(tryLockBucket(seen[0])).to.equal(true)
+    unlockBucket(seen[0])
+    unlockBucket(reserved!) // release the reservation so it does not leak into other tests
   })
 
   it('priced pack whose amount rounds to 0 wei => 400, no claim, no validity (S1)', async () => {

@@ -32,7 +32,8 @@ import {
   assertPackAllowedOrError,
   settlePackPayment,
   tryLockBucket,
-  unlockBucket
+  unlockBucket,
+  reserveFreshBucketId
 } from './persistentStoragePayment.js'
 import { resolveUserSubsidyProviders } from '../utils/subsidyProviders.js'
 
@@ -232,8 +233,9 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
       // createNewBucket — so two concurrent creates with the SAME id serialize: the second blocks
       // (409) instead of both passing the absence check and racing createNewBucket (which could create
       // a duplicate row, overwrite the winner's ACLs, or delete the winner's bucket mid-payment). The
-      // lock is released in the `finally` below. A random (no-key) id cannot collide, so it is locked
-      // later, right after it is generated.
+      // lock is released in the `finally` below. A node-generated (no-key) id is reserved the same way
+      // just below — generated, locked and absence-checked BEFORE createNewBucket — so a collision can
+      // never overwrite or delete an existing bucket either.
       let lockedId: string | undefined
       if (idempotencyKey !== undefined) {
         try {
@@ -313,6 +315,25 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
           }
         }
 
+        // Pick the id to create under. A caller-supplied idempotencyKey was validated + locked up
+        // front. For a node-generated id, reserve it NOW (generate + lock + absence-check) BEFORE any
+        // backend creation, so a UUID collision can never reach the ACL-overwriting registry upsert or
+        // the delete-on-collision branch. lockedId is then always set and released in the `finally`.
+        let bucketIdToCreate = idempotencyKey
+        if (idempotencyKey === undefined) {
+          bucketIdToCreate = await reserveFreshBucketId(storage)
+          if (bucketIdToCreate === undefined) {
+            return {
+              stream: null,
+              status: {
+                httpStatus: 409,
+                error: 'Could not reserve a new bucket id — retry'
+              }
+            }
+          }
+          lockedId = bucketIdToCreate
+        }
+
         // FREE mode: create the bucket with no size / no expiry, exactly as before.
         if (!storage.isPaidMode()) {
           const result = await storage.createNewBucket(
@@ -321,7 +342,7 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
             task.label,
             writeAccessLists,
             null,
-            idempotencyKey
+            bucketIdToCreate
           )
           return {
             stream: Readable.from(JSON.stringify(result)),
@@ -369,22 +390,11 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
           task.label,
           writeAccessLists,
           pack.sizeGB,
-          idempotencyKey
+          bucketIdToCreate
         )
+        // bucketIdToCreate was reserved + locked before this create (caller-supplied or node-generated),
+        // so lockedId === bucketId already — no post-create lock/collision handling is needed here.
         const { bucketId } = created
-        // A caller-supplied id is already reserved above (lockedId === bucketId). A random id is locked
-        // now; a collision on a freshly-generated random id is practically impossible, so roll it back if
-        // it ever happens rather than proceed on a bucket another request owns.
-        if (lockedId === undefined) {
-          if (!tryLockBucket(bucketId)) {
-            await storage.deleteBucket(bucketId).catch(() => {})
-            return {
-              stream: null,
-              status: { httpStatus: 409, error: 'Bucket creation collided — retry' }
-            }
-          }
-          lockedId = bucketId
-        }
         const bucketRow = await storage.getBucket(bucketId)
         if (!bucketRow) {
           return {

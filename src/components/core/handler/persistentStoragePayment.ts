@@ -1,4 +1,5 @@
 import { Readable } from 'stream'
+import { randomUUID } from 'crypto'
 import { getAddress } from 'ethers'
 
 import type {
@@ -218,6 +219,34 @@ export function unlockBucket(bucketId: string): void {
   bucketLocks.delete(bucketId)
 }
 
+/**
+ * Reserve a fresh, previously-unused bucket id BEFORE any backend creation. Generating the id here
+ * (instead of inside createNewBucket) lets us take its per-bucket lock AND confirm it is not already
+ * registered before a single byte is written — so a (practically impossible) UUID collision can never
+ * reach the ACL-updating registry upsert that would overwrite an existing bucket's access lists, nor
+ * the collision branch that would delete it. On the rare in-flight/registered clash it retries with a
+ * new id and never touches the existing bucket. Returns the locked id (the caller releases it via
+ * unlockBucket), or undefined if no free id was found in a few tries. Both backends (localfs + S3)
+ * accept a caller-provided id, so createNewBucket uses it verbatim.
+ */
+export async function reserveFreshBucketId(
+  storage: PersistentStorageFactory
+): Promise<string | undefined> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const candidate = randomUUID()
+    if (!tryLockBucket(candidate)) continue // an in-flight create already holds this id
+    // getBucket swallows backend errors as null; a false "absent" here cannot overwrite data,
+    // because createNewBucket's registry write is an insert for a genuinely new id and the realBucket
+    // backend refuses to re-create an existing bucket.
+    if (await storage.getBucket(candidate)) {
+      unlockBucket(candidate) // already registered — release and try another id
+      continue
+    }
+    return candidate
+  }
+  return undefined
+}
+
 /** Persist a bucket's billing (expiresAt + ledger, optionally a new size), retrying transient failures. */
 async function persistBilling(
   storage: PersistentStorageFactory,
@@ -243,6 +272,89 @@ async function persistBilling(
     }
   }
   return false
+}
+
+/**
+ * Credit any CLAIMED-but-not-CREDITED payments on a bucket — funds already moved on a prior attempt,
+ * only the validity bump failed to persist. Idempotent and charges nothing, so it needs neither a
+ * valid pack nor an access-list check: the granted terms (size + duration) are read from each ledger
+ * record, NOT from config. That is why recovery still works after the operator removes the pack, and
+ * why the pay handler runs it BEFORE resolving/validating a pack for a new purchase — otherwise a
+ * removed pack would strand an owner's already-paid-but-uncredited payment. The caller MUST hold the
+ * per-bucket lock. Returns a settle-style result when a recovery was applied/attempted (`committed`
+ * set when funds already moved), or null when there is nothing to recover.
+ */
+export async function recoverClaimedUncredited(
+  storage: PersistentStorageFactory,
+  bucket: BucketRow
+): Promise<{
+  response?: P2PCommandResponse
+  newExpiresAt?: number
+  claimTx?: string
+  recovered?: boolean
+  committed?: boolean
+  packId?: string
+  sizeGB?: number | null
+  chainId?: number
+  token?: string
+} | null> {
+  const { bucketId } = bucket
+  const payments = parsePayments(bucket.paymentJson)
+  const claimedUncredited = payments.filter(
+    (p) => p.claimTx && !p.cancelTx && p.credited === false
+  )
+  if (claimedUncredited.length === 0) return null
+  const now = Date.now()
+  let newExpiresAt = bucket.expiresAt && bucket.expiresAt > now ? bucket.expiresAt : now
+  let upgradeSize: number | null | undefined
+  for (const rec of claimedUncredited) {
+    newExpiresAt += (rec.durationDays || 0) * DAY_MS
+    rec.credited = true
+    // Apply the size the customer PAID for, read from the record itself so a later pack edit
+    // (pack removed, or its id reused for a different size) cannot change what recovery grants.
+    // Fall back to re-resolving the pack only for a legacy record with no recorded `sizeGB`.
+    let recSize = rec.sizeGB
+    if (recSize === undefined) {
+      const recPack = storage.resolvePack(rec.chainId, rec.token, rec.packId)
+      recSize = recPack ? recPack.sizeGB : undefined
+    }
+    if (recSize !== undefined && recSize > (bucket.sizeGB ?? 0)) upgradeSize = recSize
+  }
+  // Cap the recovered validity too.
+  const maxAt = now + storage.maxValidityMs()
+  if (newExpiresAt > maxAt) newExpiresAt = maxAt
+  if (upgradeSize) await applyUpgradeQuota(storage, bucketId, upgradeSize * BYTES_PER_GB)
+  const applied = await persistBilling(
+    storage,
+    bucket,
+    newExpiresAt,
+    payments,
+    upgradeSize
+  )
+  if (!applied) {
+    // Funds already moved on the ORIGINAL attempt; the claimed record is still on the row, so a
+    // later retry can credit it. committed:true keeps a pay-at-create caller from deleting the row.
+    return {
+      committed: true,
+      response: err(
+        500,
+        'A previous payment for this bucket is paid but its validity could not be applied — retry shortly or contact the node operator'
+      )
+    }
+  }
+  CORE_LOGGER.info(
+    `Bucket ${bucketId}: applied ${claimedUncredited.length} previously-claimed payment(s) on retry`
+  )
+  const last = claimedUncredited[claimedUncredited.length - 1]
+  return {
+    newExpiresAt,
+    claimTx: last.claimTx,
+    recovered: true,
+    packId: last.packId,
+    sizeGB: upgradeSize !== undefined ? upgradeSize : (bucket.sizeGB ?? null),
+    chainId: last.chainId,
+    token: last.token
+  }
 }
 
 /**
@@ -282,58 +394,8 @@ export async function settlePackPayment(
   // ── Recovery BEFORE charging again, so a crash in a prior attempt is never a double-charge. ──
   // A CLAIMED-but-not-CREDITED record means funds moved but the validity bump did not persist:
   // complete it idempotently and return — do NOT create a new lock or charge again.
-  const claimedUncredited = payments.filter(
-    (p) => p.claimTx && !p.cancelTx && p.credited === false
-  )
-  if (claimedUncredited.length > 0) {
-    const now = Date.now()
-    let newExpiresAt = bucket.expiresAt && bucket.expiresAt > now ? bucket.expiresAt : now
-    let upgradeSize: number | null | undefined
-    for (const rec of claimedUncredited) {
-      newExpiresAt += (rec.durationDays || 0) * DAY_MS
-      rec.credited = true
-      // Apply the size the customer PAID for, read from the record itself so a later pack edit
-      // (pack removed, or its id reused for a different size) cannot change what recovery grants.
-      // Fall back to re-resolving the pack only for a legacy record with no recorded `sizeGB`.
-      let recSize = rec.sizeGB
-      if (recSize === undefined) {
-        const recPack = storage.resolvePack(rec.chainId, rec.token, rec.packId)
-        recSize = recPack ? recPack.sizeGB : undefined
-      }
-      if (recSize !== undefined && recSize > (bucket.sizeGB ?? 0)) upgradeSize = recSize
-    }
-    // Cap the recovered validity too.
-    const maxAt = now + storage.maxValidityMs()
-    if (newExpiresAt > maxAt) newExpiresAt = maxAt
-    if (upgradeSize)
-      await applyUpgradeQuota(storage, bucketId, upgradeSize * BYTES_PER_GB)
-    const applied = await persistBilling(
-      storage,
-      bucket,
-      newExpiresAt,
-      payments,
-      upgradeSize
-    )
-    if (!applied) {
-      // Funds already moved on the ORIGINAL attempt; the claimed record is still on the row, so a
-      // later retry can credit it. committed:true keeps a pay-at-create caller from deleting the row.
-      return {
-        committed: true,
-        response: err(
-          500,
-          'A previous payment for this bucket is paid but its validity could not be applied — retry shortly or contact the node operator'
-        )
-      }
-    }
-    CORE_LOGGER.info(
-      `Bucket ${bucketId}: applied ${claimedUncredited.length} previously-claimed payment(s) on retry`
-    )
-    return {
-      newExpiresAt,
-      claimTx: claimedUncredited[claimedUncredited.length - 1].claimTx,
-      recovered: true
-    }
-  }
+  const recoveredResult = await recoverClaimedUncredited(storage, bucket)
+  if (recoveredResult) return recoveredResult
 
   // A prior intent with a lock but no claim and no cancel: refund it so a stranded lock can't block
   // this bucket's payments forever, THEN charge fresh below.
@@ -485,24 +547,10 @@ export async function settlePackPayment(
     }
   }
 
-  // Wait for the lock to be mined before claiming (same-signer back-to-back txs).
-  try {
-    await escrow.waitForTransaction(pack.chainId, lockTx)
-  } catch (e: any) {
-    CORE_LOGGER.error(
-      `Bucket ${bucketId} lock ${lockTx} not confirmed on chain ${pack.chainId}: ${e.message}`
-    )
-    await escrow
-      .cancelExpiredLock(pack.chainId, bucketId, pack.feeToken, payer)
-      .catch((err2: any) =>
-        CORE_LOGGER.error(
-          `Bucket ${bucketId}: cancelExpiredLock failed for lock ${lockTx}: ${err2.message}`
-        )
-      )
-    return { response: err(402, 'Escrow lock not confirmed — lock cancelled') }
-  }
-
-  // Persist the payment INTENT (lockTx, claim pending) BEFORE claiming.
+  // Build the payment intent (lockTx recorded, claim pending) up front so the confirmation-timeout
+  // path below can persist it too: a submitted lock must leave a durable ledger record even when we
+  // never reach the normal pre-claim persist, otherwise a lock that mines after the timeout is
+  // stranded with no reference (and a pay-at-create caller would delete the only record of it).
   const intent: BucketPaymentRecord = {
     chainId: pack.chainId,
     token: pack.feeToken,
@@ -517,6 +565,46 @@ export async function settlePackPayment(
     credited: false,
     ...(subsidyProviders && subsidyProviders.length ? { subsidyProviders } : {})
   }
+
+  // Wait for the lock to be mined before claiming (same-signer back-to-back txs).
+  try {
+    await escrow.waitForTransaction(pack.chainId, lockTx)
+  } catch (e: any) {
+    CORE_LOGGER.error(
+      `Bucket ${bucketId} lock ${lockTx} not confirmed on chain ${pack.chainId}: ${e.message}`
+    )
+    // Try to refund the (possibly still-pending) lock. Only report "cancelled" — and let the caller
+    // roll back the bucket — when the refund is POSITIVELY confirmed. A zero-payment sentinel needs no
+    // on-chain refund. A null/throwing cancel means the lock is NOT known to be refunded.
+    const cancelTx = isZeroPaymentTx(lockTx)
+      ? ZERO_PAYMENT_TX
+      : await escrow
+          .cancelExpiredLock(pack.chainId, bucketId, pack.feeToken, payer)
+          .catch((err2: any): string | null => {
+            CORE_LOGGER.error(
+              `Bucket ${bucketId}: cancelExpiredLock failed for lock ${lockTx}: ${err2.message}`
+            )
+            return null
+          })
+    if (cancelTx) {
+      return { response: err(402, 'Escrow lock not confirmed — lock cancelled') }
+    }
+    // Cancellation NOT confirmed: the lock may still settle on-chain. Persist the intent (lockTx
+    // recorded, no claim, no cancel) so there is a durable record for the unresolved-lock recovery
+    // path / an operator to resolve, and report an UNRESOLVED state. committed:true so a pay-at-create
+    // caller keeps the bucket row rather than deleting the only reference to the lock.
+    payments.push(intent)
+    await persistBilling(storage, bucket, bucket.expiresAt ?? null, payments)
+    return {
+      committed: true,
+      response: err(
+        402,
+        'Escrow lock not confirmed and could not be refunded — the lock may still settle; retry shortly or contact the node operator'
+      )
+    }
+  }
+
+  // Persist the payment INTENT (lockTx, claim pending) BEFORE claiming.
   payments.push(intent)
   const intentPersisted = await persistBilling(
     storage,
@@ -816,18 +904,9 @@ export class PersistentStoragePayBucketHandler extends CommandHandler {
       return err(500, e instanceof Error ? e.message : String(e))
     }
 
-    const resolved = resolvePackOrError(storage, task.chainId, task.feeToken, task.packId)
-    if (resolved.response) return resolved.response
-    const { pack } = resolved
-
-    // Access gate: only a member may renew/upgrade with a restricted pack (owner-check is separate).
-    const payGate = await assertPackAllowedOrError(
-      storage,
-      pack,
-      isAuthRequestValid.consumerAddress
-    )
-    if (payGate) return payGate
-
+    // Load + owner-check the bucket FIRST — this is pack-independent. The pack is resolved/validated
+    // only below, for a NEW purchase, so an owner can still recover an already-paid-but-uncredited
+    // payment even after the operator removed the pack they originally bought.
     let loaded: LoadBucketResult
     try {
       loaded = await loadOwnedBucket(
@@ -842,24 +921,8 @@ export class PersistentStoragePayBucketHandler extends CommandHandler {
       return err(500, message)
     }
     if (loaded.response) return loaded.response
-    if (pack.sizeGB < (loaded.bucket.sizeGB ?? 0)) {
-      return err(
-        400,
-        `Downgrade not allowed: pack size ${pack.sizeGB} GB is smaller than the bucket's ${loaded.bucket.sizeGB} GB`
-      )
-    }
 
     const { bucketId } = task
-    const subsidyResolution = resolveUserSubsidyProviders(
-      task.subsidyProviders,
-      pack.chainId,
-      this.getOceanNode().getConfig()
-    )
-    if (!subsidyResolution.valid) {
-      return err(400, subsidyResolution.reason || 'Invalid subsidyProviders')
-    }
-    const subsidyProviders = subsidyResolution.resolved ?? null
-
     if (!tryLockBucket(bucketId)) {
       return err(409, 'A payment for this bucket is already in progress — retry shortly')
     }
@@ -867,6 +930,65 @@ export class PersistentStoragePayBucketHandler extends CommandHandler {
       // Re-read inside the guard so we act on the freshest validity/size.
       const bucket = await storage.getBucket(bucketId)
       if (!bucket) return err(404, `Bucket not found: ${bucketId}`)
+
+      // RECOVERY FIRST: credit any already-claimed-but-uncredited payment. Needs no valid pack and no
+      // access-list check — the granted terms come from the ledger record — so this path survives the
+      // operator removing the pack. Only when there is nothing to recover do we validate a new pack.
+      const recovered = await recoverClaimedUncredited(storage, bucket)
+      if (recovered) {
+        if (recovered.response) return recovered.response
+        return {
+          stream: Readable.from(
+            JSON.stringify({
+              bucketId,
+              packId: recovered.packId,
+              sizeGB: recovered.sizeGB ?? null,
+              expiresAt: recovered.newExpiresAt,
+              chainId: recovered.chainId,
+              token: recovered.token,
+              claimTx: recovered.claimTx,
+              recovered: true
+            })
+          ),
+          status: { httpStatus: 200, error: null }
+        }
+      }
+
+      // NEW purchase: resolve + validate the chosen pack now (inside the lock).
+      const resolved = resolvePackOrError(
+        storage,
+        task.chainId,
+        task.feeToken,
+        task.packId
+      )
+      if (resolved.response) return resolved.response
+      const { pack } = resolved
+
+      // Access gate: only a member may renew/upgrade with a restricted pack (owner-check is separate).
+      const payGate = await assertPackAllowedOrError(
+        storage,
+        pack,
+        isAuthRequestValid.consumerAddress
+      )
+      if (payGate) return payGate
+
+      if (pack.sizeGB < (bucket.sizeGB ?? 0)) {
+        return err(
+          400,
+          `Downgrade not allowed: pack size ${pack.sizeGB} GB is smaller than the bucket's ${bucket.sizeGB} GB`
+        )
+      }
+
+      const subsidyResolution = resolveUserSubsidyProviders(
+        task.subsidyProviders,
+        pack.chainId,
+        this.getOceanNode().getConfig()
+      )
+      if (!subsidyResolution.valid) {
+        return err(400, subsidyResolution.reason || 'Invalid subsidyProviders')
+      }
+      const subsidyProviders = subsidyResolution.resolved ?? null
+
       const settled = await settlePackPayment(
         this.getOceanNode(),
         storage,
