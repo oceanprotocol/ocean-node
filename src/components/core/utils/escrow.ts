@@ -86,6 +86,26 @@ export class Escrow {
   }
 
   /**
+   * Wait for a tx and return whether it CONFIRMED SUCCESSFULLY (receipt.status === 1). ethers v6
+   * resolves waitForTransaction even when the tx REVERTED (status 0) and returns null on timeout, so
+   * a caller that needs proof of success — e.g. confirming an escrow cancel before trusting the refund
+   * and rolling a bucket back — must inspect the receipt. That check lives here in the shared layer.
+   * A zero-payment sentinel has nothing on-chain, so it counts as confirmed.
+   */
+  async confirmTransaction(
+    chain: number,
+    txHash: string,
+    confirmations: number = 1,
+    timeoutMs: number = 60000
+  ): Promise<boolean> {
+    if (isZeroPaymentTx(txHash)) return true
+    const blockchain = this.getBlockchain(chain)
+    const provider = await blockchain.getProvider()
+    const receipt = await provider.waitForTransaction(txHash, confirmations, timeoutMs)
+    return receipt != null && receipt.status === 1
+  }
+
+  /**
    * Get a Blockchain instance for the given chainId from BlockchainRegistry.
    *
    * @param chainId - The chain ID to get a Blockchain instance for

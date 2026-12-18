@@ -166,6 +166,7 @@ const PERIOD_MS = 30 * 24 * 60 * 60 * 1000
 type FakeEscrow = {
   createLock: sinon.SinonStub
   waitForTransaction: sinon.SinonStub
+  confirmTransaction: sinon.SinonStub
   claimLock: sinon.SinonStub
   cancelExpiredLock: sinon.SinonStub
   getMinLockTime: (d: number) => number
@@ -178,6 +179,9 @@ function makeEscrow(): FakeEscrow {
   return {
     createLock: sinon.stub().resolves('0xlock'),
     waitForTransaction: sinon.stub().resolves(),
+    // Receipt-confirming wait: true = mined with status 1. Defaults to confirmed; tests set it false
+    // to simulate a reverted (status 0) / pending / dropped cancellation receipt.
+    confirmTransaction: sinon.stub().resolves(true),
     claimLock: sinon.stub().resolves('0xclaim'),
     cancelExpiredLock: sinon.stub().resolves('0xcancel'),
     getMinLockTime: (d: number) => d + 60,
@@ -637,23 +641,22 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
     expect(res.status.httpStatus).to.equal(402)
     expect(escrow.claimLock.called).to.equal(false)
     expect(escrow.cancelExpiredLock.calledOnce).to.equal(true)
-    // The cancel receipt ('0xcancel') was awaited and confirmed before trusting the refund.
-    expect(escrow.waitForTransaction.calledWith(8996, '0xcancel')).to.equal(true)
+    // The cancel receipt ('0xcancel') status was checked (confirmTransaction) before trusting the refund.
+    expect(escrow.confirmTransaction.calledWith(8996, '0xcancel')).to.equal(true)
     const row = await storage.getBucket(bucketId)
     expect(row?.expiresAt ?? null).to.equal(null)
     expect(row?.paymentJson ?? null).to.equal(null)
   })
 
-  it('lock confirmation times out, cancel SUBMITTED but its receipt reverts => lock recorded, 402 (D3)', async () => {
-    // cancelExpiredLock returns a hash without awaiting its receipt. A returned hash is NOT proof of
-    // refund: if the cancel tx reverts/stays pending, the lock may still settle, so we must retain it.
+  it('lock confirmation times out, cancel receipt REVERTS (status 0) => lock recorded, 402 (D3)', async () => {
+    // cancelExpiredLock returns a hash without awaiting its receipt, and ethers v6 resolves even on a
+    // reverted (status 0) receipt. A hash is NOT proof of refund: confirmTransaction returns false for a
+    // status-0 receipt, so the lock may still settle and MUST be retained in the ledger.
     const { node, storage, escrow, bucketId } = await setup()
     escrow.waitForTransaction
       .withArgs(8996, '0xlock')
       .rejects(new Error('confirmation timeout'))
-    escrow.waitForTransaction
-      .withArgs(8996, '0xcancel')
-      .rejects(new Error('cancel reverted'))
+    escrow.confirmTransaction.withArgs(8996, '0xcancel').resolves(false) // receipt.status === 0
     const res = await bind(new PersistentStoragePayBucketHandler(node)).handle(
       payTask(bucketId)
     )
@@ -664,7 +667,7 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
     const ledger = JSON.parse(row!.paymentJson!)
     expect(ledger).to.have.length(1)
     expect(ledger[0].lockTx).to.equal('0xlock')
-    expect(ledger[0].cancelTx).to.equal('') // NOT recorded as cancelled — it was not confirmed
+    expect(ledger[0].cancelTx).to.equal('') // NOT recorded as cancelled — the receipt reverted
   })
 
   it('lock confirmation times out, cancel unconfirmed AND the ledger write fails => 402, no silent loss (D3)', async () => {
@@ -674,14 +677,39 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
     escrow.waitForTransaction
       .withArgs(8996, '0xlock')
       .rejects(new Error('confirmation timeout'))
-    escrow.cancelExpiredLock.rejects(new Error('rpc unavailable'))
+    escrow.cancelExpiredLock.rejects(new Error('rpc unavailable')) // cancel never confirms
     sinon.stub(storage, 'dbUpdateBucketBilling').resolves(false) // every ledger write fails
     const res = await bind(new PersistentStoragePayBucketHandler(node)).handle(
       payTask(bucketId)
     )
     expect(res.status.httpStatus).to.equal(402)
     expect(escrow.claimLock.called).to.equal(false)
-    // Validity was never bumped — the bucket did not become paid off an unconfirmed lock.
+    // Validity was never bumped — a retry/sweep sees an unpaid bucket (expiresAt null), not a paid one.
+    const row = await storage.getBucket(bucketId)
+    expect(row?.expiresAt ?? null).to.equal(null)
+  })
+
+  it('ledger write fails but the LAST-RESORT cancel confirms => clean 402, bucket not left paid (D3)', async () => {
+    // When the unresolved record cannot be persisted, the durable guard is to CONFIRM-cancel the lock
+    // on-chain. If that finally confirms, report a clean (non-committed) cancel — nothing stranded.
+    const { node, storage, escrow, bucketId } = await setup()
+    escrow.waitForTransaction
+      .withArgs(8996, '0xlock')
+      .rejects(new Error('confirmation timeout'))
+    // First cancel attempt's receipt reverts (unconfirmed); the last-resort attempt confirms.
+    escrow.confirmTransaction
+      .withArgs(8996, '0xcancel')
+      .onFirstCall()
+      .resolves(false)
+      .onSecondCall()
+      .resolves(true)
+    sinon.stub(storage, 'dbUpdateBucketBilling').resolves(false) // ledger write fails
+    const res = await bind(new PersistentStoragePayBucketHandler(node)).handle(
+      payTask(bucketId)
+    )
+    expect(res.status.httpStatus).to.equal(402)
+    expect(escrow.claimLock.called).to.equal(false)
+    expect(escrow.confirmTransaction.callCount).to.be.greaterThanOrEqual(2)
     const row = await storage.getBucket(bucketId)
     expect(row?.expiresAt ?? null).to.equal(null)
   })
@@ -793,6 +821,37 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
     sinon.stub(storage, 'dbGetBucket').rejects(new Error('registry unavailable'))
     const res = await bind(new PersistentStorageCreateBucketHandler(node)).handle(
       createTask({ packId: undefined, chainId: undefined, feeToken: undefined }) as any
+    )
+    expect(res.status.httpStatus).to.equal(500)
+    expect((await storage.listBuckets(owner)).length).to.equal(0)
+  })
+
+  it('pay-at-create: a caller-supplied key with a FAILED lookup aborts (500), no charge (D1 paid)', async () => {
+    // The idempotency lookup for a caller-supplied key must fail CLOSED: dbGetBucket surfaces a backend
+    // error so creation aborts, instead of getBucket swallowing it to null and falling through to
+    // createNewBucket (where S3 realBucket mode would reuse/re-quota an existing bucket on a collision).
+    const { node, storage, escrow } = await setup({ createBucket: false })
+    sinon.stub(storage, 'dbGetBucket').rejects(new Error('registry unavailable'))
+    const key = randomUUID()
+    const res = await bind(new PersistentStorageCreateBucketHandler(node)).handle(
+      createTask({ idempotencyKey: key }) as any
+    )
+    expect(res.status.httpStatus).to.equal(500)
+    expect(escrow.createLock.called).to.equal(false)
+    expect((await storage.listBuckets(owner)).length).to.equal(0)
+  })
+
+  it('create (free mode): a caller-supplied key with a FAILED lookup aborts (500), no bucket (D1 free)', async () => {
+    const { node, storage } = await setup({ pricing: undefined, createBucket: false })
+    sinon.stub(storage, 'dbGetBucket').rejects(new Error('registry unavailable'))
+    const key = randomUUID()
+    const res = await bind(new PersistentStorageCreateBucketHandler(node)).handle(
+      createTask({
+        idempotencyKey: key,
+        packId: undefined,
+        chainId: undefined,
+        feeToken: undefined
+      }) as any
     )
     expect(res.status.httpStatus).to.equal(500)
     expect((await storage.listBuckets(owner)).length).to.equal(0)

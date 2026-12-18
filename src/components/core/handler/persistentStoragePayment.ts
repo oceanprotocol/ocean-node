@@ -261,6 +261,34 @@ export async function reserveFreshBucketId(
   return undefined
 }
 
+/**
+ * Cancel an escrow lock AND confirm the cancellation's RECEIPT succeeded. cancelExpiredLock only
+ * SUBMITS a tx and returns its hash — not proof of refund — so the receipt status is verified through
+ * the shared Escrow layer (confirmTransaction), which catches ethers v6 resolving on a reverted
+ * status-0 receipt or returning null on timeout. Returns the CONFIRMED cancel tx hash, or null when the
+ * refund is not confirmed on-chain. Never throws: a submit error, revert, timeout, or no-matching-lock
+ * is treated as "not confirmed" (null) so the caller keeps the lock recoverable.
+ */
+async function confirmCancel(
+  escrow: any,
+  chainId: number,
+  bucketId: string,
+  feeToken: string,
+  payer: string
+): Promise<string | null> {
+  try {
+    const cancelTx = await escrow.cancelExpiredLock(chainId, bucketId, feeToken, payer)
+    if (!cancelTx) return null
+    const confirmed = await escrow.confirmTransaction(chainId, cancelTx)
+    return confirmed ? cancelTx : null
+  } catch (e: any) {
+    CORE_LOGGER.error(
+      `Bucket ${bucketId}: cancel of unconfirmed lock not confirmed on chain ${chainId}: ${e.message}`
+    )
+    return null
+  }
+}
+
 /** Persist a bucket's billing (expiresAt + ledger, optionally a new size), retrying transient failures. */
 async function persistBilling(
   storage: PersistentStorageFactory,
@@ -438,6 +466,25 @@ export async function settlePackPayment(
         }
       }
       if (cancelTx) {
+        // A returned hash is only a SUBMITTED tx — confirm its receipt (status === 1) before recording
+        // the refund, else a reverted/pending/dropped cancel would be wrongly marked "cancelled" and
+        // the still-live lock lost. Not confirmed => keep the record and halt (409), do not charge anew.
+        let cancelConfirmed = false
+        try {
+          cancelConfirmed = await escrow.confirmTransaction(unresolved.chainId, cancelTx)
+        } catch (e: any) {
+          CORE_LOGGER.error(
+            `Bucket ${bucketId}: cancel receipt for unresolved lock ${unresolved.lockTx} not confirmed: ${e.message}`
+          )
+        }
+        if (!cancelConfirmed) {
+          return {
+            response: err(
+              409,
+              `A previous payment for this bucket is unresolved (lock ${unresolved.lockTx}); its refund (cancel ${cancelTx}) is not yet confirmed — retry later or contact the node operator`
+            )
+          }
+        }
         unresolved.cancelTx = cancelTx
         CORE_LOGGER.info(
           `Bucket ${bucketId}: refunded unresolved payment lock ${unresolved.lockTx} (cancel ${cancelTx})`
@@ -592,29 +639,16 @@ export async function settlePackPayment(
     // dropped), so its RECEIPT must be confirmed before we trust it. Only a CONFIRMED cancel (or the
     // zero-payment sentinel, which has nothing on-chain) lets us report "cancelled" and the caller
     // roll back the bucket.
-    let cancelConfirmed = false
-    if (isZeroPaymentTx(lockTx)) {
-      cancelConfirmed = true
-    } else {
-      try {
-        const cancelTx = await escrow.cancelExpiredLock(
-          pack.chainId,
-          bucketId,
-          pack.feeToken,
-          payer
-        )
-        if (cancelTx) {
-          // waitForTransaction throws if the cancel does not mine within the window (and is a no-op
-          // for the sentinel), so reaching here means the refund is on-chain.
-          await escrow.waitForTransaction(pack.chainId, cancelTx)
-          cancelConfirmed = true
-        }
-      } catch (err2: any) {
-        CORE_LOGGER.error(
-          `Bucket ${bucketId}: cancel of unconfirmed lock ${lockTx} not confirmed: ${err2.message}`
-        )
-      }
-    }
+    // Only a cancel whose RECEIPT confirms success (status === 1) lets us report "cancelled" and the
+    // caller roll back. confirmTransaction inspects the receipt (ethers v6 resolves even on a reverted
+    // status-0 tx, and returns null on timeout), so a reverted/pending/dropped cancel is NOT trusted.
+    const cancelConfirmed = await confirmCancel(
+      escrow,
+      pack.chainId,
+      bucketId,
+      pack.feeToken,
+      payer
+    )
     if (cancelConfirmed) {
       return { response: err(402, 'Escrow lock not confirmed — lock cancelled') }
     }
@@ -630,9 +664,28 @@ export async function settlePackPayment(
       payments
     )
     if (!unresolvedPersisted) {
-      // Worst case: a submitted lock that is NEITHER confirmed-cancelled NOR recorded in the ledger.
-      // Do not lose it silently — log the identity so an operator can reconcile it, and surface an
-      // explicit unresolved error (committed, so a pay-at-create caller keeps the bucket row).
+      // Worst case: a submitted lock that is NEITHER confirmed-cancelled NOR recorded in the ledger
+      // (the registry write is also failing). The ledger cannot be the recovery guard here, so make a
+      // LAST-RESORT attempt to CONFIRM-cancel the lock on-chain — refunding it removes the only thing
+      // that would otherwise be stranded. If that finally confirms, report a clean cancel.
+      const lastResortCancelled = await confirmCancel(
+        escrow,
+        pack.chainId,
+        bucketId,
+        pack.feeToken,
+        payer
+      )
+      if (lastResortCancelled) {
+        return {
+          response: err(
+            402,
+            'Escrow lock not confirmed — lock cancelled (payment record unavailable)'
+          )
+        }
+      }
+      // Still stranded and unrecorded — log the identity so an operator can reconcile it, and surface
+      // an explicit unresolved error (committed, so a pay-at-create caller keeps the bucket row; the
+      // unpaid-bucket sweep reclaims that row later even without a payment record).
       CORE_LOGGER.error(
         `Bucket ${bucketId}: lock ${lockTx} submitted but NEITHER confirmed-cancelled NOR recorded ` +
           `in the ledger (chain ${pack.chainId}, token ${pack.feeToken}) — MANUAL reconciliation required`
@@ -663,12 +716,11 @@ export async function settlePackPayment(
     payments
   )
   if (!intentPersisted) {
-    const cancelTx = isZeroPaymentTx(lockTx)
+    // Confirm the refund RECEIPT (not just a submitted hash) before reporting the lock refunded.
+    const cancelled = isZeroPaymentTx(lockTx)
       ? ZERO_PAYMENT_TX
-      : await escrow
-          .cancelExpiredLock(pack.chainId, bucketId, pack.feeToken, payer)
-          .catch((): string | null => null)
-    if (!cancelTx) {
+      : await confirmCancel(escrow, pack.chainId, bucketId, pack.feeToken, payer)
+    if (!cancelled) {
       return {
         response: err(
           409,
@@ -712,12 +764,18 @@ export async function settlePackPayment(
         `Bucket ${bucketId}: claimLock returned no tx for lock ${lockTx} (chain ${pack.chainId})`
       )
     }
-    const cancelTx = await escrow
-      .cancelExpiredLock(pack.chainId, bucketId, pack.feeToken, payer)
-      .catch((): string | null => null)
-    if (cancelTx) {
+    // Confirm the refund RECEIPT (status === 1), not just a submitted hash, before treating the lock
+    // as refunded and rolling a pay-at-create bucket back.
+    const cancelledTx = await confirmCancel(
+      escrow,
+      pack.chainId,
+      bucketId,
+      pack.feeToken,
+      payer
+    )
+    if (cancelledTx) {
       // Lock positively refunded — no funds moved, safe to roll back a pay-at-create bucket.
-      intent.cancelTx = cancelTx
+      intent.cancelTx = cancelledTx
       await persistBilling(storage, bucket, bucket.expiresAt ?? null, payments)
       return { response: err(402, 'Escrow claim failed — lock cancelled') }
     }

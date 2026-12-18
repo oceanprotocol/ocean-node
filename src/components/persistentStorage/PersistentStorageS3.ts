@@ -423,15 +423,32 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
         ? label.trim()
         : uniqueNamesGenerator({ dictionaries: [adjectives, animals], separator: '-' })
 
-    // realBucket mode: provision the real bucket FIRST, then its hard quota, then the registry row —
-    // so a logical bucket never "exists" in the DB pointing at a bucket that was not created. Any
-    // failure AFTER the real bucket is created rolls it back, so a failed quota call OR a failed
-    // registry write never leaks an orphan bucket (or quota). prefix mode needs no per-bucket object.
+    // RESERVE the id in the registry FIRST (conflict-safe insert), BEFORE provisioning or re-quota-ing
+    // any real bucket — so a colliding id is rejected before we touch an existing tenant's bucket. The
+    // insert is NOT an ACL-overwriting upsert: it never rewrites another tenant's row. realBucketName is
+    // recorded now as the persisted layout marker; sizeGB is the paid-bucket billing basis. maxSizeBytes
+    // / projectId stay null (S3 applies no kernel disk quota).
+    const inserted = await super.dbInsertBucketIfAbsent(
+      bucketId,
+      owner,
+      JSON.stringify(accessList ?? []),
+      JSON.stringify(writeAccessList ?? []),
+      createdAt,
+      finalLabel,
+      null,
+      null,
+      this.realBucketMode ? this.realBucketName(bucketId) : null,
+      sizeGB ?? null
+    )
+    if (!inserted) throw new BucketIdConflictError(bucketId)
+
+    // Only AFTER the id is reserved do we provision the real bucket + its hard quota (realBucket mode).
+    // On ANY failure here, roll back BOTH the real bucket and the registry row — each created
+    // exclusively by THIS request (the row was just inserted; the id was absent, so no other tenant owns
+    // it). prefix mode needs no per-bucket object, so there is nothing to provision or roll back.
     if (this.realBucketMode) {
-      await this.createRealBucket(bucketId)
-    }
-    try {
-      if (this.realBucketMode) {
+      try {
+        await this.createRealBucket(bucketId)
         // Hard per-bucket quota: the paid pack size when given (paid mode), else the node-wide
         // per-bucket quota (free mode). Both are guaranteed > 0 (schema/constructor), so the
         // positive-only setBucketQuota never locks the bucket.
@@ -440,47 +457,20 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
             ? sizeGB * BYTES_PER_GB
             : this.getPerBucketQuotaBytes()
         await this.setBucketQuota(bucketId, quotaBytes)
-      }
-      // Persist the read AND write access lists, mirroring the localfs backend (bucket sharing).
-      // S3 applies no kernel disk quota, so maxSizeBytes/projectId are left null. realBucket mode
-      // records the dedicated real bucket name as the persisted layout marker (the startup guard reads
-      // it instead of re-deriving the name from config); prefix mode records null. sizeGB is recorded
-      // as the paid-bucket billing basis in both modes.
-      // Conflict-safe reservation insert (not an ACL-overwriting upsert): in prefix mode the registry
-      // row is the ONLY create-time write, so a colliding id must never rewrite another tenant's ACLs.
-      // realBucket mode already fails earlier at createRealBucket on a collision; this also guards a
-      // bucket-absent/row-present race. The catch below rolls back only the real bucket WE created.
-      const inserted = await super.dbInsertBucketIfAbsent(
-        bucketId,
-        owner,
-        JSON.stringify(accessList ?? []),
-        JSON.stringify(writeAccessList ?? []),
-        createdAt,
-        finalLabel,
-        null,
-        null,
-        this.realBucketMode ? this.realBucketName(bucketId) : null,
-        sizeGB ?? null
-      )
-      if (!inserted) throw new BucketIdConflictError(bucketId)
-    } catch (e) {
-      // Roll back the just-created real bucket so a failed quota/registry write does not leak a bucket.
-      // EXCEPTION: on an id CONFLICT the row (and, since createRealBucket is idempotent on
-      // BucketAlreadyOwnedByYou, the real bucket) belong to ANOTHER tenant — destroying it would delete
-      // their data. Never roll back the real bucket on a conflict; just surface the 409.
-      if (this.realBucketMode && !(e instanceof BucketIdConflictError)) {
+      } catch (e) {
         await this.destroyRealBucket(bucketId).catch((rollbackErr: any) => {
-          // Rollback itself failed (e.g. RGW briefly unavailable): the real bucket now exists with NO
-          // registry row. Do not swallow this silently — log it (generic: no endpoint/keys) so an
-          // operator can reclaim the orphaned bucket and its RGW bucket slot. The original create
-          // error is still thrown below.
+          // Rollback itself failed (e.g. RGW briefly unavailable): the real bucket may exist without a
+          // registry row (that row is deleted next). Log it (generic: no endpoint/keys) so an operator
+          // can reclaim the orphaned bucket and its RGW bucket slot. The original error is rethrown.
           CORE_LOGGER.error(
             `PersistentStorageS3: failed to roll back real bucket for ${bucketId} after a failed ` +
               `create (${rollbackErr?.name ?? 'Error'}); it may be orphaned and need manual cleanup`
           )
         })
+        // Drop the reservation row we inserted so a failed provision leaves no half-created bucket.
+        await this.dbDeleteBucket(bucketId).catch(() => {})
+        throw e
       }
-      throw e
     }
     return {
       bucketId,

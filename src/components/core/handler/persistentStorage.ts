@@ -265,7 +265,10 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
 
       try {
         if (idempotencyKey !== undefined) {
-          const existing = await storage.getBucket(idempotencyKey)
+          // dbGetBucket (NOT getBucket, which swallows backend errors as null): a FAILED lookup must
+          // abort (fail closed) rather than fall through to createNewBucket, where S3 realBucket mode
+          // would reuse/re-quota an existing bucket before the registry insert detects the conflict.
+          const existing = await storage.dbGetBucket(idempotencyKey)
           if (existing) {
             let existingOwner: string
             try {
