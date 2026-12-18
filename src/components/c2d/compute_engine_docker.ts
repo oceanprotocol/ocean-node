@@ -9210,9 +9210,9 @@ export class C2DEngineDocker extends C2DEngine {
       let storage = null
 
       if (job.algorithm.meta.rawcode && job.algorithm.meta.rawcode.length > 0) {
-        // we have the code, just write it (rawcode is base64-encoded; decode before writing)
+        // we have the code, just write it (rawcode is plaintext in the algorithm DDO)
         appendFileSync(configLogPath, `Writing raw algo code to ${fullAlgoPath}\n`)
-        writeFileSync(fullAlgoPath, Buffer.from(job.algorithm.meta.rawcode, 'base64'))
+        writeFileSync(fullAlgoPath, job.algorithm.meta.rawcode)
       } else {
         // resolve the effective algorithm file object (plaintext, encrypted, or via
         // documentId/serviceId). All types — including nodePersistentStorage — are
