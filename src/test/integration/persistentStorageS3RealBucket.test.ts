@@ -98,7 +98,9 @@ class MemoryBucketRegistry implements BucketRegistry {
     createdAt: number,
     label: string | null,
     maxSizeBytes?: number | null,
-    projectId?: number | null
+    projectId?: number | null,
+    realBucketName?: string | null,
+    sizeGB?: number | null
   ): Promise<void> {
     const existing = this.rows.get(bucketId)
     if (existing) {
@@ -114,8 +116,12 @@ class MemoryBucketRegistry implements BucketRegistry {
       label,
       maxSizeBytes: maxSizeBytes ?? null,
       projectId: projectId ?? null,
-      realBucketName: null,
-      sizeGB: null,
+      // Persist the real bucket name the backend supplies (random, not derived). createNewBucket routes
+      // through dbInsertBucketIfAbsent, which falls back to this upsert when the registry omits the
+      // conflict-safe insert (safe here: single process) — so dropping it would strand the marker and
+      // make realBucketOf() throw, leaving the real bucket uncleaned.
+      realBucketName: realBucketName ?? null,
+      sizeGB: sizeGB ?? null,
       expiresAt: null,
       paymentJson: null
     })
