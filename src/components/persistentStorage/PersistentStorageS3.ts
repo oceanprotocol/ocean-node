@@ -447,8 +447,22 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     // exclusively by THIS request (the row was just inserted; the id was absent, so no other tenant owns
     // it). prefix mode needs no per-bucket object, so there is nothing to provision or roll back.
     if (this.realBucketMode) {
+      let realBucketCreated = false
       try {
-        await this.createRealBucket(bucketId)
+        realBucketCreated = await this.createRealBucket(bucketId)
+        if (!realBucketCreated) {
+          // The real bucket already exists even though we just reserved a FRESH registry row for this
+          // id (the conflict-safe insert above succeeded, so no prior row existed). That real bucket is
+          // an orphan — from an earlier failed rollback — NOT ours to reuse: adopting it would expose
+          // its existing objects under a new logical owner, and destroying it on a later failure would
+          // delete data this request never created. Reject the create; the reservation row is rolled
+          // back below and the pre-existing real bucket is left untouched for manual reconciliation.
+          CORE_LOGGER.error(
+            `PersistentStorageS3: real bucket for ${bucketId} already exists with no registry row ` +
+              `(orphan from a prior failed rollback) — refusing to reuse it; manual reconciliation needed`
+          )
+          throw new BucketIdConflictError(bucketId)
+        }
         // Hard per-bucket quota: the paid pack size when given (paid mode), else the node-wide
         // per-bucket quota (free mode). Both are guaranteed > 0 (schema/constructor), so the
         // positive-only setBucketQuota never locks the bucket.
@@ -458,15 +472,21 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
             : this.getPerBucketQuotaBytes()
         await this.setBucketQuota(bucketId, quotaBytes)
       } catch (e) {
-        await this.destroyRealBucket(bucketId).catch((rollbackErr: any) => {
-          // Rollback itself failed (e.g. RGW briefly unavailable): the real bucket may exist without a
-          // registry row (that row is deleted next). Log it (generic: no endpoint/keys) so an operator
-          // can reclaim the orphaned bucket and its RGW bucket slot. The original error is rethrown.
-          CORE_LOGGER.error(
-            `PersistentStorageS3: failed to roll back real bucket for ${bucketId} after a failed ` +
-              `create (${rollbackErr?.name ?? 'Error'}); it may be orphaned and need manual cleanup`
-          )
-        })
+        // Roll back ONLY a real bucket THIS request created (realBucketCreated === true). A pre-existing
+        // real bucket is never destroyed — it is not ours, so deleting it would erase another/earlier
+        // tenant's objects. The reservation row we inserted is always dropped so a failed provision
+        // leaves no half-created bucket.
+        if (realBucketCreated) {
+          await this.destroyRealBucket(bucketId).catch((rollbackErr: any) => {
+            // Rollback itself failed (e.g. RGW briefly unavailable): the real bucket may exist without a
+            // registry row (that row is deleted next). Log it (generic: no endpoint/keys) so an operator
+            // can reclaim the orphaned bucket and its RGW bucket slot. The original error is rethrown.
+            CORE_LOGGER.error(
+              `PersistentStorageS3: failed to roll back real bucket for ${bucketId} after a failed ` +
+                `create (${rollbackErr?.name ?? 'Error'}); it may be orphaned and need manual cleanup`
+            )
+          })
+        }
         // Drop the reservation row we inserted so a failed provision leaves no half-created bucket.
         await this.dbDeleteBucket(bucketId).catch(() => {})
         throw e
@@ -553,20 +573,24 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     )
   }
 
-  /** Create the real bucket for a logical bucket; tolerate an already-owned bucket (idempotent). */
-  private async createRealBucket(bucketId: string): Promise<void> {
+  /**
+   * Create the real bucket for a logical bucket. Returns true when THIS call created it, false when it
+   * already existed (BucketAlreadyOwnedByYou). The caller uses that to decide reuse + rollback: a real
+   * bucket that already exists for a freshly-reserved id is an orphan that must not be adopted, and only
+   * a bucket this request actually created may be destroyed on a later failure.
+   */
+  private async createRealBucket(bucketId: string): Promise<boolean> {
     const client = await this.getClient()
     const Bucket = this.realBucketName(bucketId)
     try {
       await client.send(new CreateBucketCommand({ Bucket }))
       await this.applyAbortIncompleteUploadLifecycle(Bucket)
-      return
+      return true
     } catch (e: any) {
-      // Idempotent: the bucket already exists (a retried create) — still (re)apply the lifecycle rule
-      // so a bucket created before this rule existed also gets multipart-abort cleanup.
+      // Already exists and owned by us: do NOT touch it (no lifecycle re-apply, no adoption) — report
+      // that we did not create it so the caller can reject reusing an orphaned/foreign real bucket.
       if (e?.name === 'BucketAlreadyOwnedByYou') {
-        await this.applyAbortIncompleteUploadLifecycle(Bucket)
-        return
+        return false
       }
       // RGW caps a user at `max_buckets` buckets (default 1000). Once hit, CreateBucket returns
       // TooManyBuckets — surface it as a clear, actionable error instead of a generic 500. The operator

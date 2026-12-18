@@ -439,9 +439,15 @@ export async function settlePackPayment(
   const recoveredResult = await recoverClaimedUncredited(storage, bucket)
   if (recoveredResult) return recoveredResult
 
-  // A prior intent with a lock but no claim and no cancel: refund it so a stranded lock can't block
-  // this bucket's payments forever, THEN charge fresh below.
-  const unresolved = payments.find((p) => p.lockTx && !p.claimTx && !p.cancelTx)
+  // A prior attempt's pending lock: a lock submitted (lockTx set) OR a durable pre-lock guard whose
+  // lockTx stayed '' because the hash-stamp write never landed — both are neither claimed nor
+  // cancelled, so a lock may be live on-chain for this bucketId and must be refunded/reconciled before
+  // charging again. The empty-lockTx guard is matched via credited===false (set only at intent time);
+  // cancelExpiredLock works by bucketId, so the exact hash is not needed to cancel it. Refund it here,
+  // THEN charge fresh below.
+  const unresolved = payments.find(
+    (p) => !p.claimTx && !p.cancelTx && (p.lockTx || p.credited === false)
+  )
   if (unresolved) {
     if (isZeroPaymentTx(unresolved.lockTx)) {
       unresolved.cancelTx = ZERO_PAYMENT_TX
@@ -574,7 +580,45 @@ export async function settlePackPayment(
     return { newExpiresAt: freeExpiresAt, claimTx: ZERO_PAYMENT_TX, recovered: false }
   }
 
-  // Escrow lock
+  // ── PRICED pack: write a durable pre-lock guard, THEN create/claim the escrow lock. ───────────
+  // Record the payment INTENT in the ledger BEFORE submitting the escrow lock, so a submitted lock
+  // ALWAYS has a durable reference even if every later write fails. lockTx stays '' until the lock is
+  // submitted; an empty-lockTx record (no claim, no cancel) still counts as a pending payment, so the
+  // unpaid/expired sweep skips the bucket (hasPendingPayment) and a retry detects + cancels the lock
+  // by bucketId. This closes the window where a lock could be submitted with no ledger record at all.
+  const intent: BucketPaymentRecord = {
+    chainId: pack.chainId,
+    token: pack.feeToken,
+    lockTx: '',
+    claimTx: '',
+    cancelTx: '',
+    cost,
+    packId: pack.id,
+    durationDays: pack.durationDays,
+    sizeGB: pack.sizeGB,
+    paidAt: Date.now(),
+    credited: false,
+    ...(subsidyProviders && subsidyProviders.length ? { subsidyProviders } : {})
+  }
+  payments.push(intent)
+  const guardPersisted = await persistBilling(
+    storage,
+    bucket,
+    bucket.expiresAt ?? null,
+    payments
+  )
+  if (!guardPersisted) {
+    // Could not even record the intent — nothing has been submitted, so no funds can move. Abort
+    // before locking (committed stays falsy, so a pay-at-create caller safely rolls the bucket back).
+    return {
+      response: err(
+        500,
+        'Payment could not be started: the payment intent could not be recorded — retry shortly or contact the node operator'
+      )
+    }
+  }
+
+  // Escrow lock. Past this point a lock MAY be live on-chain, referenced by the durable guard above.
   let lockTx: string | null
   try {
     lockTx = await escrow.createLock(
@@ -591,41 +635,38 @@ export async function settlePackPayment(
     CORE_LOGGER.error(
       `Bucket ${bucketId} payment createLock failed (chain ${pack.chainId}): ${e.message}`
     )
+    // The lock was not submitted — resolve the guard (sentinel cancel; nothing on-chain) so it does
+    // not falsely keep the bucket pending. Best-effort: if this write also fails no funds moved, so
+    // the worst case is operator reconciliation, never a double charge.
+    intent.cancelTx = ZERO_PAYMENT_TX
+    await persistBilling(storage, bucket, bucket.expiresAt ?? null, payments)
     return { response: err(402, e.message) }
   }
-  if (!lockTx) return { response: err(402, 'Escrow lock failed') }
-  // A priced pack (cost > 0) whose amount rounded to 0 wei yields the zero-payment sentinel: no funds
-  // moved. Abort rather than record an intent and bump expiresAt — that would grant a free bucket.
-  if (isZeroPaymentTx(lockTx) && cost > 0) {
-    CORE_LOGGER.error(
-      `Bucket ${bucketId}: pack cost ${cost} rounded to 0 wei (chain ${pack.chainId}, token ${pack.feeToken}) — refusing a zero charge`
-    )
-    return {
-      response: err(
-        400,
-        'Configured pack price rounds to zero at the payment token precision — contact the node operator'
+  // No lock submitted (null), or a priced pack whose amount rounded to 0 wei (the zero sentinel): no
+  // funds moved. Resolve the guard and abort rather than record an intent and grant a free bucket.
+  if (!lockTx || (isZeroPaymentTx(lockTx) && cost > 0)) {
+    if (lockTx) {
+      CORE_LOGGER.error(
+        `Bucket ${bucketId}: pack cost ${cost} rounded to 0 wei (chain ${pack.chainId}, token ${pack.feeToken}) — refusing a zero charge`
       )
+    }
+    intent.cancelTx = ZERO_PAYMENT_TX
+    await persistBilling(storage, bucket, bucket.expiresAt ?? null, payments)
+    return {
+      response: lockTx
+        ? err(
+            400,
+            'Configured pack price rounds to zero at the payment token precision — contact the node operator'
+          )
+        : err(402, 'Escrow lock failed')
     }
   }
 
-  // Build the payment intent (lockTx recorded, claim pending) up front so the confirmation-timeout
-  // path below can persist it too: a submitted lock must leave a durable ledger record even when we
-  // never reach the normal pre-claim persist, otherwise a lock that mines after the timeout is
-  // stranded with no reference (and a pay-at-create caller would delete the only record of it).
-  const intent: BucketPaymentRecord = {
-    chainId: pack.chainId,
-    token: pack.feeToken,
-    lockTx,
-    claimTx: '',
-    cancelTx: '',
-    cost,
-    packId: pack.id,
-    durationDays: pack.durationDays,
-    sizeGB: pack.sizeGB,
-    paidAt: Date.now(),
-    credited: false,
-    ...(subsidyProviders && subsidyProviders.length ? { subsidyProviders } : {})
-  }
+  // Lock submitted — stamp its hash onto the in-memory guard. The durable row still carries the
+  // empty-lockTx guard until the next successful persist (the claimTx write below); either way the
+  // bucket is already pending-protected and cancelExpiredLock cancels by bucketId, so the exact hash
+  // is not needed to recover it.
+  intent.lockTx = lockTx
 
   // Wait for the lock to be mined before claiming (same-signer back-to-back txs).
   try {
@@ -634,14 +675,10 @@ export async function settlePackPayment(
     CORE_LOGGER.error(
       `Bucket ${bucketId} lock ${lockTx} not confirmed on chain ${pack.chainId}: ${e.message}`
     )
-    // Try to refund the (possibly still-pending) lock. cancelExpiredLock only SUBMITS a tx and
-    // returns its hash — a returned hash is NOT proof of refund (the cancel can itself revert or be
-    // dropped), so its RECEIPT must be confirmed before we trust it. Only a CONFIRMED cancel (or the
-    // zero-payment sentinel, which has nothing on-chain) lets us report "cancelled" and the caller
-    // roll back the bucket.
-    // Only a cancel whose RECEIPT confirms success (status === 1) lets us report "cancelled" and the
-    // caller roll back. confirmTransaction inspects the receipt (ethers v6 resolves even on a reverted
-    // status-0 tx, and returns null on timeout), so a reverted/pending/dropped cancel is NOT trusted.
+    // Try to refund the (possibly still-pending) lock, confirming the cancel RECEIPT (status === 1)
+    // through the shared Escrow layer — cancelExpiredLock only SUBMITS a tx and returns its hash, and
+    // ethers v6 resolves even on a reverted status-0 receipt (and returns null on timeout). Only a
+    // CONFIRMED cancel lets us report "cancelled" and the caller roll the bucket back.
     const cancelConfirmed = await confirmCancel(
       escrow,
       pack.chainId,
@@ -650,88 +687,26 @@ export async function settlePackPayment(
       payer
     )
     if (cancelConfirmed) {
+      // Positively refunded — record the cancel on the guard so the bucket is no longer pending.
+      intent.cancelTx = cancelConfirmed
+      await persistBilling(storage, bucket, bucket.expiresAt ?? null, payments)
       return { response: err(402, 'Escrow lock not confirmed — lock cancelled') }
     }
-    // Cancellation NOT confirmed: the lock may still settle on-chain. Persist the intent (lockTx
-    // recorded, no claim, no cancel) so there is a durable record for the unresolved-lock recovery
-    // path / an operator to resolve, and report an UNRESOLVED state. committed:true so a pay-at-create
-    // caller keeps the bucket row rather than deleting the only reference to the lock.
-    payments.push(intent)
-    const unresolvedPersisted = await persistBilling(
-      storage,
-      bucket,
-      bucket.expiresAt ?? null,
-      payments
+    // Cancellation NOT confirmed: the lock may still settle on-chain. The durable guard persisted
+    // BEFORE the lock already keeps the bucket pending (the sweep's hasPendingPayment skips it) and
+    // recoverable (a retry's unresolved-lock path cancels by bucketId) — even if this hash-stamp write
+    // fails. committed:true so a pay-at-create caller keeps the row rather than deleting the only
+    // reference to the lock.
+    await persistBilling(storage, bucket, bucket.expiresAt ?? null, payments)
+    CORE_LOGGER.error(
+      `Bucket ${bucketId}: lock ${lockTx} not confirmed and not cancelled (chain ${pack.chainId}, ` +
+        `token ${pack.feeToken}) — left as a durable unresolved guard for recovery/reconciliation`
     )
-    if (!unresolvedPersisted) {
-      // Worst case: a submitted lock that is NEITHER confirmed-cancelled NOR recorded in the ledger
-      // (the registry write is also failing). The ledger cannot be the recovery guard here, so make a
-      // LAST-RESORT attempt to CONFIRM-cancel the lock on-chain — refunding it removes the only thing
-      // that would otherwise be stranded. If that finally confirms, report a clean cancel.
-      const lastResortCancelled = await confirmCancel(
-        escrow,
-        pack.chainId,
-        bucketId,
-        pack.feeToken,
-        payer
-      )
-      if (lastResortCancelled) {
-        return {
-          response: err(
-            402,
-            'Escrow lock not confirmed — lock cancelled (payment record unavailable)'
-          )
-        }
-      }
-      // Still stranded and unrecorded — log the identity so an operator can reconcile it, and surface
-      // an explicit unresolved error (committed, so a pay-at-create caller keeps the bucket row; the
-      // unpaid-bucket sweep reclaims that row later even without a payment record).
-      CORE_LOGGER.error(
-        `Bucket ${bucketId}: lock ${lockTx} submitted but NEITHER confirmed-cancelled NOR recorded ` +
-          `in the ledger (chain ${pack.chainId}, token ${pack.feeToken}) — MANUAL reconciliation required`
-      )
-      return {
-        committed: true,
-        response: err(
-          402,
-          `Escrow lock ${lockTx} is unresolved and could not be recorded — contact the node operator`
-        )
-      }
-    }
     return {
       committed: true,
       response: err(
         402,
         'Escrow lock not confirmed and could not be refunded — the lock may still settle; retry shortly or contact the node operator'
-      )
-    }
-  }
-
-  // Persist the payment INTENT (lockTx, claim pending) BEFORE claiming.
-  payments.push(intent)
-  const intentPersisted = await persistBilling(
-    storage,
-    bucket,
-    bucket.expiresAt ?? null,
-    payments
-  )
-  if (!intentPersisted) {
-    // Confirm the refund RECEIPT (not just a submitted hash) before reporting the lock refunded.
-    const cancelled = isZeroPaymentTx(lockTx)
-      ? ZERO_PAYMENT_TX
-      : await confirmCancel(escrow, pack.chainId, bucketId, pack.feeToken, payer)
-    if (!cancelled) {
-      return {
-        response: err(
-          409,
-          `Payment aborted: the intent could not be persisted AND the escrow lock ${lockTx} could not be refunded — contact the node operator`
-        )
-      }
-    }
-    return {
-      response: err(
-        402,
-        'Payment aborted before charging: the intent could not be persisted — the escrow lock was refunded'
       )
     }
   }

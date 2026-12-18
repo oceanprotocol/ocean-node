@@ -11,7 +11,10 @@ import type {
 } from '../../components/database/BucketRegistry.js'
 import { PersistentStorageS3 } from '../../components/persistentStorage/PersistentStorageS3.js'
 import type { RgwAdminClient } from '../../components/persistentStorage/rgwAdminClient.js'
-import { PersistentStorageAccessDeniedError } from '../../components/persistentStorage/PersistentStorageFactory.js'
+import {
+  BucketIdConflictError,
+  PersistentStorageAccessDeniedError
+} from '../../components/persistentStorage/PersistentStorageFactory.js'
 import { PersistentStorageConfigSchema } from '../../utils/config/schemas.js'
 import { isValidRealBucketPrefix } from '../../components/persistentStorage/realBucketNaming.js'
 import {
@@ -1356,6 +1359,47 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
     expect(client.lastOfType('CreateBucketCommand')).to.not.equal(undefined)
     expect(client.lastOfType('DeleteBucketCommand')).to.not.equal(undefined)
     // and no registry row was left behind
+    expect(await registry.listAllBuckets()).to.have.length(0)
+  })
+
+  it('rejects (does NOT reuse) a pre-existing real bucket with no registry row; leaves it intact', async () => {
+    // A real bucket already exists for a freshly-reserved id (the registry insert succeeded, so there
+    // was no prior row): an orphan from an earlier failed rollback. Adopting it would expose its existing
+    // objects under a new logical owner, so the create must be REJECTED (conflict). The pre-existing real
+    // bucket is NEVER destroyed (not ours), and the reservation row we inserted is rolled back.
+    const { backend, registry, client, admin } = makeRealBucketBackend()
+    client.createBucketError = { name: 'BucketAlreadyOwnedByYou' }
+    let err: any
+    try {
+      await backend.createNewBucket([], OWNER, 'lbl')
+    } catch (e) {
+      err = e
+    }
+    expect(err).to.be.instanceOf(BucketIdConflictError)
+    // Quota was never applied to the foreign bucket, and it was never deleted.
+    expect(admin.calls).to.have.length(0)
+    expect(client.lastOfType('DeleteBucketCommand')).to.equal(undefined)
+    // The reservation row we inserted was rolled back — no half-created bucket left behind.
+    expect(await registry.listAllBuckets()).to.have.length(0)
+  })
+
+  it('a pre-existing real bucket is left intact even if the quota step would fail (reject before quota)', async () => {
+    // The reuse is rejected BEFORE setBucketQuota runs, so even a failing quota apply can never trigger a
+    // destroyRealBucket on the pre-existing bucket — its objects are safe regardless of the quota backend.
+    const { backend, registry, client, admin } = makeRealBucketBackend()
+    client.createBucketError = { name: 'BucketAlreadyOwnedByYou' }
+    admin.setBucketQuota = async () => {
+      throw new Error('rgw quota failed')
+    }
+    let err: any
+    try {
+      await backend.createNewBucket([], OWNER)
+    } catch (e) {
+      err = e
+    }
+    expect(err).to.be.instanceOf(BucketIdConflictError)
+    expect(admin.calls).to.have.length(0) // quota never attempted on a bucket we did not create
+    expect(client.lastOfType('DeleteBucketCommand')).to.equal(undefined) // never destroyed
     expect(await registry.listAllBuckets()).to.have.length(0)
   })
 

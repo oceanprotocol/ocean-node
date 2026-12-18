@@ -438,15 +438,20 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
     expect(ledger[0].cancelTx).to.equal('0xcancel')
   })
 
-  it('intent persistence failure => lock refunded, claim never called, 402', async () => {
+  it('pre-lock guard cannot be persisted => 500 before any lock is submitted (D3)', async () => {
+    // The durable intent guard is written BEFORE createLock. If it cannot be persisted, no lock is ever
+    // submitted (nothing to refund) and the request aborts pre-charge — strictly safer than locking
+    // first and relying on a later refund.
     const { node, storage, escrow, bucketId } = await setup()
     sinon.stub(storage, 'dbUpdateBucketBilling').resolves(false)
     const res = await bind(new PersistentStoragePayBucketHandler(node)).handle(
       payTask(bucketId)
     )
-    expect(res.status.httpStatus).to.equal(402)
+    expect(res.status.httpStatus).to.equal(500)
+    expect(escrow.createLock.called).to.equal(false)
     expect(escrow.claimLock.called).to.equal(false)
-    expect(escrow.cancelExpiredLock.calledOnce).to.equal(true)
+    expect(escrow.cancelExpiredLock.called).to.equal(false)
+    expect((await storage.getBucket(bucketId))?.expiresAt ?? null).to.equal(null)
   })
 
   it('concurrent renewals on the same bucket: one 200, one 409, single lock', async () => {
@@ -498,8 +503,8 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
       .stub(storage, 'dbUpdateBucketBilling')
       .callsFake((...args: any[]) => {
         calls++
-        if (calls <= 2) return (real as any)(...args) // intent + write A
-        return Promise.resolve(false) // write B (3 attempts) fails
+        if (calls <= 2) return (real as any)(...args) // pre-lock guard + write A (claimTx)
+        return Promise.resolve(false) // write B (expiresAt bump, 3 attempts) fails
       })
 
     const first = await bind(new PersistentStoragePayBucketHandler(node)).handle(
@@ -628,9 +633,10 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
     expect(ledger[0].cancelTx).to.equal('')
   })
 
-  it('lock confirmation times out but refund IS confirmed => cancelled, nothing recorded (D3)', async () => {
-    // When the refund is positively confirmed (the cancel receipt mines), it is safe to report
-    // "cancelled" and persist nothing. Only the LOCK wait times out here; the cancel receipt resolves.
+  it('lock confirmation times out but refund IS confirmed => cancelled record, not paid (D3)', async () => {
+    // When the refund is positively confirmed (the cancel receipt mines), the durable pre-lock guard is
+    // marked cancelled (lock + cancel recorded) rather than left pending. The bucket is NOT paid, and a
+    // cancelled record (cancelTx set) no longer counts as pending, so the sweep can reclaim it normally.
     const { node, storage, escrow, bucketId } = await setup()
     escrow.waitForTransaction
       .withArgs(8996, '0xlock')
@@ -645,7 +651,11 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
     expect(escrow.confirmTransaction.calledWith(8996, '0xcancel')).to.equal(true)
     const row = await storage.getBucket(bucketId)
     expect(row?.expiresAt ?? null).to.equal(null)
-    expect(row?.paymentJson ?? null).to.equal(null)
+    const ledger = JSON.parse(row!.paymentJson!)
+    expect(ledger).to.have.length(1)
+    expect(ledger[0].lockTx).to.equal('0xlock')
+    expect(ledger[0].cancelTx).to.equal('0xcancel')
+    expect(ledger[0].credited).to.equal(false)
   })
 
   it('lock confirmation times out, cancel receipt REVERTS (status 0) => lock recorded, 402 (D3)', async () => {
@@ -670,48 +680,79 @@ describe('Persistent storage paid buckets — pay/initialize handlers (packs, st
     expect(ledger[0].cancelTx).to.equal('') // NOT recorded as cancelled — the receipt reverted
   })
 
-  it('lock confirmation times out, cancel unconfirmed AND the ledger write fails => 402, no silent loss (D3)', async () => {
-    // Worst case: neither a confirmed cancel nor a durable ledger record. Must still surface a 402
-    // (committed) rather than reporting success or a clean cancel — the lock is logged for the operator.
+  it('lock times out, cancel unconfirmed, LATER ledger writes fail => durable guard retained (D3)', async () => {
+    // The pre-lock guard is persisted (write #1) BEFORE the lock is submitted. If the lock then times
+    // out, the cancel is unconfirmed, and every subsequent write fails, the guard already written in #1
+    // keeps the bucket pending and recoverable — no silent loss — even though the lockTx hash was never
+    // stamped onto it (cancelExpiredLock cancels by bucketId, so the hash is not needed to reconcile).
     const { node, storage, escrow, bucketId } = await setup()
+    const real = storage.dbUpdateBucketBilling.bind(storage)
+    let calls = 0
+    sinon.stub(storage, 'dbUpdateBucketBilling').callsFake((...args: any[]) => {
+      calls++
+      if (calls === 1) return (real as any)(...args) // the pre-lock guard persists
+      return Promise.resolve(false) // every later write fails
+    })
     escrow.waitForTransaction
       .withArgs(8996, '0xlock')
       .rejects(new Error('confirmation timeout'))
     escrow.cancelExpiredLock.rejects(new Error('rpc unavailable')) // cancel never confirms
-    sinon.stub(storage, 'dbUpdateBucketBilling').resolves(false) // every ledger write fails
     const res = await bind(new PersistentStoragePayBucketHandler(node)).handle(
       payTask(bucketId)
     )
     expect(res.status.httpStatus).to.equal(402)
+    expect(escrow.createLock.calledOnce).to.equal(true)
     expect(escrow.claimLock.called).to.equal(false)
-    // Validity was never bumped — a retry/sweep sees an unpaid bucket (expiresAt null), not a paid one.
+    // The durable guard (written before the lock) survives: the bucket is still unpaid (expiresAt null)
+    // but carries a pending record (no claim, no cancel) the sweep must NOT reclaim and a retry can
+    // reconcile. lockTx stayed '' because the hash-stamp write failed; the record is pending regardless.
     const row = await storage.getBucket(bucketId)
     expect(row?.expiresAt ?? null).to.equal(null)
+    const ledger = JSON.parse(row!.paymentJson!)
+    expect(ledger).to.have.length(1)
+    expect(ledger[0].claimTx).to.equal('')
+    expect(ledger[0].cancelTx).to.equal('')
+    expect(ledger[0].credited).to.equal(false)
   })
 
-  it('ledger write fails but the LAST-RESORT cancel confirms => clean 402, bucket not left paid (D3)', async () => {
-    // When the unresolved record cannot be persisted, the durable guard is to CONFIRM-cancel the lock
-    // on-chain. If that finally confirms, report a clean (non-committed) cancel — nothing stranded.
+  it('retry reconciles a durable empty-lockTx guard before charging fresh (D3)', async () => {
+    // A prior attempt left a durable pre-lock guard whose lockTx was never stamped (empty). A retry must
+    // treat it as an unresolved lock: cancel it by bucketId + confirm the receipt BEFORE charging again,
+    // so the stranded lock is refunded and the bucket is never double-charged.
     const { node, storage, escrow, bucketId } = await setup()
-    escrow.waitForTransaction
-      .withArgs(8996, '0xlock')
-      .rejects(new Error('confirmation timeout'))
-    // First cancel attempt's receipt reverts (unconfirmed); the last-resort attempt confirms.
-    escrow.confirmTransaction
-      .withArgs(8996, '0xcancel')
-      .onFirstCall()
-      .resolves(false)
-      .onSecondCall()
-      .resolves(true)
-    sinon.stub(storage, 'dbUpdateBucketBilling').resolves(false) // ledger write fails
+    const guard = {
+      chainId: 8996,
+      token: TOKEN,
+      lockTx: '', // the prior attempt's hash-stamp write never landed
+      claimTx: '',
+      cancelTx: '',
+      cost: 10,
+      packId: 'medium',
+      durationDays: 30,
+      sizeGB: 10,
+      paidAt: Date.now(),
+      credited: false
+    }
+    await storage.dbUpdateBucketBilling(bucketId, owner, null, JSON.stringify([guard]))
+
+    const before = Date.now()
     const res = await bind(new PersistentStoragePayBucketHandler(node)).handle(
       payTask(bucketId)
     )
-    expect(res.status.httpStatus).to.equal(402)
-    expect(escrow.claimLock.called).to.equal(false)
-    expect(escrow.confirmTransaction.callCount).to.be.greaterThanOrEqual(2)
+    expect(res.status.httpStatus).to.equal(200)
+    // The stranded guard was cancelled (by bucketId) and its receipt confirmed before the fresh charge.
+    expect(escrow.cancelExpiredLock.calledOnce).to.equal(true)
+    expect(escrow.confirmTransaction.calledWith(8996, '0xcancel')).to.equal(true)
+    expect(escrow.createLock.calledOnce).to.equal(true)
+    expect(escrow.claimLock.calledOnce).to.equal(true)
     const row = await storage.getBucket(bucketId)
-    expect(row?.expiresAt ?? null).to.equal(null)
+    expect(row?.expiresAt).to.be.greaterThanOrEqual(before + PERIOD_MS)
+    const ledger = JSON.parse(row!.paymentJson!)
+    // The old guard is marked cancelled; a fresh credited record is appended.
+    expect(ledger.some((p: any) => p.cancelTx === '0xcancel')).to.equal(true)
+    expect(
+      ledger.some((p: any) => p.claimTx === '0xclaim' && p.credited === true)
+    ).to.equal(true)
   })
 
   it('pay-at-create: lock times out and cancel unconfirmed => bucket KEPT with the lock recorded (D3)', async () => {
@@ -1678,6 +1719,35 @@ describe('Persistent storage paid buckets — expiry/unpaid sweep (sweepExpiredB
     expect((await registry.getBucket(ids.expiredMounted))?.bucketId).to.equal(
       ids.expiredMounted
     )
+  })
+
+  it('keeps an abandoned-unpaid bucket that holds a durable empty-lockTx guard (D3)', async () => {
+    // A pre-lock guard (lockTx '' , no claim, no cancel) marks a payment attempt whose lock may be live
+    // on-chain (its hash-stamp write failed). The unpaid sweep must NOT reclaim such a bucket —
+    // hasPendingPayment treats an empty-lockTx record as pending — else a settling lock would be stranded
+    // with its row deleted. This is exactly the state left behind after a failed ledger write.
+    const registry = new InMemoryBucketRegistry()
+    const now = Date.now()
+    const id = randomUUID()
+    await seed(registry, id, {
+      createdAtMs: now - graceMs - DAY,
+      sizeGB: 10,
+      expiresAt: null,
+      paymentJson: JSON.stringify([
+        {
+          chainId: 8996,
+          token: TOKEN,
+          lockTx: '',
+          claimTx: '',
+          cancelTx: '',
+          credited: false
+        }
+      ])
+    })
+    const { node } = makeNode(registry)
+    const deleted = await sweepExpiredBuckets(node)
+    expect(deleted).to.equal(0)
+    expect((await registry.getBucket(id))?.bucketId).to.equal(id)
   })
 
   it('is a no-op in free mode (no pricing)', async () => {
