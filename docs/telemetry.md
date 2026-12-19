@@ -152,6 +152,7 @@ All labels are bounded enums — see [H](#h-cardinality--privacy-rules).
 | `ocean_p2p_sendto_total` | `outcome` (ok/fail), `reason` (the 7 bounded `SENDTO_FAIL_REASONS`, empty on ok) | `sendTo` attempts |
 | `ocean_p2p_resolve_total` | `result` (peerstore_hit/dht_hit/miss) | Peer address resolution |
 | `ocean_p2p_dht_provide_total` | `outcome` | DHT `provide()` calls |
+| `ocean_p2p_dht_cancel_total` | `outcome` | DHT `cancelReprovide()` calls (local provider-record deletes) |
 | `ocean_p2p_dht_find_total` | `kind` (providers/peer), `outcome` | DHT `findProviders`/`findPeer` |
 | `ocean_p2p_command_total` | `command` (bounded to `SUPPORTED_PROTOCOL_COMMANDS`), `outcome` | Inbound protocol commands |
 | `ocean_p2p_cert_event_total` | `type` (provision/renew) | AutoTLS certificate lifecycle |

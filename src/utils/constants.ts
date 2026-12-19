@@ -229,6 +229,25 @@ export const MetadataStates = {
   UNLISTED: 5
 }
 
+/**
+ * The nft.state values at which an asset is no longer discoverable and its DHT advertisement
+ * must not exist (issue #1658). Mirrors the indexer's own "non-visible" definition
+ * (END_OF_LIFE deletes the asset; REVOKED/DEPRECATED hide it). ORDERING_DISABLED and UNLISTED
+ * are deliberately excluded: the asset stays resolvable by DID. Shared by the indexer (decides
+ * when to cancel) and the P2P layer (refuses to advertise a DID born in one of these states).
+ */
+export const NON_DISCOVERABLE_STATES: number[] = [
+  MetadataStates.END_OF_LIFE,
+  MetadataStates.DEPRECATED,
+  MetadataStates.REVOKED
+]
+
+/** Whether a DID in this nft.state should be advertised on the DHT. A missing/undefined state
+ * (events that carry no nft record) is treated as discoverable, preserving prior behavior. */
+export function isDiscoverableState(state: number | undefined | null): boolean {
+  return state === undefined || state === null || !NON_DISCOVERABLE_STATES.includes(state)
+}
+
 // jobType passed to the Escrow claim functions so a Subsidy Provider can gate on the kind of
 // job being settled. The numeric values are part of the on-chain claim ABI — the escrow and any
 // Subsidy Provider contract read them directly, so they MUST NOT be renumbered. Future features
@@ -245,6 +264,11 @@ export const EVENTS = {
   METADATA_CREATED: 'MetadataCreated',
   METADATA_UPDATED: 'MetadataUpdated',
   METADATA_STATE: 'MetadataState',
+  // Not an on-chain event: an internal signal on INDEXER_DDO_EVENT_EMITTER telling the P2P
+  // layer to cancel the DHT advertisement of a DID that is no longer discoverable (became
+  // non-visible via a state change, or was deleted). See issue #1658. Paired with the
+  // METADATA_CREATED advertise listener in src/components/P2P/index.ts.
+  METADATA_UNADVERTISE: 'MetadataUnadvertise',
   ORDER_STARTED: 'OrderStarted',
   ORDER_REUSED: 'OrderReused',
   TOKEN_URI_UPDATE: 'TokenURIUpdate',
