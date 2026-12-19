@@ -62,6 +62,10 @@ export const PROTOCOL_COMMANDS = {
   PERSISTENT_STORAGE_GET_FILE_OBJECT: 'persistentStorageGetFileObject',
   PERSISTENT_STORAGE_DELETE_FILE: 'persistentStorageDeleteFile',
   PERSISTENT_STORAGE_DOWNLOAD_FILE: 'persistentStorageDownloadFile',
+  // Paid buckets: escrow-backed billing (create/extend) + an escrow-auth preview.
+  PERSISTENT_STORAGE_INITIALIZE_PAYMENT: 'persistentStorageInitializePayment',
+  PERSISTENT_STORAGE_PAY_BUCKET: 'persistentStoragePayBucket',
+  PERSISTENT_STORAGE_LIST_PACKS: 'persistentStorageListPacks',
   // deprecated; kept as in 6.0.0: queryAccessLists and queryEscrowEvents replace them
   GET_ACCESS_LIST: 'getAccessList',
   SEARCH_ACCESS_LIST: 'searchAccessList',
@@ -138,6 +142,9 @@ export const SUPPORTED_PROTOCOL_COMMANDS: string[] = [
   PROTOCOL_COMMANDS.PERSISTENT_STORAGE_GET_FILE_OBJECT,
   PROTOCOL_COMMANDS.PERSISTENT_STORAGE_DELETE_FILE,
   PROTOCOL_COMMANDS.PERSISTENT_STORAGE_DOWNLOAD_FILE,
+  PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT,
+  PROTOCOL_COMMANDS.PERSISTENT_STORAGE_PAY_BUCKET,
+  PROTOCOL_COMMANDS.PERSISTENT_STORAGE_LIST_PACKS,
   PROTOCOL_COMMANDS.GET_ACCESS_LIST,
   PROTOCOL_COMMANDS.SEARCH_ACCESS_LIST,
   PROTOCOL_COMMANDS.GET_ESCROW_EVENTS,
@@ -208,6 +215,10 @@ export const TOKEN_INELIGIBLE_COMMANDS: string[] = [
 export const MAX_TOKEN_AUDIENCE_ENTRIES = 16
 export const MAX_TOKEN_SCOPE_ENTRIES = 32
 
+// Max whole-bucket mounts a single compute job / service may declare in `buckets[]`
+// (flooding / mount-count DoS guard). See validateBucketMounts.
+export const MAX_BUCKET_MOUNTS = 8
+
 // Maintenance (drain) mode. When enabled, the node refuses NEW commitment (compute/service
 // starts, initialize, extend) but keeps serving already-committed work. The flag persists in
 // the config DB under this key and is cached in memory on the OceanNode singleton.
@@ -256,7 +267,8 @@ export function isDiscoverableState(state: number | undefined | null): boolean {
 export enum JobType {
   NONE = 0,
   COMPUTE = 1, // C2D compute jobs
-  SERVICE = 2 // service-on-demand
+  SERVICE = 2, // service-on-demand
+  STORAGE = 3 // paid persistent-storage buckets
 }
 /* eslint-enable no-unused-vars */
 
@@ -770,6 +782,46 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
     value: process.env.ALLOWED_DOCKER_REGISTRIES,
     required: false
   },
+  C2D_BUCKET_SECCOMP_GUARD: {
+    // When true, compute/service containers get a seccomp profile denying the project-id/flag
+    // ioctls, so an rw-bucket workload cannot escape or forge its per-bucket kernel disk quota.
+    // Defaults ON whenever HARD per-bucket quotas are in effect (quota runtime available AND a
+    // positive PERSISTENT_STORAGE_MAX_BUCKET_SIZE) — independent of PERSISTENT_STORAGE_QUOTA_ENFORCED;
+    // set to false to opt out.
+    name: 'C2D_BUCKET_SECCOMP_GUARD',
+    value: process.env.C2D_BUCKET_SECCOMP_GUARD,
+    required: false
+  },
+  C2D_SECCOMP_BASE_PROFILE_PATH: {
+    // Optional operator-supplied ALLOW-default seccomp profile whose rules are merged into the
+    // guard profile. A deny-default base (e.g. Docker's default profile) cannot be layered and is
+    // ignored with a warning — see components/c2d/seccomp.ts.
+    name: 'C2D_SECCOMP_BASE_PROFILE_PATH',
+    value: process.env.C2D_SECCOMP_BASE_PROFILE_PATH,
+    required: false
+  },
+  C2D_SECCOMP_FILE_SETATTR_SUPPORTED: {
+    // Operator assertion that the container runtime's libseccomp resolves file_setattr(2)
+    // (>= 2.6.1, confirm with `runc --version`). On a Linux >= 6.17 host the quota guard denies
+    // file_setattr by name; an older libseccomp silently skips that deny, so without this assertion
+    // the node REFUSES read-write bucket mounts (which could otherwise escape their quota). Moot on
+    // kernels < 6.17 (the syscall does not exist). See components/c2d/seccomp.ts.
+    name: 'C2D_SECCOMP_FILE_SETATTR_SUPPORTED',
+    value: process.env.C2D_SECCOMP_FILE_SETATTR_SUPPORTED,
+    required: false
+  },
+  C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET: {
+    // Operator assertion that an environment's OWN seccomp= SecurityOpt (C2D advanced config)
+    // itself denies the project-id ioctls and file_setattr(2). When an environment supplies its own
+    // seccomp=, the node cannot layer its bucket-quota guard on top (two profiles conflict), so by
+    // default it REFUSES a job/service that mounts a writable bucket on that environment — an
+    // unguarded rw mount could escape its per-bucket kernel quota. Set true to assert the operator's
+    // profile already provides that protection and allow such mounts. Only relevant when hard
+    // per-bucket quotas are in effect. See components/c2d/seccomp.ts and docs/persistentStorage.md.
+    name: 'C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET',
+    value: process.env.C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET,
+    required: false
+  },
   ALLOWED_DOCKER_REGISTRY_REALMS: {
     // ON-18: opt-in extra token-realm hosts trusted to receive registry credentials (JSON
     // array). Separate from ALLOWED_DOCKER_REGISTRIES so trusting a realm never enables the
@@ -820,6 +872,12 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
     value: process.env.CRON_CLEANUP_C2D_STORAGE,
     required: false
   },
+  // Cron expression for the expired paid-bucket deletion sweep (default every 10 min).
+  CRON_CLEANUP_EXPIRED_BUCKETS: {
+    name: 'CRON_CLEANUP_EXPIRED_BUCKETS',
+    value: process.env.CRON_CLEANUP_EXPIRED_BUCKETS,
+    required: false
+  },
   DOCKER_COMPUTE_ENVIRONMENTS: {
     name: 'DOCKER_COMPUTE_ENVIRONMENTS',
     value: process.env.DOCKER_COMPUTE_ENVIRONMENTS,
@@ -833,6 +891,15 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
   GPU_METRICS: {
     name: 'GPU_METRICS',
     value: process.env.GPU_METRICS,
+    required: false
+  },
+  DISK_HARD_CAP: {
+    // C2D disk hard-cap operator escape hatch (false/0/off/no ⇒ monitor-only). Read from the
+    // process environment at startup, so CHANGING IT REQUIRES RESTARTING THE NODE — the periodic
+    // re-probe in compute_engine_docker.ts reacts to HOST capability changes (quotas added or
+    // removed), not to an edited env var. See docs/diskQuota.md.
+    name: 'DISK_HARD_CAP',
+    value: process.env.DISK_HARD_CAP,
     required: false
   },
   OTEL_EXPORTER_OTLP_ENDPOINT: {
@@ -988,6 +1055,16 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
   PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING: {
     name: 'PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING',
     value: process.env.PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING,
+    required: false
+  },
+  PERSISTENT_STORAGE_QUOTA_ENFORCED: {
+    name: 'PERSISTENT_STORAGE_QUOTA_ENFORCED',
+    value: process.env.PERSISTENT_STORAGE_QUOTA_ENFORCED,
+    required: false
+  },
+  PERSISTENT_STORAGE_MAX_BUCKET_SIZE: {
+    name: 'PERSISTENT_STORAGE_MAX_BUCKET_SIZE',
+    value: process.env.PERSISTENT_STORAGE_MAX_BUCKET_SIZE,
     required: false
   },
   C2D_DOWNLOAD_TIMEOUT: {

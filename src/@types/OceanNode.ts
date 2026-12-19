@@ -4,7 +4,10 @@ import { C2DClusterInfo, C2DDockerConfig } from './C2D/C2D'
 import { FeeStrategy } from './Fees'
 import type { DdoSchema } from '../components/database/index.js'
 import { KeyProviderType } from './KeyManager'
-import type { PersistentStorageConfig } from './PersistentStorage.js'
+import type {
+  PersistentStorageConfig,
+  PersistentStoragePricing
+} from './PersistentStorage.js'
 import type { AccessList } from './AccessList'
 
 export const DATABASE_TYPES = ['sqlite', 'postgresql', 'elasticsearch'] as const
@@ -215,6 +218,30 @@ export interface OceanNodeConfig {
   // ON-18: extra token-realm hosts trusted to receive registry credentials, kept separate from
   // allowedDockerRegistries. Built-in realms (Docker Hub, GitLab) are always trusted.
   allowedDockerRegistryRealms?: string[]
+  // Bucket-quota seccomp guard (see components/c2d/seccomp.ts). When truthy — or by default
+  // whenever HARD per-bucket quotas are in effect (the quota runtime is available AND
+  // maxBucketSizeBytes > 0, independent of quotaEnforced) and this is not explicitly false — a
+  // compute/service container THAT MOUNTS A WRITABLE BUCKET (rw buckets[] entry or an
+  // outputBucketId) gets a seccomp profile denying the ioctls a workload could use to re-tag a
+  // file's project id (escape / forge a per-bucket kernel disk quota). Not applied to containers
+  // without an rw bucket mount. Env arrives as a string.
+  c2dBucketSeccompGuard?: boolean | string
+  // Optional path to an operator's own ALLOW-default seccomp profile whose rules are merged into
+  // the guard profile (unconditional allows for the denied syscalls are stripped so they still
+  // bind). A DENY-default base (e.g. Docker's own default profile) cannot be layered and is ignored
+  // with a warning — see the header comment in components/c2d/seccomp.ts.
+  c2dSeccompBaseProfilePath?: string
+  // Operator assertion that the container runtime's libseccomp resolves file_setattr(2) (>= 2.6.1).
+  // On a Linux >= 6.17 host the guard denies file_setattr by name; an older libseccomp silently
+  // skips that deny, so without this assertion the node refuses read-write bucket mounts (they could
+  // otherwise escape their quota). Moot on kernels < 6.17. Env arrives as a string.
+  c2dSeccompFileSetattrSupported?: boolean | string
+  // Operator assertion that an environment's OWN seccomp= SecurityOpt itself denies the project-id
+  // ioctls and file_setattr(2). When an environment supplies its own seccomp= the node cannot layer
+  // its bucket-quota guard on top, so by default it REFUSES a job/service mounting a writable bucket
+  // on that environment; set true to allow it (asserting the operator profile protects the quota).
+  // Only relevant when hard per-bucket quotas are in effect. Env arrives as a string.
+  c2dAllowOperatorSeccompRwBucket?: boolean | string
   // ON-07: operator-supplied extra request headers allowed through to the upstream when a
   // caller provides `file.headers`. EXTENDS the built-in default allow-list
   // (accept, accept-encoding, range, content-type). Everything else is dropped.
@@ -377,6 +404,12 @@ export interface OceanNodeStatus {
   persistentStorage?: {
     accessLists?: AccessList[]
     allowBucketSharing?: boolean
+    // True when the node charges for buckets (≥1 pack configured); false => free/permanent buckets.
+    paid?: boolean
+    // The operator's pack catalogue (packs by chain→feeToken, plus deleteGraceDays/maxValidityDays),
+    // announced only in paid mode so clients can discover pricing straight from status. Public, same
+    // data the persistentStorageListPacks command returns.
+    pricing?: PersistentStoragePricing
   }
   // Maintenance (drain) mode. `enabled` is the always-present signal clients/dashboard read.
   // The drain-visibility counts are populated for detailed status only, so an admin can tell

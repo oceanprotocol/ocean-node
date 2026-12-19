@@ -14,7 +14,7 @@ import {
   getAlgoChecksums,
   validateAlgoForDataset,
   validateOutput,
-  validateOutputBucket
+  validateBucketMounts
 } from './utils.js'
 import {
   ValidateParams,
@@ -226,13 +226,15 @@ export class CommonComputeHandler extends CommandHandler {
     return null
   }
 
-  // validateOutputBucket + validateOutput (identical pair, called at different times).
+  // validateBucketMounts (output bucket + user buckets[]) + validateOutput. All run
+  // pre-escrow so a bad bucket never burns the caller's payment.
   protected async validateOutputs(
     task: FreeComputeStartCommand,
     node: OceanNode
   ): Promise<P2PCommandResponse | null> {
-    const isValidOutputBucket = await validateOutputBucket(
+    const isValidOutputBucket = await validateBucketMounts(
       node,
+      task.buckets,
       task.outputBucketId,
       task.output,
       task.consumerAddress
@@ -789,12 +791,14 @@ export class PaidComputeStartHandler extends CommonComputeHandler {
         return assetsResponse
       }
 
-      // Validate outputs BEFORE locking any funds. Doing it after escrow.createLock (as it
-      // used to) meant an invalid output/bucket returned early and left the consumer's lock
-      // stranded on-chain for a job that never starts. Free compute already validates here.
-      const outputResponse = await this.validateOutputs(task, node)
-      if (outputResponse) {
-        return outputResponse
+      // Validate the output/user bucket mounts BEFORE locking funds (C5). A bad or inaccessible
+      // bucket must never burn the caller's escrow — in the free flow this already runs up front;
+      // here it previously ran AFTER createLock, so a mount that failed validation left the lock
+      // stranded on chain. validateBucketMounts re-checks the ACL at the requested mode and that the
+      // bucket exists, which is pure preflight (no side effects), so running it pre-lock is safe.
+      const isValidOutput = await this.validateOutputs(task, node)
+      if (isValidOutput) {
+        return isValidOutput
       }
 
       // Reject a specified-but-unresolvable algorithm BEFORE locking funds (see the method).
@@ -951,7 +955,8 @@ export class PaidComputeStartHandler extends CommonComputeHandler {
           task.additionalViewers,
           task.queueMaxWaitTime,
           task.encryptedDockerRegistryAuth,
-          task.outputBucketId
+          task.outputBucketId,
+          task.buckets
         )
         if (!(response?.length > 0)) {
           // The engine accepted the request but created no job. Throw into the catch below so
@@ -1181,7 +1186,8 @@ export class FreeComputeStartHandler extends CommonComputeHandler {
         task.additionalViewers,
         task.queueMaxWaitTime,
         task.encryptedDockerRegistryAuth,
-        task.outputBucketId
+        task.outputBucketId,
+        task.buckets
       )
 
       if (response?.length > 0) {

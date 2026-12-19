@@ -27,7 +27,8 @@ import type {
   C2DEnvironmentConfig,
   ComputeResourcesPricingInfo,
   EnvironmentResourceRef,
-  ContainerMetricsSnapshot
+  ContainerMetricsSnapshot,
+  BucketMount
 } from '../../@types/C2D/C2D.js'
 import { BASE_CHAIN_ID, USDC_TOKEN_ADDRESS_BASE } from '../../utils/config.js'
 import { C2DEngine, parseJobTimestamp } from './compute_engine_base.js'
@@ -41,7 +42,12 @@ import {
 import { create256Hash } from '../../utils/crypt.js'
 import { Storage } from '../storage/index.js'
 import Dockerode from 'dockerode'
-import type { ContainerCreateOptions, HostConfig, VolumeCreateOptions } from 'dockerode'
+import type {
+  ContainerCreateOptions,
+  HostConfig,
+  MountSettings,
+  VolumeCreateOptions
+} from 'dockerode'
 import * as tar from 'tar'
 import * as tarStream from 'tar-stream'
 import {
@@ -69,6 +75,13 @@ import {
   isZeroPaymentTx
 } from '../../utils/constants.js'
 import { FindDdoHandler } from '../core/handler/ddoHandler.js'
+import { getQuotaRuntimeSupport } from '../persistentStorage/quotaSupport.js'
+import {
+  fileSetattrGuardEffective,
+  isBucketQuotaSeccompEnabled,
+  isTruthy as isSeccompTruthy
+} from './seccomp.js'
+import { bucketPolicyStopReason, jobBucketMounts } from './bucketPolicy.js'
 import { OceanNode } from '../../OceanNode.js'
 import { KeyManager } from '../KeyManager/index.js'
 import {
@@ -94,7 +107,8 @@ import {
   isStoppedLike,
   DEFAULT_BUILD_TIMEOUT_SECONDS,
   MAX_SERVICE_PORTS,
-  DEFAULT_SERVICE_HOST_PORT_RANGE
+  DEFAULT_SERVICE_HOST_PORT_RANGE,
+  SERVICE_CACHE_PATH
 } from '../../@types/C2D/ServiceOnDemand.js'
 import type {
   ServiceEndpoint,
@@ -201,6 +215,80 @@ const C2D_CONTAINER_GID = 1000
 
 const trivyImage = 'aquasec/trivy:0.69.3' // Use pinned versions for safety
 
+// Per-service persistent cache volume (SERVICE_CACHE_PATH). The name is prefixed so the
+// boot/cron backstop can find orphaned volumes by name alone, even one Docker auto-created
+// (unlabeled) because our explicit create failed. The label carries the serviceId so the
+// sweep can map a volume back to its row without parsing the name.
+const SERVICE_CACHE_VOLUME_PREFIX = 'ocean-svc-cache-'
+const SERVICE_CACHE_VOLUME_LABEL = 'ocean-service'
+// Node-identity label. On a Docker daemon SHARED by several Ocean nodes, every node sees
+// every other node's ocean-svc-cache-* volumes. The sweep MUST only ever reconcile/remove
+// volumes carrying THIS node's instance id, or one node would delete another's stopped (but
+// paid, restartable) caches. A volume without this label is never treated as an orphan.
+const SERVICE_CACHE_NODE_LABEL = 'ocean-node-instance'
+// One-shot chmod helper: short cap (chmod is instant) and a small set of tiny images tried
+// only when they are ALREADY present locally — the service image is preferred and nothing
+// is ever pulled just to chmod.
+const SERVICE_CACHE_CHMOD_TIMEOUT_MS = 30_000
+const SERVICE_CACHE_CHMOD_FALLBACK_IMAGES = ['busybox', 'alpine']
+// Tight resource box for the throwaway chmod helper: a tenant image's `chmod` in PATH could
+// be a trojan, so bound what it can do during its short life.
+const SERVICE_CACHE_CHMOD_MEMORY_BYTES = 64 * 1024 * 1024 // 64 MB
+const SERVICE_CACHE_CHMOD_NANO_CPUS = 500_000_000 // 0.5 CPU
+const SERVICE_CACHE_CHMOD_PIDS_LIMIT = 16
+
+// ── Disk hard-cap (filesystem-quota) capability ──────────────────────────────────────────
+// When the host filesystem supports project quotas, both of a job/service's writable areas are
+// hard-capped at the FULL rented disk each (container root via HostConfig.StorageOpt, and the
+// /data or /tmp/cache_bucket volume via the local driver's size DriverOpt), and the du/df
+// sampling monitor is turned OFF for that job. Because the monitor is REMOVED, a create merely
+// being accepted is not trusted: actual enforcement is probed ONCE per daemon at startup by
+// writing past a tiny cap and requiring an ENOSPC. If either area cannot be confirmed capped,
+// no caps are set and the monitor runs exactly as before (fail-safe).
+interface DiskHardCapCapability {
+  root: boolean // HostConfig.StorageOpt { size } enforces on the container writable layer
+  volume: boolean // local-driver volume size DriverOpt enforces (ENOSPC/EDQUOT on overflow)
+}
+// Probed per daemon (keyed like createVolumeSizeCache), shared by engines on that daemon, and
+// RE-probed periodically (the cleanup cron evicts this) so a host that loses — or gains —
+// quotas, or an operator toggling DISK_HARD_CAP, is reflected without a node restart.
+const daemonDiskHardCapCaps = new Map<string, Promise<DiskHardCapCapability>>()
+// Probe: cap a throwaway area at 8 MB, FIRST write a small file well under the cap and require
+// it to SUCCEED (so a genuinely full host cannot false-positive), THEN write past the cap and
+// require the overflow to be BLOCKED — a non-zero container exit AND an ENOSPC/EDQUOT string.
+// Only "small write OK AND overflow blocked" ⇒ enforced; anything else ⇒ unsupported (monitor).
+const DISK_QUOTA_PROBE_CAP = '8m'
+const DISK_QUOTA_PROBE_SMALL_MB = 1
+const DISK_QUOTA_PROBE_WRITE_MB = 16
+const DISK_QUOTA_PROBE_PATH = '/ocean-quota-probe'
+const DISK_QUOTA_PROBE_SMALL_OK = 'ocean-probe-small-ok'
+// xfs reports ENOSPC ("no space left on device"); ext4 project quotas report EDQUOT ("disk
+// quota exceeded"). Either counts as the quota enforcing.
+const DISK_QUOTA_PROBE_BLOCKED_PATTERNS = [
+  'no space left on device',
+  'disk quota exceeded'
+]
+const DISK_QUOTA_PROBE_TIMEOUT_MS = 30_000
+// Label on the throwaway probe volumes, so leaked ones can be swept at the next probe.
+const OCEAN_QUOTA_PROBE_LABEL = 'ocean-quota-probe'
+// A StorageOpt rejection by the storage driver. Matched loosely (any "storage-opt"/"storage
+// opt" mention) so a daemon reconfig since the probe strips-and-falls-back to the monitor
+// instead of turning a create into a hard job failure.
+const STORAGE_OPT_UNSUPPORTED_MATCHERS = ['storage-opt', 'storage opt']
+const isStorageOptUnsupportedError = (message: string): boolean => {
+  const m = (message ?? '').toLowerCase()
+  return STORAGE_OPT_UNSUPPORTED_MATCHERS.some((s) => m.includes(s))
+}
+// DISK_HARD_CAP values (trimmed, case-insensitive) that force monitor-only mode.
+const DISK_HARD_CAP_OFF_VALUES = ['false', '0', 'off', 'no']
+
+// The local-driver option that applies a filesystem project quota to a named volume. Docker's
+// `docker volume create -o size=<n>` maps to DriverOpts.size; the backing fs (where
+// /var/lib/docker/volumes lives) must have project quotas on, which is exactly what the
+// startup probe confirms. Centralized so the one working form is changed in a single place.
+const diskQuotaDriverOpts = (gb: number): Record<string, string> => ({ size: `${gb}G` })
+const diskQuotaStorageOpt = (gb: number): Record<string, string> => ({ size: `${gb}G` })
+
 // Cross-process service lifecycle lock timing: locks are heartbeated every
 // SERVICE_LOCK_HEARTBEAT_MS while an operation runs, and a lock not refreshed within
 // SERVICE_LOCK_STALE_MS belongs to a crashed process and may be stolen. Staleness must
@@ -233,6 +321,10 @@ const logDockerCleanupError = (e: any, msg: string) =>
 // which a multi-process (one-worker-per-GPU) model server needs.
 const SERVICE_DEFAULT_PIDS_LIMIT = 512
 
+// Docker label put on persistent-storage (S3 volume-plugin) volumes so cleanup can find and remove
+// every volume created for a given job/service without tracking bucketIds. Value = jobId/serviceId.
+const PS_VOLUME_LABEL = 'ocean.c2d.psvol'
+
 // A TLS port's host port belongs to Caddy, so the container does not publish it
 function servicePortBindings(endpoints: ServiceEndpoint[]) {
   const PortBindings: Record<string, Array<{ HostPort: string }>> = {}
@@ -248,10 +340,32 @@ function servicePortBindings(endpoints: ServiceEndpoint[]) {
 export class C2DEngineDocker extends C2DEngine {
   private envs: ComputeEnvironment[] = []
 
+  // Resolved disk hard-cap capability for this engine's daemon, probed once at start().
+  // Undefined until start() runs ⇒ treated as "not hard-capped" (monitor on), fail-safe.
+  private diskHardCapCapability?: DiskHardCapCapability
+
   public docker: Dockerode
   private cronTimer: any
   private cronTime: number = 2000
   private jobImageSizes: Map<string, number> = new Map()
+  // Jobs for which whole-bucket disk subtraction is disabled because the buckets could not be
+  // measured at baseline: baseline and runtime must agree, so neither subtracts for these jobs.
+  // These jobs are STILL enforced — against the raw (bucket-inclusive) total — rather than skipped,
+  // so a tenant cannot disable disk enforcement by making the bucket `du` time out (see A3 /
+  // monitorDiskUsage). A read-only bucket's bytes then cancel between baseline and tick, leaving the
+  // ephemeral disk correctly bounded; only a growing rw bucket is (conservatively) charged, and the
+  // bucket's own kernel quota bounds that.
+  private bucketAccountingDisabled: Set<string> = new Set()
+  // Last successfully-measured total bytes under a job's whole-bucket mounts, keyed by jobId. Used
+  // to fail CLOSED when a later tick cannot measure the buckets (a `du` timeout a tenant can force
+  // with a bucket full of files): we subtract this last-known figure instead of SKIPPING
+  // enforcement, so the algorithm's ephemeral disk stays bounded. Seeded at baseline.
+  private jobBucketBytes: Map<string, number> = new Map()
+  // C10: last time (ms) we re-checked bucket ACLs for a running job/service, keyed by jobId/serviceId.
+  // Admission-time ACL/quarantine checks do not stop a container that is ALREADY running, so the tick
+  // re-checks. The ACL check is an on-chain read, so it is throttled to this interval (the cheap,
+  // local quarantine check runs every tick). Entries are cleared with the other per-job/service maps.
+  private bucketPolicyAclCheckedAt: Map<string, number> = new Map()
   // Engine-wide resource aggregate, refreshed each time logMetricsSummary() runs (throttled
   // to C2D_METRICS_INTERVAL_SECONDS). Read by the OTel compute gauge callback
   // (`telemetry/computeGauges.ts`) — never populated from there, only observed.
@@ -647,6 +761,18 @@ export class C2DEngineDocker extends C2DEngine {
     this.physicalLimits.set('cpu', sysinfo.NCPU)
     this.physicalLimits.set('ram', Math.floor(sysinfo.MemTotal / 1024 / 1024 / 1024))
 
+    // Probe (once per daemon) whether filesystem quotas actually enforce, so hard-capped
+    // jobs/services can run with the disk monitor off. Logged prominently here; re-probed later
+    // by the cleanup cron. Fail-safe to the monitor on any uncertainty.
+    this.diskHardCapCapability = await this.resolveDiskHardCapCapability()
+    CORE_LOGGER.info(
+      `[disk] C2D Engine ${this.getC2DConfig().hash}: hard-cap ${
+        this.isDiskHardCapActive()
+          ? 'ENABLED — container root + data/cache volume capped at the rented disk, du/df monitor OFF for capped jobs'
+          : 'DISABLED — using the du/df sampling disk monitor (see docs/diskQuota.md to enable host project quotas)'
+      }`
+    )
+
     // Build the HF client patch archive for services up front, so a broken image shows up
     // at boot (a failed build is retried on every service start).
     if (getServiceHfMirrorSettings(config).patch) {
@@ -779,7 +905,10 @@ export class C2DEngineDocker extends C2DEngine {
         enableNetwork: envDef.enableNetwork,
         features: {
           computeJobs: envDef.features?.computeJobs ?? true,
-          services: envDef.features?.services ?? true
+          services: envDef.features?.services ?? true,
+          // Enabled unless the operator set it to false. Advertised to clients through the
+          // features spread in getComputeEnvironments (same as computeJobs/services).
+          serviceCache: envDef.features?.serviceCache ?? true
         },
         // Always advertised, even where features.services is false, because they state what
         // SERVICE_START would enforce — clients gate on features.services, not on absence.
@@ -1972,7 +2101,8 @@ export class C2DEngineDocker extends C2DEngine {
     additionalViewers?: string[],
     queueMaxWaitTime?: number,
     encryptedDockerRegistryAuth?: string,
-    outputBucketId?: string
+    outputBucketId?: string,
+    buckets?: BucketMount[]
   ): Promise<ComputeJob[]> {
     if (!this.docker) return []
     // TO DO - iterate over resources and get default runtime
@@ -2064,6 +2194,7 @@ export class C2DEngineDocker extends C2DEngine {
       encryptedDockerRegistryAuth, // we store the encrypted docker registry auth in the job
       output,
       outputBucketId,
+      ...(buckets && buckets.length > 0 ? { buckets } : {}),
       buildStartTimestamp: '0',
       buildStopTimestamp: '0'
     }
@@ -2452,6 +2583,21 @@ export class C2DEngineDocker extends C2DEngine {
       const runningServices = await this.checkRunningServices()
       for (const svc of runningServices ?? []) this.launchServiceDiskCheck(svc)
 
+      // C10: stop running services whose bucket was quarantined or whose owner's on-chain ACL was
+      // revoked after start. Fire-and-forget + tracked (like the disk check / expiry sweep) so a
+      // slow on-chain ACL read never stalls the tick; the ACL read is throttled per service. Only
+      // when there are running services — mirrors the pending/expired loops below, so a tick with no
+      // services never touches serviceOpPromises.
+      if ((runningServices ?? []).length > 0) {
+        const policyPass = this.enforceRunningServiceBucketPolicies(
+          runningServices as ServiceJob[]
+        ).finally(() => this.serviceOpPromises.delete(policyPass))
+        this.serviceOpPromises.add(policyPass)
+        policyPass.catch((e) =>
+          CORE_LOGGER.error(`C10 service bucket-policy pass failed: ${e?.message ?? e}`)
+        )
+      }
+
       // Roll this tick's snapshots into one engine-wide line (+ pressure lines) so an admin
       // sees the whole live picture without correlating per-container samples by hand.
       this.logMetricsSummary(jobs, runningServices)
@@ -2540,18 +2686,21 @@ export class C2DEngineDocker extends C2DEngine {
     }
   }
 
+  // Returns the created container plus whether the requested HostConfig.StorageOpt survived.
+  // storageOptApplied is false both when no StorageOpt was requested and when it was stripped
+  // by the overlay/xfs fallback — callers use it to record the REAL hard-cap outcome, never the
+  // intent, so the disk monitor is only turned off when the root cap genuinely took.
   private async createDockerContainer(
     containerInfo: ContainerCreateOptions,
     retry: boolean = false
-  ): Promise<Dockerode.Container> | null {
+  ): Promise<{ container: Dockerode.Container | null; storageOptApplied: boolean }> {
+    const requestedStorageOpt = !!containerInfo.HostConfig?.StorageOpt
     try {
       const container = await this.docker.createContainer(containerInfo)
-      return container
+      return { container, storageOptApplied: requestedStorageOpt }
     } catch (e) {
       const retryable =
-        e.message
-          .toLowerCase()
-          .includes('--storage-opt is supported only for overlay over xfs') && retry
+        requestedStorageOpt && isStorageOptUnsupportedError(e.message) && retry
       if (retryable) {
         CORE_LOGGER.error(
           `Container ${containerInfo.name}: disk limit not supported by storage driver (${e.message}), retrying without HostConfig.StorageOpt`
@@ -2563,10 +2712,11 @@ export class C2DEngineDocker extends C2DEngine {
       }
       if (retryable) {
         delete containerInfo.HostConfig.StorageOpt
-        // Retry without that option because it does not work
-        return this.createDockerContainer(containerInfo)
+        // Retry without that option because it does not work; the cap did NOT take.
+        const { container } = await this.createDockerContainer(containerInfo)
+        return { container, storageOptApplied: false }
       }
-      return null
+      return { container: null, storageOptApplied: false }
     }
   }
 
@@ -2582,13 +2732,27 @@ export class C2DEngineDocker extends C2DEngine {
     }
   }
 
+  // Returns whether the volume was created and whether its size DriverOpt survived. quotaApplied
+  // is false both when no size was requested and when the quota was stripped by the "no quota
+  // support" fallback — so a caller records the REAL hard-cap outcome, not the intent.
   private async createDockerVolume(
     volume: VolumeCreateOptions,
     retry: boolean = false
-  ): Promise<boolean> {
+  ): Promise<{ created: boolean; quotaApplied: boolean }> {
+    const requestedQuota = !!volume.DriverOpts?.size
     try {
       await this.docker.createVolume(volume)
-      return true
+      // Report quotaApplied from the ACTUAL volume, not the request. Docker returns a
+      // pre-existing same-named volume (e.g. a crashed compute ConfiguringVolumes retry, whose
+      // /data volume the compute path creates by name with no 404/existence guard) WITHOUT
+      // applying the newly-requested size option. Trusting the request would mark a reused
+      // UNCAPPED volume as capped, and the persisted diskHardCapped flag would then skip the
+      // sampling monitor on an uncapped /data. The startup probe separately proves the daemon
+      // ENFORCES size options; this confirms THIS volume actually carries one.
+      const quotaApplied = requestedQuota
+        ? await this.volumeHasSizeOption(volume.Name)
+        : false
+      return { created: true, quotaApplied }
     } catch (e) {
       const retryable =
         e.message.toLowerCase().includes('quota size requested but no quota support') &&
@@ -2603,15 +2767,439 @@ export class C2DEngineDocker extends C2DEngine {
       if (retryable) {
         delete volume.DriverOpts
         try {
-          return this.createDockerVolume(volume)
+          const retried = await this.createDockerVolume(volume)
+          // quota was stripped on this retry, so it did NOT take regardless of create success
+          return { created: retried.created, quotaApplied: false }
         } catch (e) {
           CORE_LOGGER.error(
             `Unable to create docker volume without DriverOpts: ${e.message}`
           )
+          return { created: false, quotaApplied: false }
+        }
+      }
+      return { created: false, quotaApplied: false }
+    }
+  }
+
+  // Whether a volume actually carries a `size` driver option (the local driver records it under
+  // Options). Used to confirm a size cap on the volume Docker returned, since a reused same-named
+  // volume comes back without the newly-requested option. Fail-safe: any error ⇒ false (unknown
+  // ⇒ keep the sampling monitor).
+  private async volumeHasSizeOption(name: string): Promise<boolean> {
+    try {
+      const info: any = await this.docker.getVolume(name).inspect()
+      return !!info?.Options?.size
+    } catch {
+      return false
+    }
+  }
+
+  // Daemon key for the shared capability cache — same shape createVolumeSizeCache uses, so
+  // engines sharing one Docker socket probe once between them.
+  private diskHardCapDaemonKey(): string | undefined {
+    const modem = this.docker?.modem as any
+    if (typeof modem?.socketPath === 'string' || typeof modem?.host === 'string')
+      return JSON.stringify([modem.socketPath, modem.protocol, modem.host, modem.port])
+    return undefined
+  }
+
+  // True only when BOTH writable areas are confirmed capped. The monitor-skips are ALSO gated on
+  // this (not only the persisted flag), so if the daemon loses quotas or the operator forces
+  // DISK_HARD_CAP off mid-uptime, the sampling monitor resumes immediately for already-flagged
+  // jobs. Never mix a capped area with an uncapped one under no monitor.
+  private isDiskHardCapActive(): boolean {
+    const cap = this.diskHardCapCapability
+    return !!cap && cap.root && cap.volume
+  }
+
+  // Operator escape hatch: DISK_HARD_CAP=false/0/off/no (trimmed, case-insensitive) forces
+  // monitor-only mode even where quotas would work.
+  private diskHardCapForcedOff(): boolean {
+    const v = (ENVIRONMENT_VARIABLES.DISK_HARD_CAP.value ?? '').trim().toLowerCase()
+    return DISK_HARD_CAP_OFF_VALUES.includes(v)
+  }
+
+  // Evict this daemon's cached capability so the next resolveDiskHardCapCapability() re-probes.
+  // Called periodically (the cleanup cron) so a host that gains/loses quotas — or a transient
+  // boot-time probe failure — is picked up without a node restart.
+  private evictDiskHardCapCapability(): void {
+    const key = this.diskHardCapDaemonKey()
+    if (key) daemonDiskHardCapCaps.delete(key)
+  }
+
+  // Re-probe this daemon (evicting the cache) and log a one-line transition if the active state
+  // changed since last time. Called from the cleanup cron so capability changes and transient
+  // boot-time probe failures are reflected without a node restart. Never throws.
+  private async refreshDiskHardCapCapability(): Promise<void> {
+    const was = this.isDiskHardCapActive()
+    this.evictDiskHardCapCapability()
+    try {
+      this.diskHardCapCapability = await this.resolveDiskHardCapCapability()
+    } catch (e: any) {
+      CORE_LOGGER.warn(`[disk] hard-cap re-probe failed: ${e?.message ?? e}`)
+      return
+    }
+    const now = this.isDiskHardCapActive()
+    if (now !== was) {
+      CORE_LOGGER.info(
+        `[disk] hard-cap capability changed: now ${
+          now ? 'ENABLED (monitor off for capped jobs)' : 'DISABLED (sampling monitor on)'
+        }`
+      )
+    }
+  }
+
+  // Resolve (and cache per daemon) whether filesystem quotas actually enforce. Logs at debug
+  // (callers decide what to surface at info). Fail-safe: any uncertainty (operator opt-out, no
+  // local probe image, probe error) resolves to UNSUPPORTED so the sampling monitor stays on.
+  private async resolveDiskHardCapCapability(): Promise<DiskHardCapCapability> {
+    const off = (reason: string): DiskHardCapCapability => {
+      CORE_LOGGER.debug(
+        `[disk] hard-cap DISABLED (${reason}) — using the du/df disk monitor for this daemon`
+      )
+      return { root: false, volume: false }
+    }
+    if (this.diskHardCapForcedOff()) return off('DISK_HARD_CAP forces monitor-only')
+
+    const key = this.diskHardCapDaemonKey()
+    const probe = async (): Promise<DiskHardCapCapability> => {
+      // Reap any probe volumes a previous crashed/killed probe left behind.
+      await this.sweepProbeVolumes()
+      const image = await this.pickLocalProbeImage()
+      if (!image) {
+        return off('no busybox/alpine image present locally to run the enforcement probe')
+      }
+      let root = false
+      let volume = false
+      try {
+        volume = await this.probeVolumeQuota(image)
+        root = await this.probeRootStorageOpt(image)
+      } catch (e: any) {
+        CORE_LOGGER.warn(`[disk] hard-cap probe error: ${e?.message ?? e}`)
+      }
+      if (root && volume) {
+        CORE_LOGGER.debug(
+          `[disk] hard-cap ENABLED (image=${image}) — container root AND volume quotas enforce; ` +
+            `du/df disk monitor OFF for capped jobs/services`
+        )
+        return { root, volume }
+      }
+      return off(
+        `enforcement probe did not confirm both quotas (root=${root}, volume=${volume})`
+      )
+    }
+    if (!key) return await probe()
+    if (!daemonDiskHardCapCaps.has(key)) {
+      daemonDiskHardCapCaps.set(
+        key,
+        probe().catch((e) => {
+          // A thrown probe must not poison the cache forever; drop it so a later probe retries.
+          daemonDiskHardCapCaps.delete(key)
+          throw e
+        })
+      )
+    }
+    try {
+      return await daemonDiskHardCapCaps.get(key)
+    } catch {
+      return { root: false, volume: false }
+    }
+  }
+
+  // First of the tiny helper images that is ALREADY local — never pulls (same policy as the
+  // cache chmod helper). Both busybox and alpine ship `sh` + `dd`, which the probe needs.
+  private async pickLocalProbeImage(): Promise<string | undefined> {
+    for (const image of SERVICE_CACHE_CHMOD_FALLBACK_IMAGES) {
+      if (await this.imageExistsLocally(image)) return image
+    }
+    return undefined
+  }
+
+  // Remove any leaked ocean-quota-probe-* volumes (best-effort).
+  private async sweepProbeVolumes(): Promise<void> {
+    try {
+      const result = await this.docker.listVolumes({
+        filters: { label: [OCEAN_QUOTA_PROBE_LABEL] }
+      })
+      for (const vol of result?.Volumes ?? []) {
+        if (!vol?.Name) continue
+        try {
+          await this.docker.getVolume(vol.Name).remove({ force: true } as any)
+        } catch {
+          // best-effort
+        }
+      }
+    } catch {
+      // listVolumes unavailable — nothing to sweep
+    }
+  }
+
+  // Run a throwaway probe container that FIRST writes a small file under the cap (must succeed)
+  // then writes past the cap (must be blocked). Returns the enforcement verdict:
+  // enforced ⟺ the small write's sentinel is in the logs AND an ENOSPC/EDQUOT string appears
+  // AND the container exited non-zero (the overflow dd failed). Locked down + resource-boxed
+  // like the chmod helper; AutoRemove is OFF because the logs are read after exit, so the
+  // finally force-remove reaps it. `storageOpt`/`mounts` set the area under test.
+  private async runDiskQuotaProbe(
+    image: string,
+    writePath: string,
+    opts: {
+      storageOpt?: Record<string, string>
+      mounts?: NonNullable<HostConfig['Mounts']>
+    }
+  ): Promise<boolean> {
+    const container = await this.docker.createContainer({
+      Image: image,
+      Cmd: [
+        'sh',
+        '-c',
+        // small write under the cap must succeed and print the sentinel; overflow write must
+        // fail. The container's exit status is the overflow dd's, so a blocked overflow → != 0.
+        `dd if=/dev/zero of=${writePath}.small bs=1M count=${DISK_QUOTA_PROBE_SMALL_MB} 2>&1 && ` +
+          `echo ${DISK_QUOTA_PROBE_SMALL_OK}; ` +
+          `dd if=/dev/zero of=${writePath} bs=1M count=${DISK_QUOTA_PROBE_WRITE_MB} 2>&1`
+      ],
+      User: '0:0',
+      HostConfig: {
+        NetworkMode: 'none',
+        CapDrop: ['ALL'],
+        SecurityOpt: ['no-new-privileges'],
+        AutoRemove: false,
+        Memory: SERVICE_CACHE_CHMOD_MEMORY_BYTES,
+        NanoCpus: SERVICE_CACHE_CHMOD_NANO_CPUS,
+        PidsLimit: SERVICE_CACHE_CHMOD_PIDS_LIMIT,
+        ...(opts.storageOpt ? { StorageOpt: opts.storageOpt } : {}),
+        ...(opts.mounts ? { Mounts: opts.mounts } : {})
+      }
+    })
+    let timer: NodeJS.Timeout | undefined
+    try {
+      await container.start()
+      const result: any = await Promise.race([
+        container.wait(),
+        new Promise((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('probe timed out')),
+            DISK_QUOTA_PROBE_TIMEOUT_MS
+          )
+        })
+      ])
+      const raw = (await container.logs({
+        stdout: true,
+        stderr: true
+      })) as unknown as Buffer
+      const logs = raw.toString('utf8').toLowerCase()
+      const smallOk = logs.includes(DISK_QUOTA_PROBE_SMALL_OK)
+      const overflowBlocked = DISK_QUOTA_PROBE_BLOCKED_PATTERNS.some((p) =>
+        logs.includes(p)
+      )
+      const exitNonZero =
+        typeof result?.StatusCode === 'number' && result.StatusCode !== 0
+      return smallOk && overflowBlocked && exitNonZero
+    } finally {
+      if (timer) clearTimeout(timer)
+      await container.remove({ force: true, v: true }).catch((e) => {
+        logDockerCleanupError(e, `[disk] probe container remove: ${e.message}`)
+      })
+    }
+  }
+
+  // Volume quota: create a size-capped local volume, probe it (small OK + overflow blocked).
+  private async probeVolumeQuota(image: string): Promise<boolean> {
+    const name = `${OCEAN_QUOTA_PROBE_LABEL}-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`
+    let volumeCreated = false
+    try {
+      await this.docker.createVolume({
+        Name: name,
+        DriverOpts: { size: DISK_QUOTA_PROBE_CAP },
+        Labels: { [OCEAN_QUOTA_PROBE_LABEL]: '1' }
+      })
+      volumeCreated = true
+      const enforced = await this.runDiskQuotaProbe(
+        image,
+        `${DISK_QUOTA_PROBE_PATH}/fill`,
+        {
+          mounts: [
+            {
+              Type: 'volume',
+              Source: name,
+              Target: DISK_QUOTA_PROBE_PATH,
+              ReadOnly: false
+            }
+          ]
+        }
+      )
+      CORE_LOGGER.debug(`[disk] volume quota probe: enforced=${enforced}`)
+      return enforced
+    } catch (e: any) {
+      CORE_LOGGER.warn(`[disk] volume quota probe failed: ${e?.message ?? e}`)
+      return false
+    } finally {
+      if (volumeCreated) {
+        try {
+          await this.docker.getVolume(name).remove({ force: true } as any)
+        } catch {
+          // best-effort probe cleanup
+        }
+      }
+    }
+  }
+
+  // Root quota: run a container with a size-capped writable layer, probe its root fs. A
+  // create-time storage-opt rejection ⇒ unsupported.
+  private async probeRootStorageOpt(image: string): Promise<boolean> {
+    try {
+      const enforced = await this.runDiskQuotaProbe(image, '/ocean-quota-probe-fill', {
+        storageOpt: { size: DISK_QUOTA_PROBE_CAP }
+      })
+      CORE_LOGGER.debug(`[disk] root StorageOpt probe: enforced=${enforced}`)
+      return enforced
+    } catch (e: any) {
+      if (isStorageOptUnsupportedError(String(e?.message ?? e)))
+        CORE_LOGGER.debug('[disk] root StorageOpt probe: unsupported by storage driver')
+      else CORE_LOGGER.warn(`[disk] root StorageOpt probe failed: ${e?.message ?? e}`)
+      return false
+    }
+  }
+
+  // Hard-cap gate against unmetered disk: under hard-cap only the container root (StorageOpt)
+  // and the one explicitly size-capped named volume are bounded. If the image declares ANY
+  // other VOLUME, that becomes an UNCAPPED anonymous volume while the monitor is off — a tenant
+  // could fill the host through it. So an image that declares a volume outside `cappedTargets`
+  // is NOT hard-capped (the monitor stays on). Can't-inspect ⇒ fail-safe: do not hard-cap.
+  private async imageHasOnlyCappedVolumes(
+    image: string,
+    cappedTargets: string[]
+  ): Promise<boolean> {
+    const norm = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p)
+    const capped = new Set(cappedTargets.map(norm))
+    try {
+      const info: any = await this.docker.getImage(image).inspect()
+      const declared = info?.Config?.Volumes ?? info?.ContainerConfig?.Volumes ?? null
+      if (!declared) return true
+      for (const path of Object.keys(declared)) {
+        if (!capped.has(norm(path))) {
+          CORE_LOGGER.info(
+            `[disk] image ${image} declares VOLUME ${path} outside the capped set ` +
+              `[${[...capped].join(', ')}] — keeping the disk monitor (no hard-cap)`
+          )
           return false
         }
       }
+      return true
+    } catch (e: any) {
+      CORE_LOGGER.warn(
+        `[disk] could not inspect image ${image} for declared volumes (${
+          e?.message ?? e
+        }) — keeping the disk monitor (no hard-cap)`
+      )
       return false
+    }
+  }
+
+  /**
+   * Turn a persistent-storage mount descriptor into a HostConfig.Mounts item. A bind mount (localfs)
+   * passes through unchanged, so existing flows are unaffected. A volume mount (S3 via a volume
+   * plugin) gets a Docker volume created from its DriverConfig, labelled so cleanup can find it, and
+   * is returned mounting that named volume. `ownerId` is the jobId or serviceId; `tag` must be
+   * unique per mount within that owner (e.g. the asset index, or `out`) to avoid name collisions.
+   * `diskQuotaGB` is the owner's disk reservation (GB); when > 0 it caps the volume-plugin VFS
+   * cache for a writable mount (see below).
+   */
+  private async materializePersistentStorageMount(
+    mount: DockerMountObject,
+    ownerId: string,
+    tag: string | number,
+    diskQuotaGB = 0
+  ): Promise<MountSettings> {
+    if (mount.Type !== 'volume' || !mount.VolumeOptions?.DriverConfig) {
+      // bind mount (localfs): pass through unchanged
+      return {
+        Type: mount.Type,
+        Source: mount.Source,
+        Target: mount.Target,
+        ReadOnly: mount.ReadOnly
+      } as MountSettings
+    }
+    const volName = `${ownerId}-psvol-${tag}`
+    const driver = mount.VolumeOptions.DriverConfig
+    // Bound the volume-plugin (rclone) VFS cache for a WRITABLE mount. Even in vfs-cache-mode
+    // 'minimal' a file opened read+write is buffered to the plugin's cache dir (and 'writes'/'full'
+    // buffer all writes); that cache lives in the plugin container, NOT the job volume, so it is
+    // not counted against the C2D disk quota and could otherwise fill host disk with data that is
+    // never uploaded. Cap it to the owner's disk reservation so rclone evicts already-uploaded data
+    // to stay under it. The per-job quota takes precedence over any operator-configured
+    // `vfsCacheMaxSize` fallback that the backend may have set in the driver options; that fallback
+    // is left in place only when there is no reservation (diskQuotaGB <= 0, e.g. a service with no
+    // disk resource). Read-only inputs are streamed, so their cache is negligible and left as is.
+    const driverOptions: Record<string, string> = { ...(driver.Options ?? {}) }
+    if (!mount.ReadOnly && diskQuotaGB > 0) {
+      driverOptions['vfs-cache-max-size'] = `${diskQuotaGB}G`
+    }
+    // The volume name is deterministic, so a re-materialize (service restart without a prior stop,
+    // or a job re-entering volume setup) could otherwise reuse a pre-existing volume with STALE
+    // driver options (old credentials/endpoint), since `docker volume create` is idempotent on an
+    // existing name. Remove any stale volume of this name first so the new options always take.
+    try {
+      await this.docker.getVolume(volName).remove()
+    } catch (e: any) {
+      // 404 (no such volume) is the normal case — nothing to remove, fall through and create.
+      // Any other failure (e.g. 409: a container still references the volume) means we cannot
+      // guarantee the volume is re-created with current options; `createDockerVolume` is
+      // idempotent on the name and would silently keep the STALE driver opts (old endpoint /
+      // credentials). Fail loudly instead — callers turn this into a failed job / start.
+      if (e?.statusCode !== 404) {
+        throw new Error(
+          `failed to remove stale persistent-storage volume ${volName} before re-create: ${e?.message ?? e}`
+        )
+      }
+    }
+    // The volume is pre-created here with its driver + options, so the mount only references it by
+    // name (no VolumeOptions on the mount itself). The PS_VOLUME_LABEL lets cleanup find it later.
+    const created = await this.createDockerVolume(
+      {
+        Name: volName,
+        Driver: driver.Name,
+        DriverOpts: driverOptions,
+        Labels: { [PS_VOLUME_LABEL]: ownerId }
+      },
+      false
+    )
+    if (!created) {
+      throw new Error(
+        `failed to create persistent-storage volume ${volName} (plugin ${driver.Name})`
+      )
+    }
+    return {
+      Type: 'volume',
+      Source: volName,
+      Target: mount.Target,
+      ReadOnly: mount.ReadOnly
+    } as MountSettings
+  }
+
+  /** Remove the persistent-storage volumes created for a job/service (matched by label). */
+  private async removePersistentStorageVolumes(ownerId: string): Promise<void> {
+    try {
+      const { Volumes = [] } = await this.docker.listVolumes({
+        filters: { label: [`${PS_VOLUME_LABEL}=${ownerId}`] }
+      })
+      for (const v of Volumes) {
+        try {
+          await this.docker.getVolume(v.Name).remove()
+        } catch (e) {
+          logDockerCleanupError(
+            e,
+            `${ownerId}: failed to remove persistent-storage volume ${v.Name}: ${e.message}`
+          )
+        }
+      }
+    } catch (e: any) {
+      CORE_LOGGER.error(
+        `${ownerId}: failed to list persistent-storage volumes for cleanup: ${e?.message ?? e}`
+      )
     }
   }
 
@@ -2643,6 +3231,28 @@ export class C2DEngineDocker extends C2DEngine {
       await this.db.updateJob(job)
       await this.cleanupJob(job)
       return
+    }
+
+    // C10: a RUNNING compute job holding a writable bucket mount that has since been QUARANTINED is
+    // an unbounded, uncapped writer still attached — stop it (admission-time checks don't cover an
+    // already-running container). Quarantine-only here (local, instant): the ACL re-check is left to
+    // the services pass, since the InternalLoop AWAITS every processJob and a slow on-chain read
+    // would stall the whole tick, and compute jobs are short-lived (bounded by maxJobDuration).
+    // Reuse stopRequested so the existing running-branch tears down + settles escrow as usual.
+    if (job.isStarted === true && !job.stopRequested) {
+      const reason = await bucketPolicyStopReason(
+        OceanNode.getInstance().getPersistentStorage(),
+        this.bucketPolicyAclCheckedAt,
+        job.jobId,
+        job.owner,
+        jobBucketMounts(job),
+        false
+      )
+      if (reason) {
+        CORE_LOGGER.warn(`Job ${job.jobId}: stopping — ${reason} (C10)`)
+        job.stopRequested = true
+        await this.db.updateJob(job)
+      }
     }
 
     // has to :
@@ -2782,19 +3392,24 @@ export class C2DEngineDocker extends C2DEngine {
       // TO DO C2D:  Choose driver & size
       // get environment-specific resources for Docker device/hardware configuration
       const envResource = env.resources || []
+      // Hard-cap decision for this job: only when the daemon's quotas were CONFIRMED to enforce
+      // (both root + volume) is the /data volume AND the container root capped at the full rented
+      // disk, and the du/df monitor turned off (job.diskHardCapped set below once the caps take).
+      // Also refused when the image declares any VOLUME other than /data (the only capped mount):
+      // such a volume would be uncapped with the monitor off, so we keep the monitor instead.
+      const diskQuotaGb = this.getDiskQuota(job)
+      const wantHardCap =
+        this.isDiskHardCapActive() &&
+        diskQuotaGb > 0 &&
+        (await this.imageHasOnlyCappedVolumes(job.containerImage, ['/data']))
       const volume: VolumeCreateOptions = {
         Name: job.jobId + '-volume'
       }
-      // volume
-      /* const diskSize = this.getResourceRequest(job.resources, 'disk')
-       if (diskSize && diskSize > 0) {
-        volume.DriverOpts = {
-          o: 'size=' + String(diskSize),
-          device: 'local',
-          type: 'local'
-        }
-      } */
-      const volumeCreated = await this.createDockerVolume(volume, true)
+      if (wantHardCap) {
+        volume.DriverOpts = diskQuotaDriverOpts(diskQuotaGb)
+      }
+      const { created: volumeCreated, quotaApplied: volumeQuotaApplied } =
+        await this.createDockerVolume(volume, true)
       if (!volumeCreated) {
         job.status = C2DStatusNumber.VolumeCreationFailed
         job.statusText = C2DStatusText.VolumeCreationFailed
@@ -2823,12 +3438,12 @@ export class C2DEngineDocker extends C2DEngine {
       if (!env.enableNetwork) {
         hostConfig.NetworkMode = 'none' // no network inside the container
       }
-      // disk
-      // if (diskSize && diskSize > 0) {
-      //  hostConfig.StorageOpt = {
-      //  size: String(diskSize)
-      // }
-      // }
+      // disk: hard-cap the container root fs at the full rented disk (same value as the /data
+      // volume above). Only when quotas were confirmed; stripped by createDockerContainer if the
+      // daemon rejects it, which clears job.diskHardCapped below.
+      if (wantHardCap) {
+        hostConfig.StorageOpt = diskQuotaStorageOpt(diskQuotaGb)
+      }
       // ram
       const ramSize = this.getResourceRequest(job.resources, 'ram')
       if (ramSize && ramSize > 0) {
@@ -2870,9 +3485,50 @@ export class C2DEngineDocker extends C2DEngine {
         containerInfo.HostConfig.Devices = advancedConfig.Devices
       if (advancedConfig.GroupAdd)
         containerInfo.HostConfig.GroupAdd = advancedConfig.GroupAdd
+      const computeSeccompOpt = this.bucketQuotaSeccompOpt(this.jobHasRwBucketMount(job))
+      const operatorSecurityOpt = advancedConfig.SecurityOpt ?? []
+      // Only add the bucket-quota seccomp profile when the operator has not supplied their own
+      // seccomp= (two seccomp profiles would conflict); theirs is assumed to already be hardened.
+      const operatorSuppliedSeccomp = operatorSecurityOpt.some((o) =>
+        o.startsWith('seccomp=')
+      )
+      if (computeSeccompOpt && operatorSuppliedSeccomp) {
+        // The guard is wanted (this job has a writable bucket mount AND hard quotas are in effect)
+        // but cannot be layered onto the environment's own seccomp= (two profiles conflict). Fail
+        // CLOSED (C8): a silently unguarded rw bucket mount can escape its kernel quota. Refuse the
+        // job unless the operator explicitly asserts their own profile already denies the project-id
+        // ioctls + file_setattr(2).
+        if (!isSeccompTruthy(this.getConfig()?.c2dAllowOperatorSeccompRwBucket)) {
+          CORE_LOGGER.error(
+            `C2D: refusing job ${job.jobId} — it mounts a writable bucket on a compute environment ` +
+              `that supplies its own seccomp= SecurityOpt, so the bucket-quota guard cannot be ` +
+              `applied and the rw bucket quota could be escaped. Set ` +
+              `C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET=true to assert the operator profile denies the ` +
+              `project-id ioctls and file_setattr(2), or remove the environment's seccomp=.`
+          )
+          await this.failJobDataProvisioning(
+            job,
+            'writable bucket mount not allowed: the compute environment supplies its own seccomp= ' +
+              'and the bucket-quota guard cannot be applied (set ' +
+              'C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET=true to override)'
+          )
+          return
+        }
+        CORE_LOGGER.warn(
+          `C2D: bucket-quota seccomp guard SUPPRESSED for job ${job.jobId} — the compute ` +
+            `environment supplies its own seccomp= SecurityOpt (allowed by ` +
+            `C2D_ALLOW_OPERATOR_SECCOMP_RW_BUCKET); that profile must deny the project-id ioctls ` +
+            `and file_setattr itself or the rw bucket quota can be escaped.`
+        )
+      } else if (computeSeccompOpt) {
+        CORE_LOGGER.debug(
+          `C2D: bucket-quota seccomp guard attached for job ${job.jobId} (writable bucket mount).`
+        )
+      }
       containerInfo.HostConfig.SecurityOpt = [
         'no-new-privileges',
-        ...(advancedConfig.SecurityOpt ?? [])
+        ...(computeSeccompOpt && !operatorSuppliedSeccomp ? [computeSeccompOpt] : []),
+        ...operatorSecurityOpt
       ]
       if (advancedConfig.Binds) containerInfo.HostConfig.Binds = advancedConfig.Binds
       containerInfo.HostConfig.CapDrop = ['ALL']
@@ -2913,7 +3569,73 @@ export class C2DEngineDocker extends C2DEngine {
       if (envVars.length > 0) {
         containerInfo.Env = envVars
       }
-      // persistent Storage: bind-mount bucket files into the job container (localfs backend)
+      // persistent Storage: whole-bucket mounts FIRST (user-declared buckets[]), so a
+      // per-file mount of the same bucket (below) can be deduped — the per-file target
+      // /data/persistentStorage/<bucketId>/<file> nests INSIDE the whole-bucket mount at
+      // /data/persistentStorage/<bucketId>/, and two nested bind mounts clobber. Validation
+      // (identity + ACL + dup + limit) already ran pre-escrow in validateBucketMounts.
+      const mountedBuckets = new Set<string>()
+      const ps = OceanNode.getInstance().getPersistentStorage()
+      // Re-gate rw bucket mounts, same as serviceBucketMounts: this runs from the PERSISTED
+      // job.buckets on restart / node-restart resume, bypassing validateBucketMounts' request-time
+      // rw gate. If the node resumed without enforceable quotas (probe down — e.g. no CAP_SYS_ADMIN
+      // or a filesystem without project quotas — or the per-bucket quota set to 0) an rw mount
+      // would be writable with no hard cap AND excluded from the job disk quota; and on Linux >=
+      // 6.17 the file_setattr(2) gate must also hold or the cap is escapable. rwBucketMountRestartError
+      // mirrors validateBucketMounts (C2). (ensureRwBucketQuota only verifies a specific bucket WHEN
+      // the node can hard-cap.)
+      {
+        const rwRestartError = this.rwBucketMountRestartError(job)
+        if (rwRestartError) {
+          CORE_LOGGER.error(`Job ${job.jobId}: ${rwRestartError}`)
+          await this.failJobDataProvisioning(job, rwRestartError)
+          return
+        }
+      }
+      for (const b of job.buckets ?? []) {
+        if (!ps) {
+          CORE_LOGGER.info(
+            `Job ${job.jobId}: persistent storage is not configured on this node`
+          )
+          await this.failJobDataProvisioning(
+            job,
+            'persistent storage is not configured on this node'
+          )
+          return
+        }
+        try {
+          // Materialize so the mount is a valid dockerode Mount: a localfs bind passes through
+          // unchanged; an S3 whole-bucket mount is turned into a per-job rclone volume (its writable
+          // VFS cache capped from the job disk quota). The tag names the per-job volume for the S3 case.
+          const bucketMount = await this.materializePersistentStorageMount(
+            await ps.getDockerBucketMountObject(b.bucketId, job.owner, b.mode ?? 'ro'),
+            job.jobId,
+            `bk-${b.bucketId}`,
+            this.getDiskQuota(job)
+          )
+          CORE_LOGGER.debug(
+            `Mounting bucket ${b.bucketId} (${b.mode ?? 'ro'}) to folder ${bucketMount.Target}`
+          )
+          hostConfig.Mounts.push(bucketMount)
+          mountVols[bucketMount.Target] = {}
+          mountedBuckets.add(b.bucketId)
+        } catch (e) {
+          const errMsg = e instanceof Error ? e.message : String(e)
+          CORE_LOGGER.error(
+            `Job ${job.jobId}: failed to mount bucket ${b.bucketId}: ${errMsg}`
+          )
+          await this.failJobDataProvisioning(
+            job,
+            `failed to mount bucket ${b.bucketId}: ${errMsg}`
+          )
+          return
+        }
+      }
+
+      // persistent Storage: stage per-file bucket assets into the job container (localfs + S3).
+      // Files are copied via the O_NOFOLLOW read stream and delivered with putArchive (see the
+      // SECURITY note below), never bind/volume-mounted per file, so there is no mount target to
+      // de-duplicate here. A per-file asset whose whole bucket is already mounted is skipped.
       for (const i in job.assets) {
         const asset = job.assets[i]
         // resolve the effective file object (plaintext, encrypted, or via documentId/serviceId)
@@ -2933,7 +3655,6 @@ export class C2DEngineDocker extends C2DEngine {
           await this.failJobDataProvisioning(job)
           return
         }
-        const ps = OceanNode.getInstance().getPersistentStorage()
         if (!ps) {
           CORE_LOGGER.info(
             `Job ${job.jobId} asset ${i}: persistent storage is not configured on this node`
@@ -2941,17 +3662,65 @@ export class C2DEngineDocker extends C2DEngine {
           await this.failJobDataProvisioning(job)
           return
         }
+        // A per-file asset whose bucket is already whole-mounted is accepted but its per-file
+        // mount is SKIPPED (the file is already present at the same conventional path inside
+        // the whole-bucket mount). Silent, not an error (see plan §3.4). Still validate the
+        // file exists + ACL so a missing/typo'd filename fails fast, exactly as the per-file
+        // mount did before (getFileObject runs ensureFileExists + the bucket ACL).
+        if (mountedBuckets.has(fo.bucketId)) {
+          try {
+            await ps.getFileObject(fo.bucketId, fo.fileName, job.owner)
+            CORE_LOGGER.debug(
+              `Job ${job.jobId} asset ${i}: bucket ${fo.bucketId} already whole-mounted — skipping per-file mount`
+            )
+          } catch (e) {
+            const errMsg = e instanceof Error ? e.message : String(e)
+            CORE_LOGGER.error(
+              `Job ${job.jobId} asset ${i}: file ${fo.fileName} in whole-mounted bucket ${fo.bucketId} is missing/denied: ${errMsg}`
+            )
+            await this.failJobDataProvisioning(
+              job,
+              `file ${fo.fileName} in bucket ${fo.bucketId} is missing or access denied: ${errMsg}`
+            )
+            return
+          }
+          continue
+        }
         try {
-          const bindMount = await ps.getDockerMountObject(
+          // SECURITY (symlink TOCTOU): never bind-mount the bucket file path directly. A bucket
+          // the consumer can write (an rw mount; compute runs as uid 1000, services often as
+          // root) could replace the leaf with a symlink between our check and container creation,
+          // and dockerd resolves bind sources with EvalSymlinks — the container would then receive
+          // the symlink's host target (e.g. /var/run/docker.sock), even mounted read-only. Instead
+          // copy the file through the O_NOFOLLOW read stream (getReadableStream validates the
+          // bucket ACL and refuses a planted symlink race-free at open) into the node-local /data
+          // tree, from where uploadData tars it and streams it into the container volume via
+          // putArchive — the exact delivery path every other input uses. This needs neither a
+          // host-visible bind source (the c2d scratch dir is NOT shared with the Docker daemon, so
+          // a bind from it would have no source on the host in the containerized deployment) nor an
+          // absolute source path. The file lands at /data/persistentStorage/<bucketId>/<fileName>.
+          // Works for both backends: localfs and S3 both implement getReadableStream.
+          const srcStream = await ps.getReadableStream(
             fo.bucketId,
             fo.fileName,
             job.owner
           )
-          CORE_LOGGER.debug(
-            `Mounting bucket ${fo.bucketId} to folder ${bindMount.Target}`
+          const stageDir = path.join(
+            this.getStoragePath(),
+            job.jobId,
+            'data',
+            'persistentStorage',
+            fo.bucketId
           )
-          hostConfig.Mounts.push(bindMount)
-          mountVols[bindMount.Target] = {}
+          mkdirSync(stageDir, { recursive: true })
+          const stagePath = path.join(stageDir, path.basename(fo.fileName))
+          await pipeline(srcStream, createWriteStream(stagePath, { mode: 0o444 }))
+          // match the 0o777 the other job input dirs use so the non-root container user can
+          // traverse into the staged input (see uploadData).
+          chmodSync(stageDir, 0o777)
+          CORE_LOGGER.debug(
+            `Staged bucket ${fo.bucketId} file for /data/persistentStorage/${fo.bucketId}/${fo.fileName} (delivered via putArchive)`
+          )
         } catch (e) {
           const errMsg = e instanceof Error ? e.message : String(e)
           CORE_LOGGER.error(
@@ -2967,9 +3736,11 @@ export class C2DEngineDocker extends C2DEngine {
           if (!ps) {
             throw new Error('Persistent storage is not configured on this node')
           }
-          const outputMount = await ps.getDockerOutputMountObject(
-            job.outputBucketId,
-            job.owner
+          const outputMount = await this.materializePersistentStorageMount(
+            await ps.getDockerOutputMountObject(job.outputBucketId, job.owner),
+            job.jobId,
+            'out',
+            this.getDiskQuota(job)
           )
           CORE_LOGGER.debug(
             `Mounting output bucket ${job.outputBucketId} to folder ${outputMount.Target}`
@@ -2986,8 +3757,26 @@ export class C2DEngineDocker extends C2DEngine {
         }
       }
 
-      const container = await this.createDockerContainer(containerInfo, true)
+      const { container, storageOptApplied } = await this.createDockerContainer(
+        containerInfo,
+        true
+      )
       if (container) {
+        // Turn the disk monitor OFF for this job ONLY when BOTH caps actually took (the volume
+        // size and the root StorageOpt were not stripped by a fallback) AND no writable mount
+        // escapes those caps. If a quota was stripped despite the probe, or a RW output-bucket /
+        // operator bind leaves an uncapped area, leave the flag false so monitorDiskUsage keeps
+        // enforcing (du(/) counts those mounts).
+        const uncappedWritableMount = this.hasUncappedWritableMount(hostConfig)
+        job.diskHardCapped =
+          wantHardCap && volumeQuotaApplied && storageOptApplied && !uncappedWritableMount
+        if (wantHardCap && !job.diskHardCapped) {
+          CORE_LOGGER.warn(
+            `Job ${job.jobId}: disk hard-cap requested but not fully applied — keeping the disk ` +
+              `monitor (volume=${volumeQuotaApplied}, root=${storageOptApplied}, ` +
+              `uncappedWritableMount=${uncappedWritableMount})`
+          )
+        }
         job.status = C2DStatusNumber.Provisioning
         job.statusText = C2DStatusText.Provisioning
         await this.db.updateJob(job)
@@ -3264,9 +4053,16 @@ export class C2DEngineDocker extends C2DEngine {
     }
   }
 
-  private async failJobDataProvisioning(job: DBComputeJob): Promise<void> {
+  private async failJobDataProvisioning(
+    job: DBComputeJob,
+    detail?: string
+  ): Promise<void> {
     job.status = C2DStatusNumber.DataProvisioningFailed
-    job.statusText = C2DStatusText.DataProvisioningFailed
+    // Surface the specific reason (e.g. a refused rw bucket mount) in the job's status text, not
+    // only in the node log — otherwise the caller sees a bare "Data provisioning failed".
+    job.statusText = detail
+      ? `${C2DStatusText.DataProvisioningFailed}: ${detail}`
+      : C2DStatusText.DataProvisioningFailed
     job.isRunning = false
     job.dateFinished = String(Date.now() / 1000)
     this.recordJobFinished(job)
@@ -3439,6 +4235,8 @@ export class C2DEngineDocker extends C2DEngine {
     //  - delete container
 
     this.jobImageSizes.delete(job.jobId)
+    this.bucketAccountingDisabled.delete(job.jobId)
+    this.jobBucketBytes.delete(job.jobId)
     this.releaseCpus(job.jobId)
 
     try {
@@ -3479,6 +4277,13 @@ export class C2DEngineDocker extends C2DEngine {
     } catch (e) {
       CORE_LOGGER.error(`Job ${job.jobId}: container volume not found: ${e.message}`)
     }
+    // remove any S3 persistent-storage (volume-plugin) volumes created for this job. Ordering is
+    // load-bearing: the algorithm container was stopped (PublishingResults) and removed above, and
+    // removing the last container referencing an rclone volume makes Docker unmount it, which flushes
+    // the plugin's VFS cache to S3. Combined with vfs-write-back=0s on the writable output mount (see
+    // PersistentStorageS3.buildVolumeMount), that drains any cached output writes BEFORE the volume is
+    // torn down here, so we never remove the volume with uploads still pending.
+    await this.removePersistentStorageVolumes(job.jobId)
     try {
       // remove folders
       rmSync(this.getStoragePath() + '/' + job.jobId + '/data/inputs', {
@@ -3500,6 +4305,19 @@ export class C2DEngineDocker extends C2DEngine {
         `Job ${job.jobId}: could not delete algorithms from ${this.getStoragePath()}: ${e.message}`
       )
     }
+    try {
+      // Node-local copies of per-file persistent-storage inputs (staged in ConfiguringVolumes,
+      // normally already removed by uploadData after putArchive; this covers a job that failed
+      // before uploadData ran).
+      rmSync(this.getStoragePath() + '/' + job.jobId + '/data/persistentStorage', {
+        recursive: true,
+        force: true
+      })
+    } catch (e) {
+      CORE_LOGGER.error(
+        `Job ${job.jobId}: could not delete staged bucket inputs from ${this.getStoragePath()}: ${e.message}`
+      )
+    }
   }
 
   private deleteOutputFolder(job: DBComputeJob) {
@@ -3509,7 +4327,11 @@ export class C2DEngineDocker extends C2DEngine {
     })
   }
 
-  private getDiskQuota(job: DBComputeJob): number {
+  // Accepts any job-like with a `resources` list (DBComputeJob and ServiceJob share the shape), so
+  // it can size the persistent-storage VFS cache cap for both compute jobs and on-demand services.
+  private getDiskQuota(job: {
+    resources?: Array<{ id: string; amount: number }>
+  }): number {
     if (!job.resources) return 0
 
     const diskResource = job.resources.find((resource) => resource.id === 'disk')
@@ -3531,7 +4353,31 @@ export class C2DEngineDocker extends C2DEngine {
       await new Promise((resolve) => setTimeout(resolve, 3000))
 
       // null (unmeasurable) → cache 0 so the quota check counts the whole container, as before.
-      const actualBaseSize = (await this.getContainerDiskUsage(container.id, '/')) ?? 0
+      // Subtract the whole-bucket mounts (buckets[]): they are bind-mounted under /data and a
+      // `du /` descends into them, but their content is billed against the BUCKET's own quota,
+      // not the job disk. Excluding them from BOTH the baseline and each runtime tick keeps the
+      // subtraction consistent, so only what the algorithm writes to its ephemeral disk counts.
+      const rawBaseSize = (await this.getContainerDiskUsage(container.id, '/')) ?? 0
+      const bucketBaseBytes = await this.getBucketMountsDiskUsage(job, container.id)
+      // If the buckets could not be measured at baseline, mark the job so runtime enforcement is
+      // SKIPPED (see monitorDiskUsage): we cannot separate bucket bytes from ephemeral disk, and
+      // counting a bucket-inclusive total would charge bucket growth — e.g. an rw bucket being
+      // filled — to the job. The bucket's own kernel quota still bounds the bucket. Otherwise
+      // exclude the bucket bytes from the baseline.
+      let actualBaseSize: number
+      if (bucketBaseBytes === null) {
+        // Buckets unmeasurable at baseline: baseline keeps the bucket bytes, and runtime will also
+        // count the raw (bucket-inclusive) total so the two stay consistent and the job is still
+        // ENFORCED (not skipped). A ro bucket's bytes cancel; a growing rw bucket is conservatively
+        // charged and bounded by its own quota.
+        this.bucketAccountingDisabled.add(job.jobId)
+        actualBaseSize = Math.max(0, rawBaseSize)
+      } else {
+        actualBaseSize = Math.max(0, rawBaseSize - bucketBaseBytes)
+        // Seed the last-known bucket size so a tick that cannot re-measure the buckets can fail
+        // closed by subtracting this figure rather than skipping enforcement.
+        this.jobBucketBytes.set(job.jobId, bucketBaseBytes)
+      }
       this.jobImageSizes.set(job.jobId, actualBaseSize)
 
       CORE_LOGGER.debug(
@@ -3618,18 +4464,78 @@ export class C2DEngineDocker extends C2DEngine {
     }
   }
 
+  // Total bytes under the job's whole-bucket mounts (buckets[]), measured inside the container
+  // at /data/persistentStorage/<bucketId>. Subtracted from the `du /` total (baseline + each
+  // tick) so bucket content — which carries the bucket's OWN kernel quota — never counts toward
+  // the job's priced ephemeral disk. No buckets ⇒ 0 (no extra `du`).
+  //
+  // Returns null ("unknown") if ANY bucket cannot be measured: treating an unmeasurable bucket as
+  // 0 would leave its bytes in the `du /` total and could push a well-behaved job over quota and
+  // mark it DiskQuotaExceeded. A measured 0 is a real value and stays valid. Each scan is bounded
+  // by a timeout so one stalled bucket cannot hang the engine loop; the scans run in parallel
+  // (after the root scan), so N buckets cost ~one timeout, not N * timeout — a serial loop would
+  // stall this tick for up to MAX_BUCKET_MOUNTS * MANIFEST_DU_TIMEOUT_MS. On an unknown sample the
+  // caller does NOT skip enforcement (that was A3): it falls back to the last-known bucket size, so
+  // a tenant cannot switch off the job's disk limit by forcing this scan to time out.
+  private async getBucketMountsDiskUsage(
+    job: DBComputeJob,
+    containerName: string,
+    timeoutMs: number = MANIFEST_DU_TIMEOUT_MS
+  ): Promise<number | null> {
+    // getContainerDiskUsage catches its own errors and resolves to null (never rejects), so
+    // Promise.all cannot produce an unhandled rejection here.
+    const usage = await Promise.all(
+      (job.buckets ?? []).map((b) =>
+        this.getContainerDiskUsage(
+          containerName,
+          `/data/persistentStorage/${b.bucketId}`,
+          timeoutMs
+        )
+      )
+    )
+    let total = 0
+    for (const bytes of usage) {
+      if (bytes === null) return null // unknown: do not treat as empty
+      if (bytes > 0) total += bytes
+    }
+    return total
+  }
+
+  // A writable mount the hard caps do NOT bound. The caps cover exactly two areas: the container
+  // root (HostConfig.StorageOpt) and the /data volume (DriverOpts size). Any OTHER writable mount
+  // escapes both — a RW output-bucket bind at /data/outputs, or a writable operator
+  // advancedConfig.Binds entry. Such a mount must keep the du/df monitor ON (which sizes du(/),
+  // so it counts these): turning it off would leave that area unbounded under the rented disk.
+  // Read-only mounts (e.g. input-bucket binds) and the capped /data volume do not count.
+  private hasUncappedWritableMount(hostConfig: HostConfig): boolean {
+    const mountUncapped = (hostConfig.Mounts ?? []).some(
+      (m) => m.ReadOnly === false && m.Target !== '/data'
+    )
+    // Bind string: "src:dst[:opts]"; writable unless its comma-separated opts include "ro".
+    const bindUncapped = (hostConfig.Binds ?? []).some(
+      (b) => !b.split(':').slice(2).join(':').split(',').includes('ro')
+    )
+    return mountUncapped || bindUncapped
+  }
+
   // Returns whether the job may keep running, plus the measured algorithm disk usage in
   // bytes (undefined when there is no disk quota to measure against). The byte figure is
   // reused by the metrics collector so it does not run a second `du`.
   private async monitorDiskUsage(
     job: DBComputeJob
   ): Promise<{ canContinue: boolean; usedBytes?: number }> {
+    // Hard-capped jobs are enforced by the filesystem quota, not this sampler: skip the
+    // expensive du(/) AND the quota-stop branch entirely. Disk-full surfaces as an in-container
+    // ENOSPC (the workload keeps running / may crash on its own), never a DiskQuotaExceeded stop.
+    // Gated on the CURRENT capability too, not just the persisted flag: if the daemon lost
+    // quotas (or the operator forced DISK_HARD_CAP off) mid-job, the monitor resumes at once.
+    if (job.diskHardCapped && this.isDiskHardCapActive()) return { canContinue: true }
     const diskQuota = this.getDiskQuota(job)
     if (diskQuota <= 0) return { canContinue: true }
 
     const containerName = job.jobId + '-algoritm'
-    const totalUsage = await this.getContainerDiskUsage(containerName, '/')
-    if (totalUsage === null) {
+    const rawTotalUsage = await this.getContainerDiskUsage(containerName, '/')
+    if (rawTotalUsage === null) {
       // Unmeasurable this tick (container already exited, or `du` unreadable). Enforcing a
       // quota on a number we do not have would be wrong, and reporting it as 0 would wipe the
       // last known figure off the snapshot — so report "unknown" and let the job continue.
@@ -3637,6 +4543,40 @@ export class C2DEngineDocker extends C2DEngine {
         `[metrics] job ${job.jobId}: disk usage unmeasurable this tick — keeping the last known figure`
       )
       return { canContinue: true }
+    }
+    // Exclude the whole-bucket mounts, same as the baseline (see measureContainerBaseSize): a
+    // bucket's bytes are billed against the bucket's own quota, so an rw bucket the algorithm
+    // fills (or one another authorized writer grows) must not be charged to the job's disk.
+    let totalUsage: number
+    if (!job.buckets?.length) {
+      totalUsage = rawTotalUsage // no bucket mounts to separate out
+    } else if (this.bucketAccountingDisabled.has(job.jobId)) {
+      // Buckets exist but could not be measured at baseline, so their bytes cannot be separated out.
+      // We FAIL CLOSED by enforcing against the raw (bucket-inclusive) total rather than skipping —
+      // the baseline also included the bucket bytes, so for a read-only bucket they cancel and only
+      // the algorithm's ephemeral disk is charged. (Skipping here was A3: a tenant mounting a ro
+      // bucket pre-filled with enough files to make `du` time out could switch off enforcement and
+      // leave the writable layer unbounded.) A growing rw bucket is conservatively charged and is
+      // itself bounded by its own kernel quota.
+      totalUsage = rawTotalUsage
+    } else {
+      let bucketBytes = await this.getBucketMountsDiskUsage(job, containerName)
+      if (bucketBytes === null) {
+        // Unknown this tick (e.g. a `du` timeout a tenant can force with a bucket full of files).
+        // Do NOT skip enforcement — that was the A3 hole. Fail closed: subtract the LAST-KNOWN
+        // bucket size (seeded at baseline, refreshed on every measured tick) so the ephemeral disk
+        // stays bounded. For a ro bucket the last-known figure is exact; for a growing rw bucket it
+        // slightly under-counts growth, which the bucket's own quota bounds anyway.
+        bucketBytes = this.jobBucketBytes.get(job.jobId) ?? 0
+        CORE_LOGGER.debug(
+          `[metrics] job ${job.jobId}: bucket disk usage unmeasurable this tick — enforcing with ` +
+            `the last-known bucket size (${bucketBytes} bytes) instead of skipping`
+        )
+      } else {
+        // Remember this measurement for a future tick that cannot measure (fail-closed fallback).
+        this.jobBucketBytes.set(job.jobId, bucketBytes)
+      }
+      totalUsage = Math.max(0, rawTotalUsage - bucketBytes)
     }
     const baseImageSize = this.jobImageSizes.get(job.jobId) || 0
     const algorithmUsage = Math.max(0, totalUsage - baseImageSize)
@@ -3975,7 +4915,13 @@ export class C2DEngineDocker extends C2DEngine {
         return false
       }
       const firstSample = !job.runtimeMetrics
-      const raw = await sampleContainerMetrics(this.docker, job.jobId + '-algoritm')
+      // Hard-capped jobs have the du monitor off and pass no measured usedBytes, which would
+      // otherwise snapshot disk as 0. Inspect with size:true (cheap, no du) so buildSnapshot can
+      // fall back to SizeRw (the writable layer); the quota'd /data volume is not in SizeRw, so
+      // this reports the container's own writes, not the full volume — good enough for metrics.
+      const raw = await sampleContainerMetrics(this.docker, job.jobId + '-algoritm', {
+        size: !!job.diskHardCapped
+      })
       if (!raw) return false
       const snap = buildSnapshot(
         raw,
@@ -4651,14 +5597,430 @@ export class C2DEngineDocker extends C2DEngine {
     }
   }
 
-  // Bind-mount for the job's output bucket, when it has one. Throws instead of returning an
-  // empty list: an unmounted container silently re-downloads its models and writes results
-  // nowhere, so a mount failure must fail the start/restart.
-  private async serviceOutputMounts(job: ServiceJob): Promise<DockerMountObject[]> {
-    if (!job.outputBucketId) return []
+  // Bind-mounts for a service: its output bucket (at /data/outputs) plus any user-declared
+  // whole buckets[] (at /data/persistentStorage/<bucketId>/, RO or RW). Throws instead of
+  // returning a partial list: an unmounted container silently re-downloads its models and
+  // writes results nowhere, so a mount failure must fail the start/restart. Whole-bucket
+  // mounts are appended after the output mount; services have no per-file PS mounts today, so
+  // no dedup is needed (see plan §3.5). Carried over unchanged on restart (both call sites
+  // read the persisted job).
+  // Re-gate for WRITABLE bucket mounts rebuilt from a PERSISTED job on restart / node-restart
+  // resume, where validateBucketMounts' request-time checks no longer run. Returns an error string
+  // to fail the (re)start with, or null when the rw mounts may be recreated. Mirrors
+  // compute/utils.ts validateBucketMounts so a restart cannot admit an rw mount the request path
+  // would have refused:
+  //   (1) buckets[] rw mounts are EXCLUDED from the job's disk accounting, so they require a
+  //       kernel-enforced per-bucket quota (the output bucket is counted against the job disk and so
+  //       does not); and
+  //   (2) ANY rw mount (a buckets[] rw entry OR the output bucket, always rw) needs the
+  //       file_setattr(2) re-tag to be blockable on Linux >= 6.17 when per-bucket quotas are in
+  //       effect and the guard is relied upon — otherwise its quota is not a real hard cap. This is
+  //       the C2 gap: the restart paths used to check only (1) and silently recreated an rw mount
+  //       that the request-time gate (which also checks C2D_SECCOMP_FILE_SETATTR_SUPPORTED) refuses.
+  private rwBucketMountRestartError(job: {
+    buckets?: { mode?: string }[]
+    outputBucketId?: string
+  }): string | null {
+    const ps = OceanNode.getInstance().getPersistentStorage()
+    const bucketsWantRw = (job.buckets ?? []).some((b) => (b?.mode ?? 'ro') === 'rw')
+    const hasOutputBucket = !!job.outputBucketId
+    if (!bucketsWantRw && !hasOutputBucket) return null
+    if (!ps) return 'persistent storage is not configured on this node'
+    if (bucketsWantRw) {
+      if (!ps.canBoundRwMounts()) {
+        return (
+          'read-write bucket mounts cannot be bounded on this node (localfs needs a kernel-enforced ' +
+          'per-bucket disk quota); refusing to recreate the writable mount'
+        )
+      }
+    }
+    const cfg = this.getConfig()
+    // Kernel-quota state only (localfs): the file_setattr guard below protects a kernel project-id
+    // re-tag, which does not exist on S3 — so this stays keyed on the kernel quota, not canBoundRwMounts.
+    const quotaInEffect =
+      !!getQuotaRuntimeSupport()?.ok && (ps.hasPerBucketQuota?.() ?? false)
+    if (quotaInEffect) {
+      const guardRelied = isBucketQuotaSeccompEnabled(cfg?.c2dBucketSeccompGuard, true)
+      if (
+        guardRelied &&
+        !fileSetattrGuardEffective(cfg?.c2dSeccompFileSetattrSupported)
+      ) {
+        return (
+          'read-write bucket mounts are refused on this Linux >= 6.17 host: the per-bucket quota ' +
+          'guard cannot confirm the container runtime blocks file_setattr(2) (needs libseccomp ' +
+          '>= 2.6.1); set C2D_SECCOMP_FILE_SETATTR_SUPPORTED=true after confirming `runc --version`'
+        )
+      }
+    }
+    return null
+  }
+
+  // C10 services pass: fire-and-forget (so a slow on-chain ACL read never stalls the tick). Stops a
+  // running service whose bucket was quarantined or whose owner's ACL was revoked, reusing
+  // doStopService so escrow settles via the normal stop path. release=true frees ports (terminal).
+  // The decision itself is the pure bucketPolicyStopReason (see components/c2d/bucketPolicy.ts).
+  private async enforceRunningServiceBucketPolicies(
+    services: ServiceJob[]
+  ): Promise<void> {
+    for (const svc of services) {
+      const mounts = jobBucketMounts(svc)
+      if (mounts.length === 0) continue
+      let reason: string | null = null
+      try {
+        reason = await bucketPolicyStopReason(
+          OceanNode.getInstance().getPersistentStorage(),
+          this.bucketPolicyAclCheckedAt,
+          svc.serviceId,
+          svc.owner,
+          mounts,
+          true
+        )
+      } catch {
+        continue // never let one service's check abort the pass
+      }
+      if (!reason) continue
+      if (!(await this.tryAcquireServiceLifecycleLock(svc.serviceId))) continue
+      try {
+        CORE_LOGGER.warn(`Service ${svc.serviceId}: stopping — ${reason} (C10)`)
+        await this.doStopService(svc.serviceId, svc.owner, false, true)
+      } catch (e: any) {
+        CORE_LOGGER.error(`C10 stop ${svc.serviceId} failed: ${e?.message ?? e}`)
+      } finally {
+        await this.releaseServiceLifecycleLock(svc.serviceId)
+      }
+    }
+  }
+
+  private async serviceBucketMounts(job: ServiceJob): Promise<DockerMountObject[]> {
+    const mounts: DockerMountObject[] = []
+    if (!job.outputBucketId && !(job.buckets && job.buckets.length > 0)) return mounts
     const ps = OceanNode.getInstance().getPersistentStorage()
     if (!ps) throw new Error('Persistent storage is not configured on this node')
-    return [await ps.getDockerOutputMountObject(job.outputBucketId, job.owner)]
+    if (job.outputBucketId) {
+      mounts.push(await ps.getDockerOutputMountObject(job.outputBucketId, job.owner))
+    }
+    // This path reads the PERSISTED job.buckets and runs on restart (and node-restart resume),
+    // bypassing the request-time rw gate in validateBucketMounts. If the node restarted on
+    // quota-incapable storage (kernel quotas unavailable, or the per-bucket quota turned off)
+    // an rw mount would be writable with no hard cap — exactly the host-disk-exhaustion DoS the
+    // start-time gate prevents — and on Linux >= 6.17 the file_setattr(2) gate must also hold.
+    // rwBucketMountRestartError mirrors validateBucketMounts (C2); refuse to recreate otherwise.
+    const rwRestartError = this.rwBucketMountRestartError(job)
+    if (rwRestartError) {
+      throw new Error(rwRestartError)
+    }
+    for (const b of job.buckets ?? []) {
+      mounts.push(
+        await ps.getDockerBucketMountObject(b.bucketId, job.owner, b.mode ?? 'ro')
+      )
+    }
+    return mounts
+  }
+
+  // Docker named volume backing a service's persistent cache (SERVICE_CACHE_PATH). One per
+  // service, stable across restarts; the prefix lets the backstop sweep find orphans by name.
+  private serviceCacheVolumeName(serviceId: string): string {
+    return SERVICE_CACHE_VOLUME_PREFIX + serviceId
+  }
+
+  // Whether the given environment offers the persistent cache. Enabled unless the operator set
+  // features.serviceCache to false (undefined/true both mean enabled). Callers already holding
+  // the resolved env pass it in to avoid re-finding it.
+  private serviceCacheEnabled(env?: ComputeEnvironment): boolean {
+    return env?.features?.serviceCache !== false
+  }
+
+  // This node's identity, stamped on every cache volume so a shared-daemon sweep can tell its
+  // own volumes from another node's. Uses the same instanceId the node metrics use; falls back
+  // to the C2D cluster hash when the OceanNode singleton is not available (e.g. unit tests).
+  private serviceCacheNodeId(): string {
+    try {
+      const id = OceanNode.getInstance()?.getInstanceId?.()
+      if (id) return id
+    } catch {}
+    return this.getC2DConfig().hash
+  }
+
+  // RW mount of the cache volume at SERVICE_CACHE_PATH, or [] when disabled for the env. Pure:
+  // it does not create the volume (ensureServiceCacheVolume does). The volume is an RW,
+  // disk-backed mount, so serviceDiskMounts/fetchVolumeSizes already count it against the
+  // rented `disk` resource — there is no separate accounting.
+  private serviceCacheMount(
+    job: ServiceJob,
+    env?: ComputeEnvironment
+  ): NonNullable<HostConfig['Mounts']> {
+    if (!this.serviceCacheEnabled(env)) return []
+    return [
+      {
+        Type: 'volume',
+        Source: this.serviceCacheVolumeName(job.serviceId),
+        Target: SERVICE_CACHE_PATH,
+        ReadOnly: false
+      }
+    ]
+  }
+
+  // Creates the labeled cache volume if it does not yet exist, then chmods it 777 on EVERY
+  // start. chmod is idempotent (harmless on an existing dir) and must run every time: gating
+  // it on "volume is new" would permanently lose a chmod that failed, timed out, or was
+  // interrupted by a crash on an earlier start, leaving a non-root workload unable to write.
+  // Best-effort throughout: a create or chmod failure is logged, never fatal.
+  // Returns whether the cache volume is quota-capped, so the caller can decide job.diskHardCapped
+  // truthfully. When quotaGb > 0 a newly created volume is given a size DriverOpt; an EXISTING
+  // volume cannot be re-quota'd (volume opts are immutable), so its cap state is taken from the
+  // persisted job.diskHardCapped (the outcome recorded when it was first created).
+  // `ready` tells the caller whether a LABELED cache volume now exists and may be mounted. When
+  // false the caller must NOT mount the cache: attaching a name Docker does not know would make
+  // Docker auto-create an UNLABELED volume, which the node-scoped sweep (shared-daemon safety)
+  // can never reclaim — a leak after the service expires. Starting without the (best-effort)
+  // persistent cache is the safe degradation; the workload just writes to the container root.
+  private async ensureServiceCacheVolume(
+    job: ServiceJob,
+    env?: ComputeEnvironment,
+    quotaGb?: number
+  ): Promise<{ quotaApplied: boolean; ready: boolean }> {
+    if (!this.serviceCacheEnabled(env)) return { quotaApplied: false, ready: false }
+    const name = this.serviceCacheVolumeName(job.serviceId)
+    let info: any = null
+    try {
+      info = await this.docker.getVolume(name).inspect()
+    } catch (e: any) {
+      if (e?.statusCode !== 404) {
+        // Inspect failed for a non-404 reason: we cannot confirm a labeled volume, so do NOT
+        // mount (avoid adopting / auto-creating an unsweeepable volume).
+        CORE_LOGGER.warn(
+          `service ${job.serviceId}: could not inspect cache volume ${name}: ${
+            e?.message ?? e
+          } — starting without the persistent cache`
+        )
+        return { quotaApplied: false, ready: false }
+      }
+      info = null // 404 ⇒ absent
+    }
+    let quotaApplied = false
+    if (!info) {
+      const spec: VolumeCreateOptions = {
+        Name: name,
+        Labels: {
+          [SERVICE_CACHE_VOLUME_LABEL]: job.serviceId,
+          [SERVICE_CACHE_NODE_LABEL]: this.serviceCacheNodeId()
+        }
+      }
+      if (quotaGb && quotaGb > 0) spec.DriverOpts = diskQuotaDriverOpts(quotaGb)
+      const { created, quotaApplied: applied } = await this.createDockerVolume(spec, true)
+      if (!created) {
+        // Could not create the LABELED volume. Report not-ready so the caller skips the mount:
+        // mounting the name would have Docker auto-create an UNLABELED volume the sweep cannot
+        // reclaim. The service starts without the persistent cache (a root workload is fine).
+        CORE_LOGGER.warn(
+          `service ${job.serviceId}: could not create cache volume ${name} — starting without the persistent cache (not mounting an unlabeled volume)`
+        )
+        return { quotaApplied: false, ready: false }
+      }
+      quotaApplied = applied
+      // Re-inspect the created volume: `docker volume create` on a pre-existing name (a
+      // shared-daemon race between our 404 and this create) returns that volume WITHOUT applying
+      // our label spec, so we must confirm the labels rather than trust `created`.
+      try {
+        info = await this.docker.getVolume(name).inspect()
+      } catch {
+        info = null
+      }
+    } else {
+      // Existing volume: its quota was fixed at creation and is recorded on the prior flag.
+      quotaApplied = !!job.diskHardCapped
+    }
+    // Mount only a volume that carries THIS node's labels. An unlabeled or foreign-node volume
+    // (left by older code, or owned by another node on a shared daemon) is NOT reclaimable by
+    // this node's label-scoped sweep, so mounting it would leak after the service expires.
+    if (!this.cacheVolumeHasOwnLabels(info, job.serviceId)) {
+      CORE_LOGGER.warn(
+        `service ${job.serviceId}: cache volume ${name} is missing this node's labels — starting without the persistent cache (would not be reclaimable by the sweep)`
+      )
+      return { quotaApplied: false, ready: false }
+    }
+    await this.chmodServiceCacheVolume(job, name)
+    return { quotaApplied, ready: true }
+  }
+
+  // A cache volume is "ours" (and so reclaimable by the node-scoped sweep, which filters on
+  // SERVICE_CACHE_NODE_LABEL) only when it carries BOTH this service's id and this node's id.
+  private cacheVolumeHasOwnLabels(info: any, serviceId: string): boolean {
+    const labels = info?.Labels ?? {}
+    return (
+      labels[SERVICE_CACHE_VOLUME_LABEL] === serviceId &&
+      labels[SERVICE_CACHE_NODE_LABEL] === this.serviceCacheNodeId()
+    )
+  }
+
+  // chmod 777 the cache volume via a short-lived one-shot container. A named volume's
+  // mountpoint is root-owned and (node-in-Docker) not reachable on the host, so it cannot be
+  // chmod'ed the way the output bucket's host path is. Runs as root (User 0:0) so chmod on the
+  // root-owned volume root succeeds regardless of the image's default USER — which is why the
+  // service's own image is almost always enough. Falls back to a tiny helper image only if one
+  // is ALREADY local (never pulls).
+  private async chmodServiceCacheVolume(
+    job: ServiceJob,
+    volumeName: string
+  ): Promise<void> {
+    const [mount] = [
+      {
+        Type: 'volume' as const,
+        Source: volumeName,
+        Target: SERVICE_CACHE_PATH,
+        ReadOnly: false
+      }
+    ]
+    for (const image of [job.containerImage, ...SERVICE_CACHE_CHMOD_FALLBACK_IMAGES]) {
+      if (!image) continue
+      // Never pull anything just to chmod: a fallback image is used only when already local.
+      if (image !== job.containerImage && !(await this.imageExistsLocally(image)))
+        continue
+      try {
+        await this.runOneShotCacheChmod(image, mount, job.serviceId)
+        return
+      } catch (e: any) {
+        CORE_LOGGER.warn(
+          `service ${job.serviceId}: chmod 777 ${SERVICE_CACHE_PATH} via image ${image} failed: ${
+            e?.message ?? e
+          }`
+        )
+      }
+    }
+    CORE_LOGGER.warn(
+      `service ${job.serviceId}: could not chmod ${SERVICE_CACHE_PATH} on the cache volume — ` +
+        `a non-root workload may be unable to write to it (a root workload is unaffected)`
+    )
+  }
+
+  private async imageExistsLocally(image: string): Promise<boolean> {
+    try {
+      await this.docker.getImage(image).inspect()
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  // Runs `chmod 777 <path>` as root in a throwaway container with the volume attached, then
+  // removes it. Resource-boxed (memory/cpu/pids) and locked down (no network, all caps
+  // dropped, no-new-privileges) so a tenant image whose `chmod` is a trojan cannot do harm in
+  // its short life. Throws on a non-zero exit so chmodServiceCacheVolume falls through to the
+  // next image. AutoRemove reaps the container even if the node dies before the finally block.
+  private async runOneShotCacheChmod(
+    image: string,
+    mount: NonNullable<HostConfig['Mounts']>[number],
+    serviceId: string
+  ): Promise<void> {
+    const container = await this.docker.createContainer({
+      Image: image,
+      Entrypoint: ['chmod', '777', SERVICE_CACHE_PATH],
+      Cmd: [],
+      User: '0:0',
+      Labels: { [SERVICE_CACHE_VOLUME_LABEL]: serviceId },
+      HostConfig: {
+        Mounts: [mount],
+        NetworkMode: 'none',
+        AutoRemove: true,
+        CapDrop: ['ALL'],
+        SecurityOpt: ['no-new-privileges'],
+        Memory: SERVICE_CACHE_CHMOD_MEMORY_BYTES,
+        NanoCpus: SERVICE_CACHE_CHMOD_NANO_CPUS,
+        PidsLimit: SERVICE_CACHE_CHMOD_PIDS_LIMIT
+      }
+    })
+    let timer: NodeJS.Timeout | undefined
+    try {
+      await container.start()
+      const result: any = await Promise.race([
+        container.wait(),
+        new Promise((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('chmod helper timed out')),
+            SERVICE_CACHE_CHMOD_TIMEOUT_MS
+          )
+        })
+      ])
+      const code = result?.StatusCode
+      if (typeof code === 'number' && code !== 0) {
+        throw new Error(`chmod helper exited with status ${code}`)
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
+      // AutoRemove usually reaps it already, so a 404 here is the expected path (benign).
+      await container.remove({ force: true }).catch((e) => {
+        logDockerCleanupError(
+          e,
+          `service ${serviceId}: chmod helper container remove: ${e.message}`
+        )
+      })
+    }
+  }
+
+  // Removes a service's cache volume. Best-effort: never throws. Returns true only when a
+  // volume was actually removed (a 404/already-gone is not a removal). The caller MUST have
+  // removed the container first — Docker refuses to remove a volume still attached to one.
+  private async removeServiceCacheVolume(serviceId: string): Promise<boolean> {
+    const name = this.serviceCacheVolumeName(serviceId)
+    try {
+      await this.docker.getVolume(name).remove()
+      CORE_LOGGER.debug(`service ${serviceId}: removed cache volume ${name}`)
+      return true
+    } catch (e: any) {
+      if (e?.statusCode === 404) {
+        CORE_LOGGER.debug(`service ${serviceId}: cache volume ${name} already gone`)
+        return false
+      }
+      CORE_LOGGER.error(
+        `service ${serviceId}: failed to remove cache volume ${name}: ${e?.message ?? e}`
+      )
+      return false
+    }
+  }
+
+  // Backstop: remove any of THIS node's ocean-svc-cache-* volumes whose service row is Expired
+  // or gone. Guards against a failed expiry delete or a crash between container and volume
+  // removal. Scoped to this node's instance label (SERVICE_CACHE_NODE_LABEL): on a daemon
+  // shared by several nodes, a volume without this node's label is NEVER touched — another
+  // node's stopped-but-paid cache must not be wiped.
+  private async sweepOrphanedServiceCacheVolumes(): Promise<number> {
+    let removed = 0
+    const nodeId = this.serviceCacheNodeId()
+    let list: Dockerode.VolumeInspectInfo[]
+    try {
+      const result = await this.docker.listVolumes({
+        filters: { label: [`${SERVICE_CACHE_NODE_LABEL}=${nodeId}`] }
+      })
+      list = result?.Volumes ?? []
+    } catch (e: any) {
+      CORE_LOGGER.warn(`service cache sweep: listVolumes failed: ${e?.message ?? e}`)
+      return 0
+    }
+    for (const vol of list) {
+      const name = vol?.Name
+      if (!name || !name.startsWith(SERVICE_CACHE_VOLUME_PREFIX)) continue
+      // Defensive: only this node's own volumes, even if the daemon ignored the filter.
+      if (vol.Labels?.[SERVICE_CACHE_NODE_LABEL] !== nodeId) continue
+      const serviceId =
+        vol.Labels?.[SERVICE_CACHE_VOLUME_LABEL] ||
+        name.slice(SERVICE_CACHE_VOLUME_PREFIX.length)
+      if (!serviceId) continue
+      try {
+        const [job] = await this.db.getServiceJob(serviceId)
+        // A live reservation (any non-Expired status) keeps its cache: only expiry or a row
+        // that no longer exists frees it.
+        if (job && job.status !== ServiceStatusNumber.Expired) continue
+        if (await this.removeServiceCacheVolume(serviceId)) removed++
+      } catch (e: any) {
+        CORE_LOGGER.warn(
+          `service cache sweep: could not reconcile volume ${name}: ${e?.message ?? e}`
+        )
+      }
+    }
+    if (removed > 0) {
+      CORE_LOGGER.info(`service cache sweep: removed ${removed} orphaned cache volume(s)`)
+    }
+    return removed
   }
 
   private getServiceOutputsFolder(serviceId: string): string {
@@ -4927,16 +6289,44 @@ export class C2DEngineDocker extends C2DEngine {
   // patch copied in. When the copy fails (read-only rootfs, a file at /ocean in the image,
   // …) the never-started container is replaced by one created without the patch, before
   // anything else is copied into it.
+  // Returns the created container plus whether the requested HostConfig.StorageOpt (the root
+  // disk hard-cap) survived. It is stripped and retried on a storage-driver that does not
+  // support it, so the caller records the REAL cap outcome. Non-storage-opt create errors still
+  // throw, exactly as before, so the start/restart flow surfaces the real failure.
   private async createServiceContainer(
     serviceId: string,
     plan: ServiceHfPlan,
     build: (spec: ServiceHfContainerSpec) => ContainerCreateOptions
-  ): Promise<Dockerode.Container> {
-    const container = await this.docker.createContainer(build(plan))
-    if (!plan.patch) return container
+  ): Promise<{ container: Dockerode.Container; storageOptApplied: boolean }> {
+    const create = async (
+      opts: ContainerCreateOptions
+    ): Promise<{ container: Dockerode.Container; storageOptApplied: boolean }> => {
+      const requested = !!opts.HostConfig?.StorageOpt
+      try {
+        return {
+          container: await this.docker.createContainer(opts),
+          storageOptApplied: requested
+        }
+      } catch (e: any) {
+        if (requested && isStorageOptUnsupportedError(String(e?.message))) {
+          CORE_LOGGER.error(
+            `service ${serviceId}: root disk limit not supported by storage driver ` +
+              `(${e.message}), retrying without HostConfig.StorageOpt`
+          )
+          delete opts.HostConfig.StorageOpt
+          return {
+            container: await this.docker.createContainer(opts),
+            storageOptApplied: false
+          }
+        }
+        throw e
+      }
+    }
+    const first = await create(build(plan))
+    if (!plan.patch) return first
     try {
-      await injectHfPatch(container, plan.patch)
-      return container
+      await injectHfPatch(first.container, plan.patch)
+      return first
     } catch (e) {
       CORE_LOGGER.error(
         `service ${serviceId}: cannot copy the HF client patch in (${e?.message}) — ` +
@@ -4944,17 +6334,17 @@ export class C2DEngineDocker extends C2DEngine {
       )
     }
     try {
-      await container.remove({ force: true, v: true })
+      await first.container.remove({ force: true, v: true })
     } catch (e) {
       // Keep it rather than leak it: its only extra is a PYTHONPATH entry for a dir that
       // does not exist, which Python ignores.
       CORE_LOGGER.error(
-        `service ${serviceId}: cannot remove container ${container.id} (${e?.message}) — ` +
+        `service ${serviceId}: cannot remove container ${first.container.id} (${e?.message}) — ` +
           `starting it without the patch file`
       )
-      return container
+      return first
     }
-    return this.docker.createContainer(build(plan.withoutPatch))
+    return await create(build(plan.withoutPatch))
   }
 
   // Handler-facing: persist the initial Starting record and return immediately so the HTTP
@@ -4980,7 +6370,8 @@ export class C2DEngineDocker extends C2DEngine {
     metadata?: DBComputeJobMetadata,
     outputBucketId?: string,
     requestedHostPorts?: Record<string, number>,
-    secureTls?: number[]
+    secureTls?: number[],
+    buckets?: BucketMount[]
   ): Promise<ServiceJob | null> {
     validateJobMetadataSize(metadata)
     const containerImage = resolveServiceImage(
@@ -5017,6 +6408,7 @@ export class C2DEngineDocker extends C2DEngine {
       userData, // stored as received (ECIES-encrypted); decrypted transiently at container start
       metadata,
       outputBucketId,
+      ...(buckets && buckets.length > 0 ? { buckets } : {}),
       resources: resources.map((r) => ({ id: r.id, amount: r.amount })),
       payment
     }
@@ -5150,6 +6542,14 @@ export class C2DEngineDocker extends C2DEngine {
     let network: Dockerode.Network | null = null
     let container: Dockerode.Container | null = null
     try {
+      // Prepare the bucket mounts (existence + ACL + rw-quota + chmod) BEFORE any escrow
+      // operation. serviceBucketMounts can fail — a bucket dir missing after a storage move, or
+      // an rw bucket that cannot be hard-capped — and the catch below can only refund a lock that
+      // was never claimed; a failure AFTER claimLock would strand the consumer's payment. Running
+      // it pre-lock means such a failure costs the consumer nothing. The returned descriptors are
+      // re-authorized after the image step (see below) and then reused at container build.
+      let bucketMounts = await this.serviceBucketMounts(job)
+
       // 1. LOCKING — lock the consumer's funds in escrow (refundable until claimed).
       job.status = ServiceStatusNumber.Locking
       job.statusText = ServiceStatusText[ServiceStatusNumber.Locking]
@@ -5238,6 +6638,35 @@ export class C2DEngineDocker extends C2DEngine {
         }
       } catch (e: any) {
         imageError = e
+      }
+
+      // Refresh bucket authorization AFTER the (possibly minutes-long) image step and BEFORE the
+      // claim. The preflight above ran before the lock; a consumer can lose access to a shared
+      // (output) bucket during the image pull/build — sharing turned off, removed from an access
+      // list, or the bucket deleted. Re-assert it on FRESH descriptors so the container is never
+      // built on a now-unauthorized mount. The lock is still unclaimed here, so a refusal cancels
+      // it and refunds the consumer — never a charge-without-service. (start/extend/restart all
+      // re-check access to the mounted buckets.)
+      if (!imageError) {
+        try {
+          bucketMounts = await this.serviceBucketMounts(job)
+        } catch (e: any) {
+          job.payment.cancelTx = await this.safeCancelLock(
+            chainId,
+            serviceId,
+            token,
+            job.owner,
+            job.payment.lockTx
+          )
+          job.status = ServiceStatusNumber.Error
+          job.statusText = `Bucket access revoked before service start: ${e.message}`
+          await this.db.updateServiceJob(job)
+          for (const p of reservedPinned) releaseHostPort(p)
+          CORE_LOGGER.warn(
+            `startService ${serviceId} bucket re-authorization failed after image step (lock refunded): ${e.message}`
+          )
+          return
+        }
       }
 
       // 3. PAYMENT — claim the lock on success, or cancel it (refund the consumer) if the
@@ -5357,8 +6786,54 @@ export class C2DEngineDocker extends C2DEngine {
         job.environment
       )
 
-      const outputMounts = await this.serviceOutputMounts(job)
+      // Materialize the bucket mounts (output bucket + user buckets[], from serviceBucketMounts):
+      // a localfs mount is a bind and passes through unchanged; an S3 mount becomes a real
+      // per-service Docker volume (rclone). Done here, before the sync `build`, because
+      // materialize is async. serviceBucketMounts already covers the output bucket, so there is no
+      // separate serviceOutputMounts step.
+      const materializedBucketMounts = await Promise.all(
+        bucketMounts.map((m, idx) =>
+          this.materializePersistentStorageMount(
+            m,
+            serviceId,
+            `bk${idx}`,
+            this.getDiskQuota(job)
+          )
+        )
+      )
+      // Persistent per-service cache at SERVICE_CACHE_PATH. Created (+ chmod 777) here on
+      // first start; a restart re-attaches the same volume with its data intact. Counts
+      // against the rented disk.
+      const cacheEnv = this.envs?.find((e) => e.id === job.environment)
+      // Disk hard-cap: when the daemon's quotas were confirmed, cap the cache volume AND the
+      // container root at the full rented disk, and (once both caps take) turn the monitor off.
+      // Refused when the image declares any VOLUME other than /tmp/cache_bucket (the only capped
+      // mount): that volume would be uncapped with the monitor off, so we keep the monitor.
+      const diskGb = job.resources?.find((r) => r.id === 'disk')?.amount ?? 0
+      // Only hard-cap when the cache is enabled: the ~2x cap design caps BOTH the container root
+      // and the cache volume. With the cache off there is no cache volume, so requesting a root
+      // StorageOpt while the monitor stays on (cacheQuotaApplied is false) would mix a capped area
+      // with the sampling monitor. Keep the historical monitor-only behaviour instead.
+      const wantHardCap =
+        this.isDiskHardCapActive() &&
+        this.serviceCacheEnabled(cacheEnv) &&
+        diskGb > 0 &&
+        (await this.imageHasOnlyCappedVolumes(job.containerImage, [SERVICE_CACHE_PATH]))
+      const { quotaApplied: cacheQuotaApplied, ready: cacheReady } =
+        await this.ensureServiceCacheVolume(
+          job,
+          cacheEnv,
+          wantHardCap ? diskGb : undefined
+        )
+      // Only mount when a LABELED volume is ready — otherwise Docker would auto-create an
+      // unlabeled, unsweepable one (see ensureServiceCacheVolume).
+      const cacheMounts = cacheReady ? this.serviceCacheMount(job, cacheEnv) : []
       const hfPlan = await this.serviceHfPlan(job.containerImage, env, serviceId)
+      const svcSeccompOpt = this.bucketQuotaSeccompOpt(this.jobHasRwBucketMount(job))
+      if (svcSeccompOpt)
+        CORE_LOGGER.debug(
+          `C2D: bucket-quota seccomp guard attached for service ${job.serviceId} (writable bucket mount).`
+        )
       const build = (spec: ServiceHfContainerSpec): ContainerCreateOptions => ({
         Image: job.containerImage,
         Cmd: cmd,
@@ -5372,18 +6847,30 @@ export class C2DEngineDocker extends C2DEngine {
           CpusetCpus,
           PortBindings,
           NetworkMode: network.id,
-          SecurityOpt: ['no-new-privileges'], // security plan #5
+          // security plan #5; seccomp guard denies the project-id ioctls on rw bucket mounts
+          SecurityOpt: ['no-new-privileges', ...(svcSeccompOpt ? [svcSeccompOpt] : [])],
           CapDrop: ['ALL'],
           // Operator-configured (init.advanced) or Docker's defaults. Omitting IpcMode and
           // ShmSize leaves the container with a private 64 MB /dev/shm, which multi-GPU
           // model servers cannot start in — see buildServiceResourceConstraints().
           ...(IpcMode ? { IpcMode } : {}),
           ...(ShmSize ? { ShmSize } : {}),
+          ...(wantHardCap ? { StorageOpt: diskQuotaStorageOpt(diskGb) } : {}),
           PidsLimit: PidsLimit ?? SERVICE_DEFAULT_PIDS_LIMIT,
-          Mounts: outputMounts
+          Mounts: [...materializedBucketMounts, ...cacheMounts]
         }
       })
-      container = await this.createServiceContainer(serviceId, hfPlan, build)
+      const createdService = await this.createServiceContainer(serviceId, hfPlan, build)
+      container = createdService.container
+      // Monitor OFF only when BOTH caps actually took; otherwise keep the sampling monitor.
+      job.diskHardCapped =
+        wantHardCap && cacheQuotaApplied && createdService.storageOptApplied
+      if (wantHardCap && !job.diskHardCapped) {
+        CORE_LOGGER.warn(
+          `service ${serviceId}: disk hard-cap requested but a quota was stripped at create ` +
+            `(volume=${cacheQuotaApplied}, root=${createdService.storageOptApplied}) — keeping the disk monitor`
+        )
+      }
       CORE_LOGGER.debug(
         `start ${serviceId}: created container ${container.id} on network ${network.id} — starting`
       )
@@ -5504,6 +6991,8 @@ export class C2DEngineDocker extends C2DEngine {
       await container.remove({ force: true, v: true }).catch(() => {})
     }
     await this.removeServiceNetwork(serviceId, network?.id).catch(() => {})
+    // remove any S3 persistent-storage (volume-plugin) volumes created for this service
+    await this.removePersistentStorageVolumes(serviceId)
   }
 
   private isTlsEngine(): boolean {
@@ -5675,7 +7164,9 @@ export class C2DEngineDocker extends C2DEngine {
       this.manifestCheckedAt,
       this.readinessWarned,
       this.downloadProgress,
-      this.manifestDirSizes
+      this.manifestDirSizes,
+      // C10 ACL re-check throttle (only ever keyed by serviceId — compute passes checkAcl=false)
+      this.bucketPolicyAclCheckedAt
     ]) {
       for (const serviceId of state?.keys() ?? []) {
         if (!running.has(serviceId)) {
@@ -5690,8 +7181,17 @@ export class C2DEngineDocker extends C2DEngine {
   // synchronously; checkServiceDiskUsage takes the lifecycle lease only to stop.
   private launchServiceDiskCheck(snapshot: ServiceJob): void {
     const { serviceId } = snapshot
-    const quota = snapshot.resources.find((resource) => resource.id === 'disk')?.amount
     this.serviceDiskSamples ??= new Map()
+    // Hard-capped services are enforced by the filesystem quota — never inspect/du/df them, and
+    // drop any tracking so a formerly-monitored service that became hard-capped stops being
+    // sized. Disk-full surfaces as an in-container ENOSPC, not a DiskQuotaExceeded stop. Gated
+    // on the CURRENT capability too: if the daemon lost quotas mid-uptime, the monitor resumes.
+    if (snapshot.diskHardCapped && this.isDiskHardCapActive()) {
+      this.serviceDiskSamples.delete(serviceId)
+      this.serviceDiskCheckedAt?.delete(serviceId)
+      return
+    }
+    const quota = snapshot.resources.find((resource) => resource.id === 'disk')?.amount
     const previous = this.serviceDiskSamples.get(serviceId)
     if (previous && previous.containerId !== snapshot.containerId) {
       this.serviceDiskSamples.delete(serviceId)
@@ -6629,6 +8129,10 @@ export class C2DEngineDocker extends C2DEngine {
       stoppedJob.status = finalStatus
       stoppedJob.statusText = ServiceStatusText[finalStatus]
       await this.db.updateServiceJob(stoppedJob)
+      // Expiry is the only point the persistent cache is deleted. doStopService already
+      // removed the container above, so the volume is detached and removable. Best-effort:
+      // if it fails, the backstop sweep (cleanupExpiredServiceOutputs) removes it later.
+      await this.removeServiceCacheVolume(svc.serviceId)
       // Expiry releases the reservation: amounts stop counting and host ports are freed
       // here. Everywhere else — including an explicit user stop — the paid-for
       // reservation survives so the service can be restarted on the same endpoints.
@@ -6744,6 +8248,11 @@ export class C2DEngineDocker extends C2DEngine {
         })
       }
       await this.removeServiceNetwork(serviceId, job.networkId)
+      // Remove the S3 persistent-storage volume(s) for this service. They carry the rclone driver
+      // options (including the S3 access/secret keys, visible via `docker volume inspect`) and must
+      // not linger after a normal stop or expiry. A later restart re-creates them from current
+      // config. No-op when there is no output bucket or on the localfs backend.
+      await this.removePersistentStorageVolumes(serviceId)
       // Host ports deliberately NOT released: the consumer paid for the reservation
       // until expiresAt and a Stopped service must be restartable anytime on the SAME
       // endpoints. Only the expiry sweep releases them (after marking Expired).
@@ -6791,7 +8300,8 @@ export class C2DEngineDocker extends C2DEngine {
     newMetadata?: DBComputeJobMetadata,
     newExposedPorts?: number[],
     newRequestedHostPorts?: Record<string, number>,
-    newSecureTls?: number[]
+    newSecureTls?: number[],
+    requestWipeCache?: boolean
   ): Promise<ServiceJob | null> {
     // Metadata is independent of the container-param REUSE/RESPEC grouping: validate it up
     // front so a bad request is rejected before any teardown. Applied to the job below.
@@ -6813,6 +8323,9 @@ export class C2DEngineDocker extends C2DEngine {
     // Host ports NEWLY reserved for a port change (excludes ports the service already owned).
     // Released by the catch below if anything throws before the background op takes over.
     const portChangeReserved: number[] = []
+    // Set from the prior status inside the try (before it is flipped to Restarting); handed to
+    // the background op so a disk-quota restart starts with a fresh, empty cache.
+    let wipeCacheOnRestart = false
     try {
       ;[job] = await this.db.getServiceJob(serviceId, owner)
       if (!job) {
@@ -6870,7 +8383,22 @@ export class C2DEngineDocker extends C2DEngine {
       // background op tears it down before it creates the new one, so a bucket the owner
       // lost access to (bucket sharing disabled, removed from its access list, bucket
       // deleted) would otherwise leave the service without a container until expiresAt.
-      await this.serviceOutputMounts(job)
+      // serviceBucketMounts validates the output bucket AND the user buckets[] (ACL + existence),
+      // a superset of the old serviceOutputMounts preflight.
+      await this.serviceBucketMounts(job)
+      // A disk-quota restart must start with a FRESH, empty cache: if the cache volume alone
+      // is ≥ the rented disk, re-attaching it would trip DiskQuotaExceeded again on every
+      // restart, leaving the paid reservation dead until expiry. Captured BEFORE the status is
+      // flipped to Restarting and terminationReason is cleared. Covers both a clean
+      // DiskQuotaExceeded stop and an Error whose teardown failed after a disk stop
+      // (terminationReason retained). Any other prior status keeps the cache.
+      // An explicit wipeCache request always wins (the recovery path for a full cache under a
+      // hard cap, where no DiskQuotaExceeded stop ever occurs); the automatic disk-quota wipe
+      // still covers the monitor path.
+      wipeCacheOnRestart =
+        !!requestWipeCache ||
+        job.status === ServiceStatusNumber.DiskQuotaExceeded ||
+        job.terminationReason === ServiceStatusNumber.DiskQuotaExceeded
       // Persist Restarting BEFORE returning: status polls flip immediately, and a crash
       // from here on leaves a pending-status record the boot loop orphan-recovers
       // (Restarting is in SERVICE_START_PENDING_STATUSES) instead of a bare Starting
@@ -6982,7 +8510,8 @@ export class C2DEngineDocker extends C2DEngine {
       newUserData,
       newDockerCmd,
       newDockerEntrypoint,
-      portChangeOldEndpoints
+      portChangeOldEndpoints,
+      wipeCacheOnRestart
     ).finally(() => {
       this.serviceOpPromises.delete(op)
       return this.releaseServiceLifecycleLock(serviceId)
@@ -7011,7 +8540,10 @@ export class C2DEngineDocker extends C2DEngine {
     newDockerCmd?: string[],
     newDockerEntrypoint?: string[],
     // When a port change was applied, the OUTGOING endpoints — released here after teardown.
-    oldEndpoints?: ServiceEndpoint[]
+    oldEndpoints?: ServiceEndpoint[],
+    // True only when restarting a disk-quota-stopped service: the persistent cache is wiped
+    // so the new container starts with an empty one (see restartService).
+    wipeCache: boolean = false
   ): Promise<ServiceJob | null> {
     const { serviceId } = job
 
@@ -7241,8 +8773,72 @@ export class C2DEngineDocker extends C2DEngine {
       )
 
       // 8. Create and start new container
-      const outputMounts = await this.serviceOutputMounts(job)
+      // serviceBucketMounts covers the output bucket + user buckets[]. Materialize so an S3 mount
+      // becomes a real per-service Docker volume (rclone); a localfs bind passes through unchanged.
+      const materializedBucketMounts = await Promise.all(
+        (await this.serviceBucketMounts(job)).map((m, idx) =>
+          this.materializePersistentStorageMount(
+            m,
+            serviceId,
+            `bk${idx}`,
+            this.getDiskQuota(job)
+          )
+        )
+      )
+      // Cache volume. A normal restart re-attaches the SAME volume (data intact, no copy). A
+      // disk-quota restart (wipeCache) deletes it first so the new container starts empty —
+      // otherwise a cache already at/over the rented disk would re-trip the quota immediately.
+      const cacheEnv = this.envs?.find((e) => e.id === job.environment)
+      if (wipeCache && this.serviceCacheEnabled(cacheEnv)) {
+        // The cache volume may still be attached to the kept-for-carry-over old container
+        // (only when the disk stop left one behind — a clean DiskQuotaExceeded stop already
+        // removed it). Let that container go first (archiving its outputs) so the volume can
+        // be removed; the new container then starts from a fresh, empty cache.
+        if (previous) {
+          await this.archiveServiceOutputs(job, previous)
+          await previous.remove({ force: true, v: true }).catch((e) => {
+            logDockerCleanupError(
+              e,
+              `restart ${serviceId}: disk-quota wipe old container remove: ${e.message}`
+            )
+          })
+          previous = null
+          delete job.previousContainerId
+        }
+        await this.removeServiceCacheVolume(serviceId)
+        // Clear the flag BEFORE ensureServiceCacheVolume runs: the volume was just removed, so it
+        // is re-created fresh below and its cap comes from the create result — not the (now
+        // stale) prior flag that ensureServiceCacheVolume would otherwise trust for an existing
+        // volume.
+        job.diskHardCapped = false
+      }
+      // Re-derive the hard-cap for the new container (capability is re-validated each restart).
+      // A wiped cache is re-created fresh (so the quota is re-applied and re-reported); an
+      // untouched cache keeps its original quota, trusted via the prior flag inside
+      // ensureServiceCacheVolume. Refused if the image declares a VOLUME outside the cache path.
+      const diskGb = job.resources?.find((r) => r.id === 'disk')?.amount ?? 0
+      // Cache disabled ⇒ monitor-only (see the matching note on the start path): no cache volume
+      // means the ~2x both-areas cap cannot hold, so do not request the root StorageOpt either.
+      const wantHardCap =
+        this.isDiskHardCapActive() &&
+        this.serviceCacheEnabled(cacheEnv) &&
+        diskGb > 0 &&
+        (await this.imageHasOnlyCappedVolumes(effContainerImage, [SERVICE_CACHE_PATH]))
+      const { quotaApplied: cacheQuotaApplied, ready: cacheReady } =
+        await this.ensureServiceCacheVolume(
+          job,
+          cacheEnv,
+          wantHardCap ? diskGb : undefined
+        )
+      // Only mount when a LABELED volume is ready — otherwise Docker would auto-create an
+      // unlabeled, unsweepable one (see ensureServiceCacheVolume).
+      const cacheMounts = cacheReady ? this.serviceCacheMount(job, cacheEnv) : []
       const hfPlan = await this.serviceHfPlan(effContainerImage, env, serviceId)
+      const svcSeccompOpt = this.bucketQuotaSeccompOpt(this.jobHasRwBucketMount(job))
+      if (svcSeccompOpt)
+        CORE_LOGGER.debug(
+          `C2D: bucket-quota seccomp guard attached for service ${job.serviceId} (writable bucket mount).`
+        )
       const build = (spec: ServiceHfContainerSpec): ContainerCreateOptions => ({
         Image: effContainerImage,
         Cmd: cmd,
@@ -7256,15 +8852,22 @@ export class C2DEngineDocker extends C2DEngine {
           CpusetCpus,
           PortBindings,
           NetworkMode: network.id,
-          SecurityOpt: ['no-new-privileges'],
+          // seccomp guard denies the project-id ioctls on rw bucket mounts
+          SecurityOpt: ['no-new-privileges', ...(svcSeccompOpt ? [svcSeccompOpt] : [])],
           CapDrop: ['ALL'],
           ...(IpcMode ? { IpcMode } : {}),
           ...(ShmSize ? { ShmSize } : {}),
+          ...(wantHardCap ? { StorageOpt: diskQuotaStorageOpt(diskGb) } : {}),
           PidsLimit: PidsLimit ?? SERVICE_DEFAULT_PIDS_LIMIT,
-          Mounts: outputMounts
+          Mounts: [...materializedBucketMounts, ...cacheMounts]
         }
       })
-      container = await this.createServiceContainer(serviceId, hfPlan, build)
+      const createdService = await this.createServiceContainer(serviceId, hfPlan, build)
+      container = createdService.container
+      // Re-evaluate on restart too: if a cap got stripped since first start, the flag drops and
+      // the monitor resumes; if it took, the monitor stays off.
+      job.diskHardCapped =
+        wantHardCap && cacheQuotaApplied && createdService.storageOptApplied
       CORE_LOGGER.debug(
         `restart ${serviceId}: created container ${container.id} on network ${network.id} — starting`
       )
@@ -7505,6 +9108,22 @@ export class C2DEngineDocker extends C2DEngine {
   }
 
   public override async cleanupExpiredServiceOutputs(): Promise<number> {
+    // Periodic disk hard-cap re-probe: reflects a host that gained/lost project quotas, an
+    // operator toggling DISK_HARD_CAP, and retries a transient boot-time probe failure — without
+    // a node restart. Best-effort; never blocks the cleanup below.
+    try {
+      await this.refreshDiskHardCapCapability()
+    } catch (e: any) {
+      CORE_LOGGER.warn(`disk hard-cap re-probe failed: ${e?.message ?? e}`)
+    }
+    // Backstop for the cache volumes: catches any orphan left by a failed expiry delete or a
+    // crash between container and volume removal. Independent of, and must not block, the
+    // archive cleanup below — so its failure is swallowed.
+    try {
+      await this.sweepOrphanedServiceCacheVolumes()
+    } catch (e: any) {
+      CORE_LOGGER.warn(`service cache sweep failed: ${e?.message ?? e}`)
+    }
     const envs = await this.getComputeEnvironments()
     // Seconds. The schema defaults every environment's storageExpiry; the fallback only
     // covers services whose environment was removed from the config since.
@@ -7591,7 +9210,7 @@ export class C2DEngineDocker extends C2DEngine {
       let storage = null
 
       if (job.algorithm.meta.rawcode && job.algorithm.meta.rawcode.length > 0) {
-        // we have the code, just write it
+        // we have the code, just write it (rawcode is plaintext in the algorithm DDO)
         appendFileSync(configLogPath, `Writing raw algo code to ${fullAlgoPath}\n`)
         writeFileSync(fullAlgoPath, job.algorithm.meta.rawcode)
       } else {
@@ -7916,6 +9535,12 @@ export class C2DEngineDocker extends C2DEngine {
       force: true
     })
     rmSync(jobFolderPath + '/data/transformations', {
+      recursive: true,
+      force: true
+    })
+    // node-local copies of per-file persistent-storage inputs (staged in ConfiguringVolumes):
+    // already streamed into the container volume by the putArchive above, so free the scratch now.
+    rmSync(jobFolderPath + '/data/persistentStorage', {
       recursive: true,
       force: true
     })

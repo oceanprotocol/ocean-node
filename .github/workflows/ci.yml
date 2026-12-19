@@ -213,6 +213,7 @@ jobs:
           persist-credentials: false
           repository: 'oceanprotocol/barge'
           path: 'barge'
+          ref: 'feature/rclone-volume-plugin'
       - name: Login to Docker Hub
         if: ${{ env.DOCKERHUB_PASSWORDNONO && env.DOCKERHUB_USERNAMENONO }}
         run: |
@@ -283,6 +284,57 @@ jobs:
           name: coverage-integration-${{ matrix.db }}
           path: coverage/
 
+  # Kernel-enforced per-bucket disk quotas can only be exercised on a filesystem that actually has
+  # project quotas, which a normal runner folder does not. This job creates two disposable loopback
+  # filesystems (ext4 + XFS, mounted with prjquota) and runs the FS-level quota integration suite
+  # against both, as root (applying a project quota needs CAP_SYS_ADMIN). The suite itself skips any
+  # mount that is absent or non-enforcing, so it is a no-op in every other job. No chain/DB needed —
+  # it drives the storage modules directly (the global hooks supply a hardcoded test key).
+  test_integration_quota:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.12.1'
+      - name: Cache node_modules
+        uses: actions/cache@v6
+        env:
+          cache-name: cache-node-modules
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-${{ env.cache-name }}-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: ${{ runner.os }}-${{ env.cache-name }}-
+      - run: npm ci
+      - run: npm run build-tests
+      - name: Install project-quota tooling
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xfsprogs quota e2fsprogs
+      - name: Create loopback ext4 + XFS project-quota mounts
+        run: |
+          sudo mkdir -p /mnt/ocean-ext4 /mnt/ocean-xfs
+          for fs in ext4 xfs; do
+            dd if=/dev/zero of=/tmp/$fs.img bs=1M count=512 status=none
+            if [ "$fs" = ext4 ]; then
+              mkfs.ext4 -q -O project,quota /tmp/$fs.img
+            else
+              mkfs.xfs -q /tmp/$fs.img
+            fi
+            loop=$(sudo losetup --show -f /tmp/$fs.img)
+            sudo mount -o prjquota "$loop" "/mnt/ocean-$fs"
+            sudo chmod 777 "/mnt/ocean-$fs"
+          done
+          grep -E 'ocean-ext4|ocean-xfs' /proc/mounts
+      - name: Run FS-level quota integration tests (as root)
+        run: |
+          sudo env "PATH=$PATH" "HOME=$HOME" \
+            OCEAN_TEST_EXT4_MOUNT=/mnt/ocean-ext4 \
+            OCEAN_TEST_XFS_MOUNT=/mnt/ocean-xfs \
+            ./node_modules/.bin/mocha --node-env=test --config .mocharc.json \
+            ./dist/test/integration/persistentStorageQuotaFs.test.js \
+            ./dist/test/integration/persistentStorageBucketPolicy.test.js
+
   test_system:
     runs-on: ubuntu-latest
 
@@ -315,6 +367,7 @@ jobs:
           persist-credentials: false
           repository: 'oceanprotocol/barge'
           path: 'barge'
+          ref: 'feature/rclone-volume-plugin'
       - name: Login to Docker Hub
         if: ${{ env.DOCKERHUB_PASSWORD && env.DOCKERHUB_USERNAME }}
         run: |

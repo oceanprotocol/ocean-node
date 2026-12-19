@@ -4,6 +4,13 @@ import {
   ComputeAlgorithm,
   ComputeOutput
 } from '../../../@types/C2D/C2D.js'
+import type { BucketMount } from '../../../@types/PersistentStorage.js'
+import { MAX_BUCKET_MOUNTS } from '../../../utils/constants.js'
+import { getQuotaRuntimeSupport } from '../../persistentStorage/quotaSupport.js'
+import {
+  fileSetattrGuardEffective,
+  isBucketQuotaSeccompEnabled
+} from '../../c2d/seccomp.js'
 import { OceanNodeConfig } from '../../../@types/OceanNode.js'
 import {
   StorageObject,
@@ -20,6 +27,7 @@ import { FindDdoHandler } from '../../core/handler/ddoHandler.js'
 import { DDOManager, VersionedDDO, evaluateAlgorithmTrust } from '@oceanprotocol/ddo-js'
 
 import { P2PCommandResponse } from '../../../@types/index.js'
+import { PersistentStoragePaymentRequiredError } from '../../persistentStorage/PersistentStorageFactory.js'
 
 export function generateUniqueID(jobStructure: any): string {
   const timestamp =
@@ -424,13 +432,246 @@ export async function validateOutputBucket(
     return failure(400, message)
   }
   try {
+    // The output bucket is mounted read-write at /data/outputs, so it needs write access.
     await persistentStorage.assertConsumerAllowedForBucket(
       consumerAddress,
-      outputBucketId
+      outputBucketId,
+      'rw'
     )
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
     return failure(403, message)
   }
+  // Paid mode: an output bucket is mounted read-WRITE, so it must be paid (not unpaid/expired),
+  // exactly like the uploadFile/deleteFile write paths. Otherwise a job could write into an
+  // unpaid bucket for free. No-op in free mode.
+  try {
+    await persistentStorage.assertBucketWritable(outputBucketId)
+  } catch (e) {
+    if (e instanceof PersistentStoragePaymentRequiredError) {
+      return failure(402, e.message)
+    }
+    const message = e instanceof Error ? e.message : String(e)
+    return failure(400, message)
+  }
+  return success
+}
+
+// A plain path segment: no separators, no traversal, no NUL. The bucketId becomes a segment
+// of both the host path and the container mount target, so this is the only injection vector
+// left once the mount target is server-derived.
+function isPathSafeBucketId(bucketId: unknown): bucketId is string {
+  if (typeof bucketId !== 'string' || bucketId.length === 0) return false
+  if (bucketId === '.' || bucketId === '..') return false
+  if (bucketId.includes('/') || bucketId.includes('\\')) return false
+  if (bucketId.includes('..') || bucketId.includes('\0')) return false
+  return true
+}
+
+/**
+ * Validate a user-declared `buckets[]` list for compute-start / service-start. Runs BEFORE
+ * escrow is claimed (same call sites as validateOutputBucket), so a bad bucket never burns
+ * the caller's payment. The mount target is server-derived (/data/persistentStorage/<bucketId>/),
+ * so there is no path/mountPath surface to validate — only identity, ACL, dup and a count cap.
+ *
+ * Also runs the existing output/outputBucketId mutual-exclusion check so callers get one gate.
+ */
+export async function validateBucketMounts(
+  node: OceanNode,
+  buckets: BucketMount[] | undefined,
+  outputBucketId: string | undefined,
+  output: string | undefined,
+  consumerAddress: string
+): Promise<P2PCommandResponse> {
+  const success: P2PCommandResponse = {
+    status: { httpStatus: 200, error: null, headers: null },
+    stream: null
+  }
+  const failure = (httpStatus: number, error: string): P2PCommandResponse => ({
+    status: { httpStatus, error, headers: null },
+    stream: null
+  })
+
+  // Keep the output vs outputBucketId mutual-exclusion gate (previously in validateOutputBucket).
+  const outputCheck = await validateOutputBucket(
+    node,
+    outputBucketId,
+    output,
+    consumerAddress
+  )
+  if (outputCheck.status.httpStatus !== 200) return outputCheck
+
+  // The output bucket (`outputBucketId`) is ALWAYS mounted read-write at /data/outputs. Unlike
+  // buckets[] mounts — which are EXCLUDED from the job's disk accounting (see getBucketMountsDiskUsage
+  // in compute_engine_docker.ts) and so need a per-bucket kernel quota to bound them — the output
+  // bucket's bytes ARE counted against the job's disk quota, so it does NOT require a quota-capable
+  // node. But WHEN per-bucket project quotas are in effect the output bucket is also given one, and a
+  // file_setattr(2) re-tag (Linux >= 6.17) could escape that quota or charge another tenant — so in
+  // that case apply the same file_setattr guard check as for rw buckets[]: refuse unless the operator
+  // asserts a runtime whose libseccomp installs the deny. Skipped when no per-bucket quota is in
+  // effect (nothing to escape). See the finding in components/c2d/seccomp.ts.
+  if (outputBucketId) {
+    const ps = node.getPersistentStorage()
+    const quotaInEffect =
+      !!getQuotaRuntimeSupport()?.ok && (ps?.hasPerBucketQuota?.() ?? false)
+    if (quotaInEffect) {
+      const cfg = node.getConfig()
+      const guardRelied = isBucketQuotaSeccompEnabled(cfg?.c2dBucketSeccompGuard, true)
+      if (
+        guardRelied &&
+        !fileSetattrGuardEffective(cfg?.c2dSeccompFileSetattrSupported)
+      ) {
+        return failure(
+          400,
+          'The output bucket is mounted read-write and is refused on this Linux >= 6.17 host: the ' +
+            'per-bucket quota guard cannot confirm the container runtime blocks file_setattr(2) ' +
+            '(needs libseccomp >= 2.6.1). Set C2D_SECCOMP_FILE_SETATTR_SUPPORTED=true after ' +
+            'confirming `runc --version`.'
+        )
+      }
+    }
+  }
+
+  if (buckets === undefined || buckets === null) return success
+  if (!Array.isArray(buckets)) {
+    return failure(400, 'buckets must be an array of { bucketId, mode }')
+  }
+  if (buckets.length === 0) return success
+
+  const persistentStorage = node.getPersistentStorage()
+  if (!persistentStorage) {
+    return failure(400, 'Persistent storage is not enabled on this node')
+  }
+  if (buckets.length > MAX_BUCKET_MOUNTS) {
+    return failure(
+      400,
+      `Too many bucket mounts: ${buckets.length} (max ${MAX_BUCKET_MOUNTS})`
+    )
+  }
+
+  // A read-write buckets[] mount lets the workload write bytes straight into the bucket, bypassing the
+  // upload API. Unlike the output bucket, these bytes are EXCLUDED from the job's disk accounting (see
+  // getBucketMountsDiskUsage), so the node must have a mechanism to bound them. That mechanism is
+  // backend-specific: localfs uses a kernel per-bucket disk quota; s3 streams writes to the remote and
+  // caps the writable VFS cache from the job disk quota. Refuse rw mounts only when the backend cannot
+  // bound them at all; ro mounts are always allowed. (A persistent-storage bucket behaves identically
+  // on either backend, so this keeps whole-bucket mounts backend-transparent to the caller.)
+  const wantsRw = buckets.some(
+    (b) => b && typeof b === 'object' && (b.mode ?? 'ro') === 'rw'
+  )
+  if (wantsRw) {
+    if (!persistentStorage.canBoundRwMounts()) {
+      return failure(
+        400,
+        'Read-write bucket mounts cannot be bounded on this node: set ' +
+          'PERSISTENT_STORAGE_MAX_BUCKET_SIZE on a quota-capable localfs node, enable paid pricing ' +
+          '(each bucket is then capped at its paid sizeGB), or request mode "ro"'
+      )
+    }
+    // The localfs kernel cap is escapable via an owner project-id re-tag that can go through
+    // file_setattr(2) on Linux >= 6.17 (see components/c2d/seccomp.ts); the node cannot confirm the
+    // runtime installs that name-based deny, so it refuses the rw mount on such a kernel unless the
+    // operator asserts a capable runtime. This concern is localfs-only — S3 has no kernel project id
+    // to re-tag — so gate it on the kernel-quota state, not on canBoundRwMounts.
+    const kernelQuota =
+      !!getQuotaRuntimeSupport()?.ok && persistentStorage.getPerBucketQuotaBytes() > 0
+    if (kernelQuota) {
+      const cfg = node.getConfig()
+      const guardRelied = isBucketQuotaSeccompEnabled(cfg?.c2dBucketSeccompGuard, true)
+      if (
+        guardRelied &&
+        !fileSetattrGuardEffective(cfg?.c2dSeccompFileSetattrSupported)
+      ) {
+        return failure(
+          400,
+          'Read-write bucket mounts are refused on this Linux >= 6.17 host: the per-bucket quota ' +
+            'guard cannot confirm the container runtime blocks file_setattr(2) (needs libseccomp ' +
+            '>= 2.6.1). Set C2D_SECCOMP_FILE_SETATTR_SUPPORTED=true after confirming `runc --version`, ' +
+            'or request mode "ro"'
+        )
+      }
+    }
+  }
+
+  const seen = new Set<string>()
+  for (const entry of buckets) {
+    if (!entry || typeof entry !== 'object') {
+      return failure(400, 'Each buckets[] entry must be an object { bucketId, mode }')
+    }
+    const { bucketId } = entry
+    if (!isPathSafeBucketId(bucketId)) {
+      return failure(400, 'Invalid bucketId in buckets[]')
+    }
+    const mode = entry.mode ?? 'ro'
+    if (mode !== 'ro' && mode !== 'rw') {
+      return failure(400, `Invalid bucket mode "${mode}": must be "ro" or "rw"`)
+    }
+    if (seen.has(bucketId)) {
+      return failure(400, `Duplicate bucketId in buckets[]: ${bucketId}`)
+    }
+    // The output bucket is already bind-mounted (at /data/outputs); mounting the SAME bucket
+    // again through buckets[] (at /data/persistentStorage/<bucketId>) would bind the one host
+    // directory into the container twice. Reject it — a bucket may be mounted at most once.
+    if (outputBucketId && bucketId === outputBucketId) {
+      return failure(
+        400,
+        `Bucket ${bucketId} is already mounted as the output bucket; it cannot also appear in buckets[]`
+      )
+    }
+    seen.add(bucketId)
+
+    try {
+      persistentStorage.validateBucket(bucketId)
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      return failure(400, message)
+    }
+    try {
+      // Enforce the ACL at the requested mode: a read-only member asking for rw is denied (403).
+      await persistentStorage.assertConsumerAllowedForBucket(
+        consumerAddress,
+        bucketId,
+        mode
+      )
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      return failure(403, message)
+    }
+    // Per-bucket rw cap (pre-escrow): in paid mode a bucket is capped at its paid sizeGB, so a
+    // legacy (unsized) bucket has no cap and an rw mount of it would be unbounded host writes. The
+    // blanket wantsRw gate above only proves the node CAN cap buckets; verify THIS bucket can be,
+    // before any payment is claimed, so a mount that would fail at ensureRwBucketQuota never strands
+    // an escrow lock. FREE mode has no per-bucket sizes — rw mounts are bounded by the backend's own
+    // mechanism (localfs flat quota / S3 VFS-cache cap, both already asserted by the wantsRw gate),
+    // so this per-bucket-size check must NOT run there (it would reject valid free S3 rw mounts).
+    if (
+      mode === 'rw' &&
+      persistentStorage.isPaidMode() &&
+      !(await persistentStorage.bucketIsHardCappable(bucketId))
+    ) {
+      return failure(
+        400,
+        `Read-write mount of bucket ${bucketId} is refused: it is not covered by a per-bucket ` +
+          `disk quota (an unsized/legacy bucket in paid mode). Request mode "ro", or use a bucket ` +
+          `created with a paid size.`
+      )
+    }
+    // Paid mode: a read-WRITE mount is a write path, exactly like an output bucket or an upload, so
+    // the bucket must be currently payable-to-write (not unpaid/expired/grace-readonly). Without this
+    // a job could mount an unpaid or lapsed paid bucket rw and write into it for free. ro mounts are
+    // reads and stay open through the grace window. No-op in free mode.
+    if (mode === 'rw') {
+      try {
+        await persistentStorage.assertBucketWritable(bucketId)
+      } catch (e) {
+        if (e instanceof PersistentStoragePaymentRequiredError) {
+          return failure(402, e.message)
+        }
+        const message = e instanceof Error ? e.message : String(e)
+        return failure(400, message)
+      }
+    }
+  }
+
   return success
 }
