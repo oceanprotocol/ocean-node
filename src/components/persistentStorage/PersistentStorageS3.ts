@@ -21,6 +21,7 @@ import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { Upload } from '@aws-sdk/lib-storage'
 
 import {
+  BucketIdConflictError,
   CreateBucketResult,
   PersistentStorageFactory,
   PersistentStorageFileInfo
@@ -45,6 +46,10 @@ import {
   DEFAULT_REAL_BUCKET_PREFIX,
   isValidRealBucketPrefix
 } from './realBucketNaming.js'
+
+// Bytes per paid GB tier when deriving a realBucket's hard RGW quota from its `sizeGB`. GiB (1024^3),
+// matching the localfs kernel-quota basis so the same pack size means the same cap on either backend.
+const BYTES_PER_GB = 1024 * 1024 * 1024
 
 function normalizeEndpoint(endpoint: string): string {
   // Only treat the value as already-schemed if it has a real http(s):// prefix (case-insensitive);
@@ -149,18 +154,24 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     }
   }
 
-  /** The real S3 bucket an op targets: a per-logical-bucket bucket in realBucket mode, else shared. */
-  private s3Bucket(bucketId: string): string {
-    return this.realBucketMode ? this.realBucketName(bucketId) : this.options.bucket
+  /**
+   * A fresh, globally-unique real bucket name for a NEW realBucket-mode bucket: the configured prefix +
+   * a random UUID that is INDEPENDENT of the logical bucket id. This is the cross-node namespace
+   * isolation: because the real name is random (not derived from the id) and stored in the bucket's
+   * registry row, two nodes that share an RGW data user + prefix can never address the SAME real bucket
+   * for one logical id — even a caller-supplied (idempotency-key) id. The prefix is schema-validated to
+   * leave room for the 36-char id within S3's 63-char DNS-safe limit, and randomUUID() is lowercase.
+   */
+  private newRealBucketName(): string {
+    return (this.options.realBucketPrefix ?? DEFAULT_REAL_BUCKET_PREFIX) + randomUUID()
   }
 
   /**
-   * Real bucket name for a logical bucket in realBucket mode. bucketId is lowercased: validateBucket
-   * accepts a UUID case-insensitively, but S3/RGW bucket names must be lowercase, so an uppercase id
-   * (e.g. passed to setBucketQuota/deleteBucket) would otherwise build an invalid DNS name. createNewBucket
-   * already uses a lowercase randomUUID(), so this only normalizes externally-supplied ids.
+   * Legacy real bucket name (prefix + lowercased logical id). realBucket rows created before random
+   * names store exactly this in their marker, so it is used ONLY as a fallback when a row's marker is
+   * somehow absent. New buckets use {@link newRealBucketName} and the stored marker is authoritative.
    */
-  private realBucketName(bucketId: string): string {
+  private legacyRealBucketName(bucketId: string): string {
     return (
       (this.options.realBucketPrefix ?? DEFAULT_REAL_BUCKET_PREFIX) +
       bucketId.toLowerCase()
@@ -289,7 +300,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     this.client = client
     CORE_LOGGER.info(
       `PersistentStorageS3 initialized (mode=${this.options.mode ?? 'prefix'}, ` +
-        `bucket=${this.realBucketMode ? `${this.realBucketName('<id>')} per bucket` : this.options.bucket}, prefix='${this.prefix}')`
+        `bucket=${this.realBucketMode ? `${this.options.realBucketPrefix ?? DEFAULT_REAL_BUCKET_PREFIX}<random> per bucket` : this.options.bucket}, prefix='${this.prefix}')`
     )
   }
 
@@ -317,8 +328,10 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     // The marker is the ground truth for the layout a bucket was created under: a non-null value means
     // 'realBucket' (and names the exact real bucket); null/undefined means 'prefix' (or a pre-marker
     // row — realBucket mode never shipped without the marker, so an absent marker is always prefix
-    // data). Each existing row must match the configured mode, and in realBucket mode the recorded
-    // name must still equal what the current config derives, or an op would target the wrong bucket.
+    // data). Each existing row must match the configured MODE. The real bucket name is read from the
+    // marker (not derived), so a later realBucketPrefix change does not strand existing buckets — it
+    // only affects the random name of NEW buckets — and there is nothing to cross-check the marker
+    // against here.
     const rows: BucketRow[] = await this.dbListAllBuckets()
     for (const row of rows) {
       const marker = row.realBucketName ?? null
@@ -328,14 +341,6 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
             "Persistent storage S3 mode is 'realBucket' but bucket " +
               `${row.bucketId} was created under 'prefix' mode (no real bucket). Refusing to start ` +
               'to avoid orphaning data; restore the previous options.mode or migrate the buckets.'
-          )
-        }
-        const derived = this.realBucketName(row.bucketId)
-        if (marker !== derived) {
-          throw new Error(
-            `Persistent storage S3 realBucketPrefix changed: bucket ${row.bucketId} was created as ` +
-              `'${marker}' but the current config would address '${derived}'. Refusing to start to ` +
-              'avoid stranding data; restore the previous realBucketPrefix or migrate the buckets.'
           )
         }
       } else if (marker) {
@@ -369,16 +374,25 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     }
   }
 
-  /** Validate the bucketId format and require it to exist in the registry. */
-  private async ensureBucketExists(bucketId: string): Promise<void> {
+  /**
+   * Validate the bucketId format, require it to exist in the registry, and return the real S3 bucket
+   * backing it: in realBucket mode the per-bucket real bucket read from the authoritative marker
+   * (row.realBucketName), in prefix mode the one shared bucket. Reading the marker (not deriving from
+   * the id) is what keeps two nodes sharing an RGW user+prefix from ever addressing the same real
+   * bucket for one id. Every op resolves the bucket this way, so there is one registry read per op.
+   */
+  private async ensureBucketExists(bucketId: string): Promise<string> {
     this.validateBucket(bucketId)
     const row = await this.dbGetBucket(bucketId)
     if (!row) {
       throw new Error(`Bucket not found: ${bucketId}`)
     }
+    if (!this.realBucketMode) return this.options.bucket
+    return row.realBucketName ?? this.legacyRealBucketName(bucketId)
   }
 
   private async headObject(
+    s3Bucket: string,
     bucketId: string,
     fileName: string
   ): Promise<{ size: number; lastModified: number }> {
@@ -386,7 +400,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     try {
       const data = await client.send(
         new HeadObjectCommand({
-          Bucket: this.s3Bucket(bucketId),
+          Bucket: s3Bucket,
           Key: this.keyFor(bucketId, fileName)
         })
       )
@@ -403,61 +417,103 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     accessList: AccessList[],
     owner: string,
     label?: string,
-    writeAccessList?: AccessList[]
+    writeAccessList?: AccessList[],
+    sizeGB?: number | null,
+    providedBucketId?: string
   ): Promise<CreateBucketResult> {
     // Verify S3 is reachable before registering a bucket the operator cannot actually serve.
     await this.init()
-    const bucketId = randomUUID()
+    // Caller-chosen id (idempotent create) must still be a valid UUIDv4 (it names the real bucket).
+    if (providedBucketId !== undefined) this.validateBucket(providedBucketId)
+    const bucketId = providedBucketId ?? randomUUID()
     const createdAt = Math.floor(Date.now() / 1000)
     const finalLabel =
       label && label.trim()
         ? label.trim()
         : uniqueNamesGenerator({ dictionaries: [adjectives, animals], separator: '-' })
+    // The real bucket name is a FRESH random name (not derived from the logical id), so two nodes that
+    // share an RGW data user + prefix can never pick the same real bucket for one logical id. It is
+    // persisted as the authoritative marker and read back for every op.
+    const realBucket = this.realBucketMode ? this.newRealBucketName() : null
 
-    // realBucket mode: provision the real bucket FIRST, then its hard quota (guaranteed > 0 by the
-    // constructor/schema), then the registry row — so a logical bucket never "exists" in the DB
-    // pointing at a bucket that was not created. Any failure AFTER the real bucket is created rolls it
-    // back, so a failed quota call OR a failed registry write never leaks an orphan bucket (or quota).
-    // prefix mode needs no per-bucket object (the key prefix is implicit).
+    // RESERVE the id in the registry FIRST (conflict-safe insert), BEFORE provisioning or re-quota-ing
+    // any real bucket — so a colliding id is rejected before we touch an existing tenant's bucket. The
+    // insert is NOT an ACL-overwriting upsert: it never rewrites another tenant's row. realBucket is
+    // recorded now as the persisted layout marker; sizeGB is the paid-bucket billing basis. maxSizeBytes
+    // / projectId stay null (S3 applies no kernel disk quota).
+    const inserted = await super.dbInsertBucketIfAbsent(
+      bucketId,
+      owner,
+      JSON.stringify(accessList ?? []),
+      JSON.stringify(writeAccessList ?? []),
+      createdAt,
+      finalLabel,
+      null,
+      null,
+      realBucket,
+      sizeGB ?? null
+    )
+    if (!inserted) throw new BucketIdConflictError(bucketId)
+
+    // Only AFTER the id is reserved do we provision the real bucket + its hard quota (realBucket mode).
+    // On ANY failure here, roll back BOTH the real bucket and the registry row — each created
+    // exclusively by THIS request (the row was just inserted; the id was absent, so no other tenant owns
+    // it). prefix mode needs no per-bucket object, so there is nothing to provision or roll back.
     if (this.realBucketMode) {
-      await this.createRealBucket(bucketId)
-    }
-    try {
-      if (this.realBucketMode) {
-        await this.setBucketQuota(bucketId, this.getPerBucketQuotaBytes())
-      }
-      // Persist the read AND write access lists, mirroring the localfs backend (bucket sharing).
-      // S3 applies no kernel disk quota, so maxSizeBytes/projectId are left at their defaults.
-      // realBucket mode records the dedicated real bucket name as the persisted layout marker (the
-      // startup guard reads it instead of re-deriving the name from config); prefix mode records null.
-      await super.dbUpsertBucket(
-        bucketId,
-        owner,
-        JSON.stringify(accessList ?? []),
-        JSON.stringify(writeAccessList ?? []),
-        createdAt,
-        finalLabel,
-        null,
-        null,
-        this.realBucketMode ? this.realBucketName(bucketId) : null
-      )
-    } catch (e) {
-      // Roll back the just-created real bucket so a failed quota/registry write does not leak a bucket.
-      if (this.realBucketMode) {
-        await this.destroyRealBucket(bucketId).catch((rollbackErr: any) => {
-          // Rollback itself failed (e.g. RGW briefly unavailable): the real bucket now exists with NO
-          // registry row. Do not swallow this silently — log it (generic: no endpoint/keys) so an
-          // operator can reclaim the orphaned bucket and its RGW bucket slot. The original create
-          // error is still thrown below.
+      const realBucketName = realBucket as string
+      let realBucketCreated = false
+      try {
+        realBucketCreated = await this.createRealBucket(realBucketName)
+        if (!realBucketCreated) {
+          // The randomly-named real bucket already exists — astronomically unlikely for a fresh UUID, so
+          // it means a name clash we cannot prove is ours (e.g. a pre-existing/foreign bucket). NOT ours
+          // to reuse: adopting it would expose its objects under a new owner, and destroying it on a
+          // later failure would delete data this request never created. Reject; roll back the reservation
+          // row and leave the pre-existing real bucket untouched for manual reconciliation.
           CORE_LOGGER.error(
-            `PersistentStorageS3: failed to roll back real bucket for ${bucketId} after a failed ` +
-              `create (${rollbackErr?.name ?? 'Error'}); it may be orphaned and need manual cleanup`
+            `PersistentStorageS3: real bucket ${realBucketName} for ${bucketId} already exists ` +
+              `(random-name clash) — refusing to reuse it; manual reconciliation needed`
           )
-        })
+          throw new BucketIdConflictError(bucketId)
+        }
+        // Hard per-bucket quota: the paid pack size when given (paid mode), else the node-wide
+        // per-bucket quota (free mode). Both are guaranteed > 0 (schema/constructor), so the
+        // positive-only setBucketQuotaByName never locks the bucket.
+        const quotaBytes =
+          sizeGB != null && sizeGB > 0
+            ? sizeGB * BYTES_PER_GB
+            : this.getPerBucketQuotaBytes()
+        await this.setBucketQuotaByName(realBucketName, quotaBytes)
+      } catch (e) {
+        // Roll back ONLY a real bucket THIS request created (realBucketCreated === true). A pre-existing
+        // real bucket is never destroyed — it is not ours, so deleting it would erase another/earlier
+        // tenant's objects. The reservation row we inserted is always dropped so a failed provision
+        // leaves no half-created bucket.
+        if (realBucketCreated) {
+          await this.destroyRealBucket(realBucketName).catch((rollbackErr: any) => {
+            // Rollback itself failed (e.g. RGW briefly unavailable): the real bucket may exist without a
+            // registry row (that row is deleted next). Log it (generic: no endpoint/keys) so an operator
+            // can reclaim the orphaned bucket and its RGW bucket slot. The original error is rethrown.
+            CORE_LOGGER.error(
+              `PersistentStorageS3: failed to roll back real bucket ${realBucketName} for ${bucketId} ` +
+                `after a failed create (${rollbackErr?.name ?? 'Error'}); it may be orphaned and need manual cleanup`
+            )
+          })
+        }
+        // Drop the reservation row we inserted so a failed provision leaves no half-created bucket.
+        await this.dbDeleteBucket(bucketId).catch(() => {})
+        throw e
       }
-      throw e
     }
-    return { bucketId, owner, accessList, label: finalLabel }
+    return {
+      bucketId,
+      owner,
+      accessList,
+      writeAccessList: writeAccessList ?? [],
+      label: finalLabel,
+      sizeGB: sizeGB ?? null,
+      expiresAt: null
+    }
   }
 
   /**
@@ -468,35 +524,130 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
   public async setBucketQuota(bucketId: string, maxSizeBytes: number): Promise<void> {
     if (!this.realBucketMode) return
     this.validateBucket(bucketId)
+    // Resolve the real bucket from the authoritative marker (not derived from the id), then apply.
+    const row = await this.dbGetBucket(bucketId)
+    if (!row) throw new Error(`Bucket not found: ${bucketId}`)
+    await this.setBucketQuotaByName(
+      row.realBucketName ?? this.legacyRealBucketName(bucketId),
+      maxSizeBytes
+    )
+  }
+
+  /** Apply the hard quota to an already-resolved real bucket name (the self-call seam at create/upgrade
+   *  time, where the name is known without a second registry read). */
+  private async setBucketQuotaByName(
+    realBucket: string,
+    maxSizeBytes: number
+  ): Promise<void> {
+    if (!this.realBucketMode) return
     // Reject a non-positive quota: RGW treats max-size=0 with enabled=true as "block every write", so a
     // 0 (e.g. an unconfigured/paid-size-missing caller) would silently LOCK the bucket. A caller that
     // wants "no limit" must not call this. NOTE: this seam does no owner-match or tier-bounds check — it
-    // is only self-called here with the node-defined quota; a future tenant-facing route MUST enforce
+    // is only self-called with the node-defined quota; a future tenant-facing route MUST enforce
     // owner-match + an upper bound at the call site before forwarding a caller-supplied size.
     if (!Number.isFinite(maxSizeBytes) || maxSizeBytes <= 0) {
       throw new Error('setBucketQuota: maxSizeBytes must be a positive number of bytes')
     }
     await this.getAdminClient().setBucketQuota(
-      this.realBucketName(bucketId),
+      realBucket,
       this.options.bucketOwnerUid as string,
       maxSizeBytes
     )
   }
 
-  /** Create the real bucket for a logical bucket; tolerate an already-owned bucket (idempotent). */
-  private async createRealBucket(bucketId: string): Promise<void> {
+  /**
+   * Re-apply every bucket's hard RGW quota at startup (realBucket mode only) from its recorded size —
+   * the paid `sizeGB` when set, else the node-wide per-bucket quota. This self-heals a bucket whose
+   * quota apply did not stick at create/upgrade (e.g. a transient RGW failure): without it the bucket
+   * would stay at the old cap until the next successful `setBucketQuota`. Best-effort and idempotent:
+   * a per-bucket failure is logged and skipped so one bad bucket never aborts startup. No-op in prefix
+   * mode (no per-logical-bucket object to cap) and for non-realBucket/foreign rows.
+   */
+  public async reconcileQuotas(): Promise<void> {
+    if (!this.realBucketMode) return
+    let rows: BucketRow[]
+    try {
+      rows = await this.dbListAllBuckets()
+    } catch (e: any) {
+      CORE_LOGGER.error(
+        `PersistentStorageS3 realBucket quota reconcile: cannot list buckets (${e?.name ?? 'Error'})`
+      )
+      return
+    }
+    const nodeWide = this.getPerBucketQuotaBytes()
+    let applied = 0
+    let failed = 0
+    for (const row of rows) {
+      // Only buckets created on THIS node under realBucket mode carry a real bucket to cap
+      // (verifyLayoutForMode already refused startup on a mode mismatch, so a null marker is prefix data).
+      if (!row.realBucketName) continue
+      const bytes =
+        typeof row.sizeGB === 'number' && row.sizeGB > 0
+          ? row.sizeGB * BYTES_PER_GB
+          : nodeWide
+      if (!(bytes > 0)) continue
+      try {
+        await this.setBucketQuotaByName(row.realBucketName, bytes)
+        applied++
+      } catch (e: any) {
+        failed++
+        CORE_LOGGER.error(
+          `PersistentStorageS3 realBucket quota reconcile: bucket ${row.bucketId} re-apply failed (${e?.name ?? 'Error'})`
+        )
+      }
+    }
+    CORE_LOGGER.info(
+      `PersistentStorageS3 realBucket quota reconcile: re-applied ${applied} quota(s)` +
+        (failed ? `, ${failed} failed` : '')
+    )
+  }
+
+  /**
+   * Create the given real bucket. Returns true ONLY when this call exclusively created it, false when a
+   * real bucket of that name already exists (owned by us or someone else). The caller uses that to
+   * decide reuse + rollback: a pre-existing real bucket must not be adopted (it could expose its objects
+   * under a new owner), and only a bucket this request confirmed it created may be destroyed on a later
+   * failure. The name is a fresh random UUID (newRealBucketName), so an "already exists" here is either a
+   * near-impossible UUID clash or a foreign bucket — both rejected rather than adopted.
+   *
+   * Exclusivity cannot be inferred from CreateBucket alone: S3/Ceph RGW PUT Bucket is IDEMPOTENT for an
+   * already-owned bucket — Ceph returns 200 (not an error), so a successful CreateBucket is NOT proof we
+   * created it. So probe with HeadBucket first and create only when the name is confirmed ABSENT
+   * (404/NotFound). Any other outcome — it exists (200) or is owned by another user (403) — means it is
+   * not ours to create. The random name (not derived from the logical id) is the cross-node namespace
+   * isolation: two nodes sharing an RGW user+prefix generate different real names for one logical id, so
+   * the HeadBucket→CreateBucket window cannot make them converge on the same real bucket.
+   */
+  private async createRealBucket(Bucket: string): Promise<boolean> {
     const client = await this.getClient()
-    const Bucket = this.realBucketName(bucketId)
+    try {
+      await client.send(new HeadBucketCommand({ Bucket }))
+      // HeadBucket succeeded => the real bucket already exists. Not ours to create or adopt.
+      return false
+    } catch (e: any) {
+      const status = e?.$metadata?.httpStatusCode
+      const name = e?.name
+      if (status === 403 || name === 'Forbidden' || name === 'AccessDenied') {
+        // Exists under another owner — never adopt it.
+        return false
+      }
+      if (!(status === 404 || name === 'NotFound' || name === 'NoSuchBucket')) {
+        // Not a clean "absent" (a transient/unknown error): do NOT guess it is free to create. Surface a
+        // safe error so the caller aborts + retries rather than racing onto a possibly-existing bucket.
+        throw PersistentStorageS3.mapS3Error(e)
+      }
+      // 404 => confirmed absent; fall through and create it exclusively.
+    }
     try {
       await client.send(new CreateBucketCommand({ Bucket }))
       await this.applyAbortIncompleteUploadLifecycle(Bucket)
-      return
+      return true
     } catch (e: any) {
-      // Idempotent: the bucket already exists (a retried create) — still (re)apply the lifecycle rule
-      // so a bucket created before this rule existed also gets multipart-abort cleanup.
+      // A concurrent creator won the race between the HeadBucket probe and here. RGW may throw
+      // BucketAlreadyOwnedByYou in that case — treat it as "not ours" so the caller rejects it rather
+      // than adopting/quota-ing/deleting a bucket this request did not exclusively create.
       if (e?.name === 'BucketAlreadyOwnedByYou') {
-        await this.applyAbortIncompleteUploadLifecycle(Bucket)
-        return
+        return false
       }
       // RGW caps a user at `max_buckets` buckets (default 1000). Once hit, CreateBucket returns
       // TooManyBuckets — surface it as a clear, actionable error instead of a generic 500. The operator
@@ -549,10 +700,10 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     }
   }
 
-  /** Empty and delete the real bucket for a logical bucket (realBucket mode teardown). */
-  private async destroyRealBucket(bucketId: string): Promise<void> {
+  /** Empty and delete the given real bucket (realBucket mode teardown). Takes the resolved real bucket
+   *  name — the caller reads it from the marker (or holds it from a just-created bucket). */
+  private async destroyRealBucket(Bucket: string): Promise<void> {
     const client = await this.getClient()
-    const Bucket = this.realBucketName(bucketId)
     await this.deleteAllObjects(Bucket, undefined)
     try {
       await client.send(new DeleteBucketCommand({ Bucket }))
@@ -616,13 +767,16 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
    */
   async deleteBucket(bucketId: string): Promise<boolean> {
     this.validateBucket(bucketId)
-    // validateBucket accepts a UUID case-insensitively, but every created id is a lowercase randomUUID
-    // and the real bucket name (realBucketName) is lowercased. Canonicalize once and use the SAME id
-    // for both the storage teardown and the registry delete: otherwise an uppercase argument would
-    // remove the (lowercased) real bucket yet leave the lowercase registry row, returning false.
+    // validateBucket accepts a UUID case-insensitively; canonicalize to lowercase and use the SAME id
+    // for both the storage teardown and the registry delete, so an uppercase argument cannot remove the
+    // storage yet leave the lowercase registry row (returning false).
     const id = bucketId.toLowerCase()
     if (this.realBucketMode) {
-      await this.destroyRealBucket(id)
+      // Resolve the real bucket from the authoritative marker (random name, not derived) so teardown
+      // targets the exact bucket this row owns; fall back to the legacy derived name for a pre-random
+      // row, or when the row is already gone (idempotent NoSuchBucket teardown).
+      const row = await this.dbGetBucket(id)
+      await this.destroyRealBucket(row?.realBucketName ?? this.legacyRealBucketName(id))
     } else {
       await this.deleteAllObjects(this.options.bucket, this.bucketPrefix(id))
     }
@@ -633,7 +787,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     bucketId: string,
     consumerAddress: string
   ): Promise<PersistentStorageFileInfo[]> {
-    await this.ensureBucketExists(bucketId)
+    const s3Bucket = await this.ensureBucketExists(bucketId)
     await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
 
     const client = await this.getClient()
@@ -645,7 +799,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       do {
         const resp = await client.send(
           new ListObjectsV2Command({
-            Bucket: this.s3Bucket(bucketId),
+            Bucket: s3Bucket,
             Prefix: prefix,
             // uploadFile forbids '/' in fileName, so every object sits directly under the prefix.
             Delimiter: '/',
@@ -678,7 +832,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     content: NodeJS.ReadableStream,
     consumerAddress: string
   ): Promise<PersistentStorageFileInfo> {
-    await this.ensureBucketExists(bucketId)
+    const s3Bucket = await this.ensureBucketExists(bucketId)
     // upload is a WRITE: require write access (owner or write-list member), not just read access.
     await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, 'rw')
     PersistentStorageS3.validateFileName(fileName)
@@ -701,7 +855,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       const upload = new Upload({
         client,
         params: {
-          Bucket: this.s3Bucket(bucketId),
+          Bucket: s3Bucket,
           Key: this.keyFor(bucketId, fileName),
           Body: counter,
           ContentType: 'application/octet-stream'
@@ -727,7 +881,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     // The upload is committed. Prefer authoritative S3 metadata, but a HEAD failure here must not
     // turn a successful write into a reported failure — fall back to the streamed byte count.
     try {
-      const { size, lastModified } = await this.headObject(bucketId, fileName)
+      const { size, lastModified } = await this.headObject(s3Bucket, bucketId, fileName)
       return { bucketId, name: fileName, size, lastModified }
     } catch (e: any) {
       CORE_LOGGER.error(
@@ -743,18 +897,18 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     fileName: string,
     consumerAddress: string
   ): Promise<void> {
-    await this.ensureBucketExists(bucketId)
+    const s3Bucket = await this.ensureBucketExists(bucketId)
     // delete is a WRITE: require write access (owner or write-list member), not just read access.
     await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, 'rw')
     PersistentStorageS3.validateFileName(fileName)
     // Existence check: delete is idempotent on S3, but mirror localfs's "File not found".
-    await this.headObject(bucketId, fileName)
+    await this.headObject(s3Bucket, bucketId, fileName)
 
     const client = await this.getClient()
     try {
       await client.send(
         new DeleteObjectCommand({
-          Bucket: this.s3Bucket(bucketId),
+          Bucket: s3Bucket,
           Key: this.keyFor(bucketId, fileName)
         })
       )
@@ -768,10 +922,10 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     fileName: string,
     consumerAddress: string
   ): Promise<PersistentStorageObject> {
-    await this.ensureBucketExists(bucketId)
+    const s3Bucket = await this.ensureBucketExists(bucketId)
     await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
     PersistentStorageS3.validateFileName(fileName)
-    await this.headObject(bucketId, fileName)
+    await this.headObject(s3Bucket, bucketId, fileName)
 
     const obj: PersistentStorageObject = {
       type: 'nodePersistentStorage',
@@ -789,15 +943,17 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
    * is left empty here.
    */
   private buildVolumeMount(
+    s3Bucket: string,
     bucketId: string,
     target: string,
     readOnly: boolean
   ): DockerMountObject {
     const plugin = getConfiguredVolumePlugin(this.config)
-    // rclone remote path for this logical bucket. realBucket mode: the dedicated real bucket root.
-    // prefix mode: `<sharedBucket>/<objectKey>/buckets/<bucketId>`, no trailing slash.
+    // rclone remote path for this logical bucket. realBucket mode: the dedicated real bucket root (the
+    // resolved real bucket name). prefix mode: `<sharedBucket>/<objectKey>/buckets/<bucketId>`, no
+    // trailing slash.
     const remotePath = this.realBucketMode
-      ? this.s3Bucket(bucketId)
+      ? s3Bucket
       : `${this.options.bucket}/${this.bucketPrefix(bucketId).replace(/\/+$/, '')}`
     const options: Record<string, string> = {
       remote: `:s3:${remotePath}`,
@@ -846,7 +1002,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     fileName: string,
     consumerAddress: string
   ): Promise<DockerMountObject> {
-    await this.ensureBucketExists(bucketId)
+    const s3Bucket = await this.ensureBucketExists(bucketId)
     if (!consumerAddress) {
       throw new Error(
         'Access denied: consumerAddress is required to access persistent storage'
@@ -856,18 +1012,23 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     PersistentStorageS3.validateFileName(fileName)
     // Fail early if the requested input file is missing (the whole bucket prefix is mounted, so the
     // file resolves at <target>/<fileName> inside the container — same path as the localfs backend).
-    await this.headObject(bucketId, fileName)
-    return this.buildVolumeMount(bucketId, `/data/persistentStorage/${bucketId}`, true)
+    await this.headObject(s3Bucket, bucketId, fileName)
+    return this.buildVolumeMount(
+      s3Bucket,
+      bucketId,
+      `/data/persistentStorage/${bucketId}`,
+      true
+    )
   }
 
   async getDockerOutputMountObject(
     bucketId: string,
     consumerAddress: string
   ): Promise<DockerMountObject> {
-    await this.ensureBucketExists(bucketId)
+    const s3Bucket = await this.ensureBucketExists(bucketId)
     // the output bucket is mounted READ-WRITE: require write access, not just read access.
     await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, 'rw')
-    return this.buildVolumeMount(bucketId, '/data/outputs', false)
+    return this.buildVolumeMount(s3Bucket, bucketId, '/data/outputs', false)
   }
 
   // Whole-bucket user mount (buckets[]). A persistent-storage bucket behaves identically whether the
@@ -882,7 +1043,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     consumerAddress: string,
     mode: BucketMountMode
   ): Promise<DockerMountObject> {
-    await this.ensureBucketExists(bucketId)
+    const s3Bucket = await this.ensureBucketExists(bucketId)
     if (!consumerAddress) {
       throw new Error(
         'Access denied: consumerAddress is required to access persistent storage'
@@ -891,6 +1052,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     // rw mount requires write access; ro requires read access (assert enforces the split).
     await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, mode)
     return this.buildVolumeMount(
+      s3Bucket,
       bucketId,
       `/data/persistentStorage/${bucketId}`,
       mode !== 'rw'
@@ -912,14 +1074,14 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     fileName: string,
     consumerAddress?: string
   ): Promise<string> {
-    await this.ensureBucketExists(bucketId)
+    const s3Bucket = await this.ensureBucketExists(bucketId)
     // checksum can be obtained without consumerAddress, but if provided it is validated.
     if (consumerAddress) {
       await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
     }
     PersistentStorageS3.validateFileName(fileName)
 
-    const stream = await this.openObjectStream(bucketId, fileName)
+    const stream = await this.openObjectStream(s3Bucket, bucketId, fileName)
     const hash = createHash('sha256')
     await pipeline(stream, hash)
     return hash.digest('hex')
@@ -930,12 +1092,12 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     fileName: string,
     consumerAddress?: string
   ): Promise<{ size: number; lastModified: number }> {
-    await this.ensureBucketExists(bucketId)
+    const s3Bucket = await this.ensureBucketExists(bucketId)
     if (consumerAddress) {
       await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
     }
     PersistentStorageS3.validateFileName(fileName)
-    return this.headObject(bucketId, fileName)
+    return this.headObject(s3Bucket, bucketId, fileName)
   }
 
   async getReadableStream(
@@ -944,7 +1106,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     consumerAddress?: string,
     offset: number = 0
   ): Promise<NodeJS.ReadableStream> {
-    await this.ensureBucketExists(bucketId)
+    const s3Bucket = await this.ensureBucketExists(bucketId)
     if (!consumerAddress) {
       throw new Error(
         'Access denied: consumerAddress is required to access persistent storage'
@@ -956,11 +1118,12 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     // offset maps directly to a Range request; a missing file (NoSuchKey) and an out-of-range
     // offset (InvalidRange → "not satisfiable") are mapped by openObjectStream, satisfying the
     // base-class contract without extra HEAD round-trips.
-    return this.openObjectStream(bucketId, fileName, offset)
+    return this.openObjectStream(s3Bucket, bucketId, fileName, offset)
   }
 
   /** Open a GetObject body as a readable stream, with an optional byte offset (Range). */
   private async openObjectStream(
+    s3Bucket: string,
     bucketId: string,
     fileName: string,
     offset: number = 0
@@ -969,7 +1132,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     try {
       const resp = await client.send(
         new GetObjectCommand({
-          Bucket: this.s3Bucket(bucketId),
+          Bucket: s3Bucket,
           Key: this.keyFor(bucketId, fileName),
           // Only pass Range for a real partial read; a 0 offset is the default full stream.
           Range: offset > 0 ? `bytes=${offset}-` : undefined

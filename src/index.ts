@@ -180,10 +180,12 @@ async function checkAndApplyPersistentStorageQuota(
     // Enforcement with a zero/unset per-bucket limit is contradictory: the host can hard-cap,
     // but reconcileQuotas / createNewBucket apply NO limit, so the node would run "enforced" yet
     // leave every bucket uncapped. Refuse to start rather than present a false guarantee.
-    if (enforced && storage.getPerBucketQuotaBytes() <= 0) {
+    if (enforced && !storage.hasPerBucketQuota()) {
       OCEAN_NODE_LOGGER.error(
-        `FATAL: PERSISTENT_STORAGE_QUOTA_ENFORCED is on but PERSISTENT_STORAGE_MAX_BUCKET_SIZE is 0 ` +
-          `(no per-bucket limit). Set a positive limit or disable enforcement. Refusing to start.`
+        `FATAL: PERSISTENT_STORAGE_QUOTA_ENFORCED is on but the node caps no buckets: ` +
+          `PERSISTENT_STORAGE_MAX_BUCKET_SIZE is 0 and paid mode is not configured ` +
+          `(no per-bucket limit). Set a positive limit, enable paid pricing, or disable ` +
+          `enforcement. Refusing to start.`
       )
       await flushLogs()
       process.exit(1)
@@ -242,6 +244,22 @@ async function checkAndApplyPersistentStorageQuota(
     OCEAN_NODE_LOGGER.error(
       `FATAL: PERSISTENT_STORAGE_QUOTA_ENFORCED is on but kernel disk quotas are unavailable on ${baseFolder}: ${detail}. ` +
         `Configure XFS/ext4 project quotas (see docs/persistentStorage.md) or disable enforcement. Refusing to start.`
+    )
+    await flushLogs()
+    process.exit(1)
+  }
+  // Paid mode (pricing.packs configured): the node is selling size-guaranteed buckets and cannot
+  // honour those guarantees without hard quota enforcement. Refuse to start regardless of
+  // PERSISTENT_STORAGE_QUOTA_ENFORCED — a silent start would accept escrow payments for a
+  // size limit the node is not actually applying.
+  if (storage.getPricing() !== null) {
+    OCEAN_NODE_LOGGER.error(
+      `FATAL: Paid persistent-storage (pricing.packs configured) requires kernel disk quota ` +
+        `enforcement on ${baseFolder}, but quotas are unavailable: ${detail}. ` +
+        `Refusing to start — continuing would accept escrow payments for size-limited buckets ` +
+        `that the node cannot enforce. Fix the quota setup (see docs/persistentStorage.md, ` +
+        `"LVM / device-mapper storage" note if the filesystem is on an LVM volume), ` +
+        `or disable pricing.packs to run in free mode.`
     )
     await flushLogs()
     process.exit(1)
@@ -381,7 +399,22 @@ if (config.persistentStorage?.enabled && config.persistentStorage.type === 's3')
     // prefix→realBucket flip could hand a compute job a mount for a real bucket that does not exist.
     // Fail closed here, which is the contract docs/persistentStorage.md promises ("refuses to start").
     const storage = oceanNode.getPersistentStorage()
-    if (storage) await storage.init()
+    if (storage) {
+      await storage.init()
+      // Re-apply every realBucket's hard RGW quota from its recorded sizeGB. The localfs reconcile
+      // runs in checkAndApplyPersistentStorageQuota (which returns early for non-localfs backends),
+      // so S3 would otherwise never self-heal a bucket whose paid-size quota apply failed at
+      // create/upgrade — leaving a tenant capped below what they paid for. No-op in prefix mode.
+      await storage
+        .reconcileQuotas()
+        .catch((e: any) =>
+          OCEAN_NODE_LOGGER.error(
+            `S3 persistent storage quota reconcile failed at startup: ${
+              e instanceof Error ? e.message : String(e)
+            }`
+          )
+        )
+    }
   } catch (e) {
     OCEAN_NODE_LOGGER.error(
       `S3 persistent storage cannot be enabled: ${e instanceof Error ? e.message : String(e)}`

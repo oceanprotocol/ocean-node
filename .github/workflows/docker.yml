@@ -10,6 +10,7 @@ on:
     branches:
       - 'main'
       - 'rc_*'
+      - 'storage'
 
 env:
   DOCKERHUB_IMAGE: ${{ 'oceanprotocol/ocean-node' }}

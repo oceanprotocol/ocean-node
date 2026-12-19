@@ -83,6 +83,62 @@ export interface PersistentStorageS3Options {
   realBucketPrefix?: string
 }
 
+// Paid-bucket PACKS. When `pricing` is absent (or lists no packs) the node runs in FREE mode and
+// every bucket is free and permanent (the pre-payment behaviour, unchanged). When packs are
+// configured the node runs in PAID mode: a bucket must be paid for at creation (escrow STORAGE lock,
+// claimed), renewals/upgrades extend its validity, and the expiry sweep deletes it after
+// `deleteGraceDays` past expiry.
+
+/**
+ * One purchasable storage pack: a fixed bundle of size + duration + price. The pack's `sizeGB`
+ * becomes the bucket's hard size limit; `durationDays` is added to the bucket's validity on each
+ * purchase/renewal; `price` is the whole amount charged in the owning group's `feeToken` (operator
+ * set — not necessarily linear in size).
+ */
+export interface StoragePack {
+  /** Stable id a client references to purchase/renew (unique within its chain+token group). */
+  id: string
+  /** Hard size limit of the bucket, in GB. */
+  sizeGB: number
+  /** Validity added per purchase/renewal, in days. */
+  durationDays: number
+  /**
+   * Whole pack price in `feeToken` human units (fractional allowed). `0` means a FREE pack:
+   * the bucket is created/renewed with no escrow payment (useful on its own for a free tier, or
+   * combined with `accessList` to give free storage to a specific group).
+   */
+  price: number
+  /**
+   * Optional access gate. When set (non-empty), only an address holding a token in one of these
+   * on-chain access-list contracts may purchase/renew this pack — the same {@link AccessList}
+   * model used for bucket sharing, compute environments and authorized decrypters. Omitted/empty
+   * means the pack is public. Lets an operator offer, e.g., a cheaper (or free) pack to internal
+   * employees alongside a public pack of the same size. Enforced authoritatively by the node on
+   * create/pay; clients may also preflight it (advisory). Membership is resolved on-chain.
+   */
+  accessList?: AccessList[]
+}
+
+/** The packs offered for one payment token on one chain. */
+export interface StoragePackGroup {
+  /** Payment token address on the chain (e.g. OCEAN/USDC). */
+  feeToken: string
+  packs: StoragePack[]
+}
+
+/**
+ * Paid-bucket pricing as operator-defined **packs**, configured the same way as compute env `fees`:
+ * keyed by chainId -> a list of per-token pack groups. Absent (or no packs) => free mode.
+ */
+export interface PersistentStoragePricing {
+  /** Per-chain pack groups: `{ [chainId]: [{ feeToken, packs: [...] }] }`. */
+  packs: { [chainId: string]: StoragePackGroup[] }
+  /** Grace period (days) after expiry during which the bucket is read-only before deletion. Default 7. */
+  deleteGraceDays?: number
+  /** Max total validity (days) a bucket's expiry may be extended to ahead of now. Default 365. */
+  maxValidityDays?: number
+}
+
 export interface PersistentStorageConfig {
   enabled: boolean
   type: PersistentStorageType
@@ -102,6 +158,14 @@ export interface PersistentStorageConfig {
    * 0/undefined means no quota is applied. See PERSISTENT_STORAGE_MAX_BUCKET_SIZE.
    */
   maxBucketSizeBytes?: number
+  /**
+   * Maximum buckets a single owner may hold. 0 (default) = unlimited. Bounds row/inode growth from
+   * repeated createBucket calls (notably unpaid buckets in paid mode, which are only reclaimed
+   * after the grace window). Applies in both free and paid mode.
+   */
+  maxBucketsPerOwner?: number
+  /** Optional paid-bucket billing. Absent/zero price => free mode. See {@link PersistentStoragePricing}. */
+  pricing?: PersistentStoragePricing
   options: PersistentStorageLocalFSOptions | PersistentStorageS3Options
 }
 

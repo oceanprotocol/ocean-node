@@ -28,10 +28,13 @@ class InMemoryBucketRegistry implements BucketRegistry {
     createdAt: number,
     label: string | null,
     maxSizeBytes: number | null = null,
-    projectId: number | null = null
+    projectId: number | null = null,
+    realBucketName: string | null = null,
+    sizeGB: number | null = null
   ): Promise<void> {
     const existing = this.rows.get(bucketId)
     if (existing) {
+      // Contract: a conflict updates only the access list; size is fixed at creation.
       existing.accessListJson = accessListJson
       existing.writeAccessListJson = writeAccessListJson
       return
@@ -44,8 +47,47 @@ class InMemoryBucketRegistry implements BucketRegistry {
       createdAt,
       label,
       maxSizeBytes,
-      projectId
+      projectId,
+      realBucketName,
+      sizeGB,
+      expiresAt: null,
+      paymentJson: null
     })
+  }
+
+  // eslint-disable-next-line require-await
+  async updateBucketBilling(
+    bucketId: string,
+    owner: string,
+    expiresAt: number | null,
+    paymentJson: string | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row || row.owner !== owner) return false
+    row.expiresAt = expiresAt
+    row.paymentJson = paymentJson
+    return true
+  }
+
+  // eslint-disable-next-line require-await
+  async listExpiredBuckets(cutoffMs: number): Promise<BucketRow[]> {
+    return [...this.rows.values()]
+      .filter((r) => r.expiresAt !== null && r.expiresAt < cutoffMs)
+      .sort((a, b) => (a.expiresAt ?? 0) - (b.expiresAt ?? 0))
+  }
+
+  // eslint-disable-next-line require-await
+  async listUnpaidBuckets(
+    createdBeforeSeconds: number,
+    minSizeGB: number
+  ): Promise<BucketRow[]> {
+    return [...this.rows.values()].filter(
+      (r) =>
+        r.expiresAt === null &&
+        r.sizeGB !== null &&
+        r.sizeGB > minSizeGB &&
+        r.createdAt < createdBeforeSeconds
+    )
   }
 
   // eslint-disable-next-line require-await

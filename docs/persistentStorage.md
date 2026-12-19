@@ -386,9 +386,9 @@ Key fields:
 - `type`: `"localfs"` or `"s3"`
 - `accessLists`: AccessList[] — node-level allow list to create buckets
 - `allowBucketSharing`: boolean, default `false` — whether bucket access lists are honoured (see [Bucket sharing toggle](#bucket-sharing-toggle)). Env override: `PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING`
-- `quotaEnforced`: boolean, default `false` — if `true`, the node refuses to start unless kernel per-bucket disk quotas are available (localfs only). Env override: `PERSISTENT_STORAGE_QUOTA_ENFORCED`. See [Per-bucket disk quotas](#per-bucket-disk-quotas).
+- `quotaEnforced`: boolean, default `false` — if `true`, the node refuses to start unless kernel per-bucket disk quotas are available (localfs only). **In paid mode (`pricing.packs` configured) the node also refuses to start when quotas are unavailable, regardless of this setting** — a paid node must be able to enforce the sizes it charges for. Env override: `PERSISTENT_STORAGE_QUOTA_ENFORCED`. See [Per-bucket disk quotas](#per-bucket-disk-quotas).
 - `maxBucketSizeBytes`: number (bytes), default `0` (no quota) — the node-defined per-bucket size cap applied to every bucket at creation. On `localfs` it is the kernel project quota; on `s3` + `realBucket` it is the RGW per-bucket quota (and **must be > 0** in that mode — the node refuses to start otherwise); on `s3` + `prefix` it is **not** enforced per bucket. Env override: `PERSISTENT_STORAGE_MAX_BUCKET_SIZE`.
-  > **Forward note (paid storage).** This value is node-defined "in this phase". When the paid-storage layer lands, the per-bucket quota becomes **payment-driven** — set per bucket from the owner's paid size via the `setBucketQuota(bucketId, bytes)` seam — and this node-wide value is reconciled to a default/ceiling. The realBucket **"must be > 0"** guard also changes then, from "`maxBucketSizeBytes > 0`" to "a positive quota source exists (node-wide **or** payment)". That reconciliation (and this doc) is updated by the paid-storage PR.
+  > **Paid storage.** With `pricing.packs` configured (paid mode), the per-bucket quota is **payment-driven**: each paid bucket's quota is set from the owner's purchased pack `sizeGB` via the `setBucketQuota(bucketId, bytes)` seam at create and on upgrade. This node-wide value then serves as the create-time cap for free/legacy buckets and, in `realBucket` mode, as the required safety floor (the **"must be > 0"** guard is unchanged: a `realBucket` node still needs a positive `maxBucketSizeBytes`). See [Paid buckets](#paid-buckets-escrow-backed-billing).
 - `options`:
   - localfs: `{ "folder": "/path/to/storage" }`
   - s3: `{ endpoint, bucket, accessKeyId, secretAccessKey, objectKey?, region?, forcePathStyle?, volumePlugin?, vfsCacheMaxSize?, mode?, adminEndpoint?, adminPath?, adminAccessKeyId?, adminSecretAccessKey?, bucketOwnerUid?, realBucketPrefix? }`
@@ -596,12 +596,19 @@ In this phase the quota is **node-defined, not caller-settable**: the operator s
 
 At startup the node **probes** the localfs folder for project-quota support (it tries to set a project id + limit on a temp subdir and classifies the result — it does not parse `/proc/mounts`). Then:
 
-| `PERSISTENT_STORAGE_QUOTA_ENFORCED` | quotas available | behavior |
-| --- | --- | --- |
-| `true`  | yes | hard quotas applied + existing buckets reconciled from the DB |
-| `true`  | **no** | **fatal log + the node exits** (refuses to start) |
-| `false` | yes | hard quotas applied (best-effort upgrade) |
-| `false` | no  | warn once, continue with soft `du` accounting; `ro` whole-bucket mounts stay available, `rw` whole-bucket mounts are **refused** (they cannot be hard-capped) |
+| `PERSISTENT_STORAGE_QUOTA_ENFORCED` | Paid mode (`pricing.packs`) | quotas available | behavior |
+| --- | --- | --- | --- |
+| `true`  | any | yes | hard quotas applied + existing buckets reconciled from the DB |
+| `true`  | any | **no** | **fatal — the node exits** |
+| `false` | **yes** | **no** | **fatal — the node exits**: a paid node cannot accept escrow payments for a size limit it cannot enforce |
+| `false` | no | yes | hard quotas applied (best-effort upgrade) |
+| `false` | no | no  | warn once, continue with soft `du` accounting; `ro` whole-bucket mounts stay available, `rw` whole-bucket mounts are **refused** (they cannot be hard-capped) |
+
+> **Paid mode always implies enforcement.** When `pricing.packs` is configured the node is selling
+> size-guaranteed storage and refusing to start is the safe default — a silent start would collect
+> escrow payments while the quota is not actually applied. Fix the quota setup (see
+> [Configuring XFS/ext4 project quotas](#configuring-xfsext4-project-quotas), especially the
+> LVM / device-mapper note) or remove `pricing.packs` to revert to free mode.
 
 Only the `localfs` backend supports quotas; for other backends `quotaEnforced: true` logs that it is not applicable instead of crashing.
 
@@ -618,6 +625,25 @@ Applying a project quota needs two things the node cannot do by itself inside a 
 A project quota binds the inode subtree, but a workload with an `rw` bucket mount **owns** the files it writes there, and the kernel lets a file's owner reassign its project id (`ioctl` `FS_IOC_FSSETXATTR`) — so a hostile algorithm could re-tag its files to project `0` (unaccounted → escape its own cap) or to another bucket's id (ids are sequential from `100000` → fill another tenant's quota). `CapDrop: [ALL]` does **not** stop this (the ioctl is owner-gated, not capability-gated).
 
 The **`C2D_BUCKET_SECCOMP_GUARD`** guard attaches a seccomp profile that denies the project-id / inode-flag ioctls (`FS_IOC_FSSETXATTR`, `FS_IOC_SETFLAGS`, `FS_IOC32_SETFLAGS`) **and the `file_setattr(2)` syscall** (Linux 6.17+, a non-ioctl path to the same re-tag), closing the escape on both XFS and ext4. (The `FS_IOC_SETFLAGS` deny also covers the owner-gated project-inherit flag; the `+i`-immutable flag it can carry needs `CAP_LINUX_IMMUTABLE`, which `CapDrop: [ALL]` already removes, so the `+i` trick is belt-and-suspenders rather than the primary concern.) `file_setattr` is denied **by name**, which the host's libseccomp must recognise (≥ 2.6.1); an older libseccomp (hence older `runc`/`containerd`) silently skips the unknown name, so on a ≥ 6.17 kernel with an older libseccomp that one vector would otherwise stay open. Because the node cannot introspect the (possibly remote) container runtime's libseccomp, this is **enforced at the mount gate rather than left as a caveat**: on a kernel with `file_setattr` (≥ 6.17) a **read-write bucket mount is refused** unless the operator sets **`C2D_SECCOMP_FILE_SETATTR_SUPPORTED=true`** to assert a capable runtime (confirm with `runc --version` reporting libseccomp ≥ 2.6.1). On kernels < 6.17 the syscall does not exist and nothing changes; `ro` mounts are never affected. The guard is attached **only to containers that actually mount a writable bucket** — a job with an `rw` `buckets[]` entry or an `outputBucketId` (mounted `rw` at `/data/outputs`); a job with no writable bucket mount owns no file on a quota tree, so the guard would be pointless and is not applied.
+
+> **Ubuntu 26.04 LTS / libseccomp 2.6.0 — read-write bucket mounts blocked by default.**
+> `file_setattr(2)` (syscall 469 on x86_64) was added in **Linux 6.17** (July 2025) as a
+> non-ioctl path to reassign inode project ids, the same escape the ioctl denials above close.
+> Support for filtering it by name was added to libseccomp in **v2.6.1** (released 1 July 2026,
+> syncing the syscall table to Linux 7.1-rc4). Ubuntu 26.04 LTS (released April 2026) shipped
+> before 2.6.1 existed and therefore carries **libseccomp 2.6.0** in both its system package
+> and in `docker-ce`. On such a host, `runc` resolves `file_setattr` to `-1` (unrecognised) and
+> silently skips the deny rule, leaving that syscall unblocked — so **`rw` bucket mounts are
+> refused by the node until `C2D_SECCOMP_FILE_SETATTR_SUPPORTED=true` is set, and that flag
+> must not be set unless the host's `runc` actually supports the syscall** (i.e. it was built
+> against libseccomp ≥ 2.6.1).
+>
+> **To verify:** run `runc --version` on the Docker host and check the `libseccomp:` line.
+>
+> **To fix on Ubuntu 26.04:** either (a) build libseccomp 2.6.1+ and runc from source, or
+> (b) wait for the Ubuntu backport of libseccomp 2.6.1 into the 26.04 security pocket
+> (expected; the quota-bypass implication makes it a security update). Nodes on kernels
+> < 6.17 are unaffected — the syscall does not exist and nothing changes.
 
 The guard **defaults ON whenever hard per-bucket quotas are in effect** — i.e. the quota runtime is available **and** a positive `PERSISTENT_STORAGE_MAX_BUCKET_SIZE` is configured, *independent of* `PERSISTENT_STORAGE_QUOTA_ENFORCED` (which only controls whether the node refuses to start / refuses uncapped writes). A quota any rw-bucket workload can trivially escape would be a false guarantee, so the guard tracks exactly the state that makes rw bucket mounts admissible. Set **`C2D_BUCKET_SECCOMP_GUARD=false`** to opt out (the node logs a warning at startup when enforcement is on), or **`=true`** to enable the guard even when quotas are not in effect.
 
@@ -665,6 +691,43 @@ XFS has project quotas built in.
    path differs from the host path, that source does not exist on the host and the workload bucket
    mount fails even though the quota probe passed.
 
+   > **LVM / device-mapper storage.** When `/srv/ocean-storage` is on an LVM logical volume
+   > (common on Ubuntu, cloud images, and most VMs), `xfs_quota` and `setquota`/`repquota` inside
+   > the container need direct access to the block device (e.g. `/dev/mapper/ubuntu--vg-storage--lv`).
+   > `privileged: true` alone does **not** propagate LVM device-mapper devices (`/dev/dm-N`) into the
+   > container — only `/dev/mapper/control` appears. You must explicitly map the device:
+   >
+   > ```bash
+   > # Find the block device backing your storage mount
+   > findmnt -o SOURCE /srv/ocean-storage
+   > # e.g. /dev/mapper/ubuntu--vg-storage--lv  (a symlink to ../dm-1 on the host)
+   > ls -la /dev/mapper/ubuntu--vg-storage--lv   # → ../dm-1
+   > ```
+   >
+   > Then add both `privileged: true` and a `devices:` mapping:
+   >
+   > ```yaml
+   > services:
+   >   ocean-node:
+   >     privileged: true          # replaces cap_add: [SYS_ADMIN]; also grants FOWNER/DAC_OVERRIDE
+   >     devices:
+   >       - /dev/dm-1:/dev/mapper/ubuntu--vg-storage--lv   # adjust dm-N and LV name to your host
+   >     volumes:
+   >       - /srv/ocean-storage:/srv/ocean-storage
+   >     environment:
+   >       PERSISTENT_STORAGE: '{"enabled":true,"type":"localfs","options":{"folder":"/srv/ocean-storage"}}'
+   >       PERSISTENT_STORAGE_QUOTA_ENFORCED: "true"
+   >       PERSISTENT_STORAGE_MAX_BUCKET_SIZE: "107374182400"
+   > ```
+   >
+   > Without the `devices:` entry the quota probe will fail at startup with
+   > `reason=unknown (project-tag verification failed … expected project 4294967290, got 0)` on XFS,
+   > or `Mountpoint (or device) /srv/ocean-storage not found or has no quota enabled` on ext4, and
+   > the node will start with quotas disabled (fail-open). Use `privileged: true` only where the
+   > extra capability surface is acceptable; on a socket-less node with no C2D that is a larger
+   > grant than `cap_add: [SYS_ADMIN]`. The `cap_add` form is correct for a **direct** (non-LVM)
+   > block device that appears in `/dev/` without device-mapper indirection.
+
 The node assigns a project id per bucket and runs `xfs_quota -x -c 'project -s -p <dir> <projid>'` then `xfs_quota -x -c 'limit -p bhard=<bytes> <projid>'`.
 
 #### ext4
@@ -685,7 +748,7 @@ ext4 needs the `project` quota feature enabled on the filesystem first.
    /dev/sdb1  /srv/ocean-storage  ext4  defaults,prjquota  0 0
    ```
 
-3. Run the container exactly as in the XFS example above.
+3. Run the container exactly as in the XFS example above, including the LVM device-mapper note if your filesystem is on an LVM volume.
 
 The node tags the subtree (recursively, so pre-existing files are covered too) with `chattr -R -p <projid> +P <dir>` and sets the limit with `setquota -P <projid> 0 <hardKB> 0 0 <filesystem>`.
 
@@ -701,6 +764,147 @@ Bucket files are opened with `O_NOFOLLOW` and existence is checked with `lstat` 
 
 ---
 
+## Paid buckets (escrow-backed billing)
+
+A node can charge for buckets instead of giving them away for free. Billing is **off by
+default**: with no `persistentStorage.pricing` (or an empty `packs`) the node runs in
+**free mode** — every bucket is free and permanent, exactly as before.
+
+Billing is defined as **packs**: an operator offers one or more purchasable bundles of
+_size + duration + price_, configured the same way as compute-environment `fees` — keyed by
+`chainId`, then by payment token (`feeToken`), then a list of packs. A client lists the packs,
+picks one when **creating** a bucket, and pays for it through Escrow in the same request; the
+pack's `sizeGB` becomes the bucket's hard size limit and `durationDays` its validity.
+
+Set `pricing` to switch the node to **paid mode**:
+
+```jsonc
+"persistentStorage": {
+  "enabled": true,
+  "type": "localfs",
+  "options": { "folder": "/data/persistentStorage" },
+  "pricing": {
+    "packs": {
+      "8996": [                               // chainId the escrow payment settles on
+        {
+          "feeToken": "0x...",                // payment token address (e.g. OCEAN/USDC) on the chain
+          "packs": [
+            { "id": "5gb-30d",  "sizeGB": 5,   "durationDays": 30, "price": 5 },
+            { "id": "10gb-30d", "sizeGB": 10,  "durationDays": 30, "price": 9 },
+            { "id": "100gb-30d","sizeGB": 100, "durationDays": 30, "price": 80 },
+
+            // FREE pack (price 0): a 1 GB / 30-day bucket for everyone, no escrow payment.
+            { "id": "free-1gb-30d", "sizeGB": 1, "durationDays": 30, "price": 0 },
+
+            // ACCESS-GATED pack: same 5 GB / 30 days as "5gb-30d" but cheaper (2 instead of 5),
+            // sellable only to holders of the on-chain access-list contract below (e.g. staff).
+            // A gated pack with price 0 gives that group free storage.
+            {
+              "id": "5gb-30d-staff", "sizeGB": 5, "durationDays": 30, "price": 2,
+              "accessList": [ { "8996": ["0xAccessListContractAddress"] } ]
+            }
+          ]
+        }
+      ]
+    },
+    "deleteGraceDays": 7,                      // read-only grace after expiry before deletion (default 7)
+    "maxValidityDays": 365                     // most validity a bucket may hold ahead of now (default 365)
+  },
+  "maxBucketsPerOwner": 0                      // cap on buckets per owner; 0 = unlimited (default). Applies
+                                              // in both free and paid mode; bounds abuse via repeated creates.
+}
+```
+
+Pack `id`s must be unique within their `(chainId, feeToken)` group, and no pack's
+`durationDays` may exceed `maxValidityDays` (it could never be bought). `price` may be
+fractional **or `0` (a free pack — no escrow payment)**; `sizeGB` and `durationDays` are
+whole numbers.
+
+**Access-gated packs.** A pack may carry an optional `accessList` — the same
+`AccessList[]` shape (`[{ "<chainId>": ["<accessListContractAddress>", …] }]`) used for
+bucket sharing, compute environments and authorized decrypters. When set (non-empty), only
+an address that holds a token in one of those on-chain access-list contracts may
+buy/renew that pack; membership is resolved **on-chain** at purchase time. A pack with no
+`accessList` is public. This lets an operator offer, for example, a public `5gb-30d` pack
+at price 5 **and** a cheaper (or free) `5gb-30d-staff` pack to a specific group — two packs
+with distinct ids, selected explicitly by the client. The gate is enforced
+**authoritatively by the node** on create, pay and the payment quote (a non-member gets
+**HTTP 403**); clients may also preflight it, but that check is advisory only. A gated pack's
+`accessList` is included in the `packs` catalogue (both `listPacks` and node status) so a
+client can tell whether it qualifies before attempting a purchase.
+
+> **Config validation of free & gated packs.**
+> - A pack with a non-empty `accessList` must contain at least one valid contract address, or
+>   config load **fails** — an unusable access list would make the pack silently unbuyable by
+>   everyone.
+> - A **public** (ungated) free pack (`price: 0`) requires a non-zero `maxBucketsPerOwner`, or
+>   config load **fails**: with no escrow charge and an unlimited per-owner cap, one address could
+>   create unbounded free buckets (each reserving its full `sizeGB` quota). Either set
+>   `maxBucketsPerOwner > 0`, or gate the free pack with an `accessList` (a gated free pack is
+>   bounded to its on-chain members and is exempt). This is the recommended way to offer "free
+>   storage for my friends" — gate it rather than leave it public.
+> - **Free renewal is not idempotent.** Each `/pay` with a free pack appends `durationDays` of
+>   validity (bounded by `maxValidityDays`); a client that blindly retries a lost response extends
+>   the bucket again. No funds move, but clients should not auto-retry a free `/pay`.
+
+### Lifecycle
+
+0. **List packs** (`GET …/persistentStorage/packs`, command `persistentStorageListPacks`):
+   public read; returns every offered pack with its `chainId`, `feeToken`, `id`, `sizeGB`,
+   `durationDays` and `price`, plus `deleteGraceDays` / `maxValidityDays`. The same catalogue is also
+   announced on **node status** under `persistentStorage` (`paid: boolean`, and in paid mode
+   `pricing: { packs, deleteGraceDays, maxValidityDays }`), so a client can discover pricing from the
+   status it already fetches — no separate call needed.
+1. **Initialize payment** (`POST …/persistentStorage/payment/initialize` for a new bucket, or
+   `POST …/persistentStorage/buckets/:bucketId/payment/initialize` to renew an existing one;
+   command `persistentStorageInitializePayment`): given `{ chainId, feeToken, packId }`, returns
+   the escrow authorization the caller must set up (escrow contract address, node payee address,
+   token, `cost` and `amount` (both human-readable `feeToken` units — `amount` is `cost` normalised to
+   the token's decimals, i.e. what actually gets locked; no wei), `minLockSeconds`). Read-only; charges nothing.
+2. **Create** a bucket (`POST …/persistentStorage/buckets`, command
+   `persistentStorageCreateBucket`) with `{ chainId, feeToken, packId }`. In paid mode a bucket
+   **cannot be created without a valid escrow payment**: the node creates the bucket, runs the
+   escrow `createLock → claim`, and only then returns it (`sizeGB`, `expiresAt`, `packId`). If the
+   payment fails the bucket is rolled back; a crash mid-payment leaves an **unpaid** pending row
+   the cron sweep reclaims after the grace window. In free mode no pack is needed and the bucket
+   is free and permanent.
+3. **Renew / upgrade** (`POST …/persistentStorage/buckets/:bucketId/pay`, command
+   `persistentStoragePayBucket`): pay for a pack again to add its `durationDays` to the bucket's
+   **current** `expiresAt` (not from now), extending validity. The pack may be the **same size or
+   larger** (an upgrade raises the bucket's `sizeGB` and re-applies its hard quota); **downgrades
+   are rejected**. A renewal that would push `expiresAt` beyond `now + maxValidityDays` is
+   rejected — renew closer to expiry. Only the bucket owner can pay. Each purchase runs an escrow
+   `createLock → claim` for the pack's `price` with job type **`STORAGE` (3)**.
+4. **Expiry & grace.** After `expiresAt` the bucket becomes **read-only** for
+   `deleteGraceDays` (list + download still work; uploads/deletes and new `rw` mounts return
+   `402`). Renewing during the grace window restores write access. Already-running compute/service
+   jobs that mounted the bucket are **allowed to finish**; only new writes/mounts are blocked.
+   After `expiresAt + deleteGraceDays` a cron sweep **permanently deletes** the bucket and its data.
+
+The escrow flow mirrors Service-on-Demand billing (lock → wait → claim, with a persisted payment
+intent so a crash is auditable and a retry refunds or credits rather than double-charges).
+
+### Operator notes
+
+- `CRON_CLEANUP_EXPIRED_BUCKETS` sets the deletion sweep schedule (default every 10 minutes). The
+  sweep is always scheduled but only acts in paid mode, re-checked on each run — so enabling packs
+  at runtime (via `pushConfig`) starts it without a node restart.
+- The sweep deletes both expired-past-grace buckets and pending (never-credited) buckets older than
+  the grace window, removing each bucket's backing data and its registry row.
+- `maxBucketsPerOwner` (default `0` = unlimited) caps how many buckets one owner may hold; set a
+  finite value to bound row/inode growth from repeated `createBucket` calls.
+- The pack `sizeGB` is both the **billing** basis and the bucket's hard size limit, applied through
+  the backend `setBucketQuota(bucketId, bytes)` seam at **create** and re-applied on **upgrade**:
+  - **`localfs`** — a kernel project quota at the paid size (exact).
+  - **`s3` + `realBucket`** (Ceph RGW) — a per-bucket RGW quota at the paid size (real, but
+    *eventual*; see [How per-bucket size is enforced](#how-per-bucket-size-is-or-isnt-enforced)).
+  - **`s3` + `prefix`** — `sizeGB` governs the **price only**; there is no per-logical-bucket object
+    to hard-cap, so bytes written are not capped per bucket. Use `realBucket` (Ceph) or `localfs` to
+    hard-enforce a paid size on S3-class storage.
+  In `realBucket` mode the node-wide `maxBucketSizeBytes` must still be `> 0` (it is the create-time
+  cap for free/legacy buckets and the realBucket safety floor); a paid bucket's quota is then set from
+  its own pack `sizeGB` rather than that node-wide value.
+
 ## Limitations and notes
 
 - The bucket registry lives in the node database. Nodes that share one PostgreSQL or Elasticsearch share the registry; nodes with separate databases have independent registries.
@@ -711,3 +915,28 @@ Bucket files are opened with `O_NOFOLLOW` and existence is checked with `lstat` 
 - `realBucket` is **Ceph RGW–specific** and needs an admin user with `buckets=*` caps and a raised RGW `max_buckets` (one real bucket per logical bucket). AWS S3 / R2 / Wasabi cannot hard-cap a bucket, so they can only use `prefix`.
 - `options.mode` (and, in `realBucket` mode, `realBucketPrefix`) is not safe to change on a populated node. Each bucket records the layout it was created under as a persisted marker (`buckets.realBucketName`: the real bucket name in `realBucket` mode, null in `prefix` mode). At startup the node checks **every** existing bucket against that marker and **refuses to start** if the configured mode no longer matches, or if a `realBucket` prefix change would make it address a different real bucket than the one created — so a silent flip or rename cannot orphan data. There is no automatic migration between `prefix` and `realBucket`; restore the previous setting or migrate the buckets.
 - Applying a bucket quota re-tags the subtree (`chattr -R` / `xfs_quota project -s`) only the **first** time the bucket's directory root is tagged; later `rw`/output mounts find the root already tagged and skip the recursive walk (new files inherit the project id from the kernel), re-applying just the cheap hard limit. This keeps one tenant's large bucket from stalling bucket creation, uploads and mounts for others under the shared quota lock. On XFS the applied-tag read-back verifies the project id only, since `lsattr` does not surface the project-inherit (`P`) flag on kernels before 5.13.
+- Paid-mode payments settle through the Escrow contract using job type `STORAGE` (3). A bucket created before this feature, or in free mode, has no size or expiry and is never charged.
+- **Single-node coordination only.** The per-bucket payment/renewal mutex and the expiry sweep are
+  **in-process**. Paid buckets therefore require either a single ocean-node process per bucket
+  registry, or external coordination. If two nodes share one PostgreSQL/Elasticsearch registry, two
+  concurrent payments for the same bucket can each claim escrow (double charge) and one node's sweep
+  can race another node's renewal. Run paid buckets on a single node (or one writer) until DB-level
+  locking is added.
+- **Upgrade quota apply is retried, then reconciled.** When a pack upgrade raises a bucket's `sizeGB`,
+  the new hard cap is (re)applied through `setBucketQuota` with a few retries. If it still fails, the
+  larger size is billed/recorded and the correct cap is restored by the **startup quota reconcile**,
+  which re-applies each bucket's cap from its recorded `sizeGB` on both `localfs` (kernel quota) and
+  `s3` + `realBucket` (RGW quota). The bucket is only ever *under*-provisioned until then, never over.
+  The `s3` + `prefix` backend records the size for billing only (no per-bucket hard cap).
+- **Expiry deletion defers to live mounts.** The sweep deletes a bucket only after
+  `expiresAt + deleteGraceDays`, **and** only when no running compute/service job still mounts it:
+  a bucket that is still mounted is skipped and reclaimed by a later sweep once the job ends, so the
+  sweep never deletes backing data out from under a live container. Operators should still size the
+  grace window with job durations in mind (a job that outlives the grace window keeps the bucket
+  alive). A bucket carrying a claimed-but-uncredited payment (a create-time payment that settled but
+  could not be finalized) is **never** swept — it is kept for the owner to complete via `.../pay` or
+  for operator reconciliation.
+- **Project ids (localfs) are not reused while referenced.** Project-id allocation is monotonic within
+  a process and seeded from the DB max at start; combined with the sweep's live-mount deferral above, a
+  deleted bucket's kernel project id is never re-issued to a new bucket while anything could still
+  reference the old subtree.

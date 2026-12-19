@@ -169,7 +169,10 @@ describeOnElasticsearch('Elasticsearch bucket registry', () => {
       label: 'first',
       maxSizeBytes: null,
       projectId: null,
-      realBucketName: null
+      realBucketName: null,
+      sizeGB: null,
+      expiresAt: null,
+      paymentJson: null
     })
     expect(await registry.getBucket('missing')).to.equal(null)
   })

@@ -326,6 +326,16 @@ export async function status(
       nodeStatus.persistentStorage.accessLists = config.persistentStorage.accessLists
     nodeStatus.persistentStorage.allowBucketSharing =
       config.persistentStorage.allowBucketSharing === true
+    // Announce the pack catalogue so clients discover pricing from status (same public data as the
+    // persistentStorageListPacks command). getPricing() is the canonical check: non-null only when
+    // ≥1 pack is configured (paid mode). Guarded: status must never fail if storage is absent.
+    try {
+      const pricing = oceanNode.getPersistentStorage()?.getPricing() ?? null
+      nodeStatus.persistentStorage.paid = pricing !== null
+      if (pricing) nodeStatus.persistentStorage.pricing = pricing
+    } catch {
+      // storage not initialised (e.g. no DB): leave `paid` unset rather than failing status
+    }
   }
 
   // Detailed cluster data lives only on the per-request response, never on the shared cache.

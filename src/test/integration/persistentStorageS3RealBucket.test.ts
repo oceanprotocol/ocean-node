@@ -65,13 +65,8 @@ const RGW_ADMIN_SECRET_ACCESS_KEY =
   process.env.RGW_ADMIN_SECRET_ACCESS_KEY || S3_TEST_SECRET_ACCESS_KEY
 const RGW_BUCKET_OWNER_UID = process.env.RGW_BUCKET_OWNER_UID || '.admin'
 
-const REAL_BUCKET_PREFIX = 'on-ps-'
 // Node-defined per-bucket hard quota applied at create (must be > 0 in realBucket mode).
 const DEFAULT_QUOTA_BYTES = 1024 * 1024 * 1024 // 1 GiB
-
-function realName(bucketId: string): string {
-  return REAL_BUCKET_PREFIX + bucketId.toLowerCase()
-}
 
 function allowedRangesForEndpoint(...endpoints: string[]): string[] {
   const ranges = [
@@ -103,7 +98,9 @@ class MemoryBucketRegistry implements BucketRegistry {
     createdAt: number,
     label: string | null,
     maxSizeBytes?: number | null,
-    projectId?: number | null
+    projectId?: number | null,
+    realBucketName?: string | null,
+    sizeGB?: number | null
   ): Promise<void> {
     const existing = this.rows.get(bucketId)
     if (existing) {
@@ -118,7 +115,15 @@ class MemoryBucketRegistry implements BucketRegistry {
       createdAt,
       label,
       maxSizeBytes: maxSizeBytes ?? null,
-      projectId: projectId ?? null
+      projectId: projectId ?? null,
+      // Persist the real bucket name the backend supplies (random, not derived). createNewBucket routes
+      // through dbInsertBucketIfAbsent, which falls back to this upsert when the registry omits the
+      // conflict-safe insert (safe here: single process) — so dropping it would strand the marker and
+      // make realBucketOf() throw, leaving the real bucket uncleaned.
+      realBucketName: realBucketName ?? null,
+      sizeGB: sizeGB ?? null,
+      expiresAt: null,
+      paymentJson: null
     })
   }
 
@@ -179,6 +184,45 @@ class MemoryBucketRegistry implements BucketRegistry {
     row.maxSizeBytes = maxSizeBytes
     row.projectId = projectId
     return true
+  }
+
+  updateBucketBilling(
+    bucketId: string,
+    owner: string,
+    expiresAt: number | null,
+    paymentJson: string | null,
+    sizeGB?: number | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row || row.owner !== owner) return Promise.resolve(false)
+    row.expiresAt = expiresAt
+    row.paymentJson = paymentJson
+    if (sizeGB !== undefined) row.sizeGB = sizeGB
+    return Promise.resolve(true)
+  }
+
+  listExpiredBuckets(cutoffMs: number): Promise<BucketRow[]> {
+    return Promise.resolve(
+      [...this.rows.values()].filter(
+        (r) => r.expiresAt !== null && r.expiresAt !== undefined && r.expiresAt < cutoffMs
+      )
+    )
+  }
+
+  listUnpaidBuckets(
+    createdBeforeSeconds: number,
+    minSizeGB: number
+  ): Promise<BucketRow[]> {
+    return Promise.resolve(
+      [...this.rows.values()].filter(
+        (r) =>
+          (r.expiresAt === null || r.expiresAt === undefined) &&
+          r.sizeGB !== null &&
+          r.sizeGB !== undefined &&
+          r.sizeGB > minSizeGB &&
+          r.createdAt < createdBeforeSeconds
+      )
+    )
   }
 }
 
@@ -312,15 +356,25 @@ describe('PersistentStorageS3 realBucket integration (live Ceph RGW + Admin Ops)
     dataClient.destroy()
   })
 
+  // Resolve the real bucket name from the authoritative registry marker (names are random, not derived
+  // from the logical id), so assertions and the after() cleanup target the bucket actually created.
+  async function realBucketOf(bucketId: string): Promise<string> {
+    const row = await registry.getBucket(bucketId)
+    if (!row?.realBucketName) {
+      throw new Error(`no realBucketName marker for ${bucketId}`)
+    }
+    return row.realBucketName
+  }
+
   async function createBucket(): Promise<string> {
     const { bucketId } = await backend.createNewBucket([], owner)
-    created.add(realName(bucketId))
+    created.add(await realBucketOf(bucketId))
     return bucketId
   }
 
   it('creates a dedicated real bucket per logical bucket and registers it', async function () {
     const bucketId = await createBucket()
-    expect(await bucketExists(dataClient, realName(bucketId))).to.equal(true)
+    expect(await bucketExists(dataClient, await realBucketOf(bucketId))).to.equal(true)
     const row = await registry.getBucket(bucketId)
     expect(row).to.not.equal(null)
     expect(getAddress(row!.owner)).to.equal(owner)
@@ -330,14 +384,14 @@ describe('PersistentStorageS3 realBucket integration (live Ceph RGW + Admin Ops)
     const bucketId = await createBucket()
     // Set at create time to maxBucketSizeBytes (1 GiB). Read it back from RGW and confirm the exact
     // byte value — this is the deterministic proof that max-size is interpreted as BYTES, not KiB.
-    const quota = await adminClientOrInit().getBucketQuota(realName(bucketId))
+    const quota = await adminClientOrInit().getBucketQuota(await realBucketOf(bucketId))
     expect(quota.enabled).to.equal(true)
     expect(quota.maxSizeBytes).to.equal(DEFAULT_QUOTA_BYTES)
 
     // Change it to an arbitrary non-round byte value and confirm it round-trips exactly.
     const newBytes = 5 * 1024 * 1024 + 123
     await backend.setBucketQuota(bucketId, newBytes)
-    const quota2 = await adminClientOrInit().getBucketQuota(realName(bucketId))
+    const quota2 = await adminClientOrInit().getBucketQuota(await realBucketOf(bucketId))
     expect(quota2.maxSizeBytes).to.equal(newBytes)
   })
 
@@ -374,11 +428,13 @@ describe('PersistentStorageS3 realBucket integration (live Ceph RGW + Admin Ops)
 
   it('deleteBucket empties and removes the real bucket (and the registry row)', async function () {
     const bucketId = await createBucket()
+    // Capture the real name BEFORE deleteBucket drops the registry row (and with it the marker).
+    const realBucket = await realBucketOf(bucketId)
     await backend.uploadFile(bucketId, 'f.txt', Readable.from(Buffer.from('x')), owner)
     const ok = await backend.deleteBucket(bucketId)
     expect(ok).to.equal(true)
-    created.delete(realName(bucketId))
-    expect(await bucketExists(dataClient, realName(bucketId))).to.equal(false)
+    created.delete(realBucket)
+    expect(await bucketExists(dataClient, realBucket)).to.equal(false)
     expect(await registry.getBucket(bucketId)).to.equal(null)
   })
 

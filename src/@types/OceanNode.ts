@@ -4,7 +4,10 @@ import { C2DClusterInfo, C2DDockerConfig } from './C2D/C2D'
 import { FeeStrategy } from './Fees'
 import type { DdoSchema } from '../components/database/index.js'
 import { KeyProviderType } from './KeyManager'
-import type { PersistentStorageConfig } from './PersistentStorage.js'
+import type {
+  PersistentStorageConfig,
+  PersistentStoragePricing
+} from './PersistentStorage.js'
 import type { AccessList } from './AccessList'
 
 export const DATABASE_TYPES = ['sqlite', 'postgresql', 'elasticsearch'] as const
@@ -401,6 +404,12 @@ export interface OceanNodeStatus {
   persistentStorage?: {
     accessLists?: AccessList[]
     allowBucketSharing?: boolean
+    // True when the node charges for buckets (≥1 pack configured); false => free/permanent buckets.
+    paid?: boolean
+    // The operator's pack catalogue (packs by chain→feeToken, plus deleteGraceDays/maxValidityDays),
+    // announced only in paid mode so clients can discover pricing straight from status. Public, same
+    // data the persistentStorageListPacks command returns.
+    pricing?: PersistentStoragePricing
   }
   // Maintenance (drain) mode. `enabled` is the always-present signal clients/dashboard read.
   // The drain-visibility counts are populated for detailed status only, so an admin can tell

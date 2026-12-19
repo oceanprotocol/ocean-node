@@ -438,8 +438,56 @@ export interface PersistentStorageCreateBucketCommand extends Command {
   // to be enabled. Set at create time (like `accessLists`).
   writeAccessLists?: AccessList[]
   label?: string
-  // NOTE: the per-bucket disk quota is NOT caller-settable in this phase — the node applies a
-  // fixed quota (PERSISTENT_STORAGE_MAX_BUCKET_SIZE) to every bucket.
+  // Paid mode (packs configured): the pack to purchase at creation. REQUIRED in paid mode — a bucket
+  // cannot be created without a valid escrow payment. `packId` identifies the pack within the
+  // (chainId, feeToken) group. Ignored in free mode. The caller must first authorize the escrow
+  // amount from persistentStorageInitializePayment.
+  chainId?: number
+  feeToken?: string
+  packId?: string
+  // Resolved subsidy-provider addresses for this chain (see DBComputeJobPayment).
+  subsidyProviders?: string[]
+  // Optional client-generated idempotency key (a UUIDv4), used as the bucketId. Makes create safe to
+  // retry after a lost response: a second create with the same key returns the existing bucket's
+  // state instead of creating a new bucket and charging again. Because the client chose the id, it
+  // knows the bucketId even if the first response never arrived, and can also finish a half-paid
+  // bucket via `.../:bucketId/pay`. Omitted ⇒ the node generates a random bucketId (not retry-safe).
+  idempotencyKey?: string
+}
+
+// Returns the escrow authorization the caller must set up (and the amount) to buy a pack — for a NEW
+// bucket (omit bucketId) or to renew/upgrade an existing one (give bucketId). Read-only; charges nothing.
+export interface PersistentStorageInitializePaymentCommand extends Command {
+  consumerAddress: string
+  signature: string
+  nonce: string
+  // Omit for a create-time quote; give the existing bucket to quote a renewal/upgrade.
+  bucketId?: string
+  // The pack to quote.
+  chainId: number
+  feeToken: string
+  packId: string
+}
+
+// Renew or upgrade an existing paid bucket: escrow createLock -> claim -> extend expiresAt. The pack
+// may be the same or LARGER than the bucket's current size (downgrades are rejected).
+export interface PersistentStoragePayBucketCommand extends Command {
+  consumerAddress: string
+  signature: string
+  nonce: string
+  bucketId: string
+  // The pack to renew/upgrade with.
+  chainId: number
+  feeToken: string
+  packId: string
+  // Resolved subsidy-provider addresses for this bucket's chain (see DBComputeJobPayment).
+  subsidyProviders?: string[]
+}
+
+// Lists the storage packs this node offers (per chain + token). No payment; public read.
+export interface PersistentStorageListPacksCommand extends Command {
+  // Optional filter: only packs on this chain.
+  chainId?: number
 }
 
 export interface PersistentStorageUpdateBucketCommand extends Command {

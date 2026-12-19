@@ -175,7 +175,7 @@ describe('SQL bucket registry', () => {
   afterEach(() => db.close())
 
   it('creates a bucket and reads it back', async () => {
-    await buckets.upsertBucket('b1', OWNER, '[]', null, 100, null)
+    await buckets.upsertBucket('b1', OWNER, '[]', null, 100, null, null, null, null, 10)
     expect(await buckets.getBucket('b1')).to.deep.equal({
       bucketId: 'b1',
       owner: OWNER,
@@ -185,20 +185,40 @@ describe('SQL bucket registry', () => {
       label: null,
       maxSizeBytes: null,
       projectId: null,
-      realBucketName: null
+      realBucketName: null,
+      sizeGB: 10,
+      expiresAt: null,
+      paymentJson: null
     })
     expect(await buckets.getBucket('none')).to.equal(null)
   })
 
   it('a second create changes the access list only', async () => {
-    await buckets.upsertBucket('b1', OWNER, '[]', null, 100, 'first')
+    await buckets.upsertBucket(
+      'b1',
+      OWNER,
+      '[]',
+      null,
+      100,
+      'first',
+      null,
+      null,
+      null,
+      10
+    )
+    // Pay the bucket, then re-upsert: billing (expiresAt/paymentJson) and size must survive.
+    await buckets.updateBucketBilling('b1', OWNER, 5_000, '[{"cost":1}]')
     await buckets.upsertBucket(
       'b1',
       OTHER_OWNER,
       '[{"8996":["0x1"]}]',
       null,
       200,
-      'second'
+      'second',
+      null,
+      null,
+      null,
+      100
     )
     expect(await buckets.getBucket('b1')).to.deep.equal({
       bucketId: 'b1',
@@ -209,8 +229,25 @@ describe('SQL bucket registry', () => {
       label: 'first',
       maxSizeBytes: null,
       projectId: null,
-      realBucketName: null
+      realBucketName: null,
+      sizeGB: 10,
+      expiresAt: 5_000,
+      paymentJson: '[{"cost":1}]'
     })
+  })
+
+  it('updateBucketBilling is owner-scoped; listExpiredBuckets filters by expiry', async () => {
+    await buckets.upsertBucket('paid', OWNER, '[]', null, 100, null, null, null, null, 10)
+    await buckets.upsertBucket('free', OWNER, '[]', null, 100, null, null, null, null, 10)
+    expect(await buckets.updateBucketBilling('paid', OTHER_OWNER, 1000, '[]')).to.equal(
+      false
+    )
+    expect(await buckets.updateBucketBilling('paid', OWNER, 1000, '[]')).to.equal(true)
+    // Only 'paid' has a non-null expiresAt below the cutoff; 'free' (null) is never swept.
+    const expired = await buckets.listExpiredBuckets(2000)
+    expect(expired.map((b) => b.bucketId)).to.deep.equal(['paid'])
+    // cutoff equal to expiresAt is excluded (strict <)
+    expect((await buckets.listExpiredBuckets(1000)).length).to.equal(0)
   })
 
   it('lists the buckets of an owner, oldest first', async () => {

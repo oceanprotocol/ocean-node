@@ -62,6 +62,10 @@ export const PROTOCOL_COMMANDS = {
   PERSISTENT_STORAGE_GET_FILE_OBJECT: 'persistentStorageGetFileObject',
   PERSISTENT_STORAGE_DELETE_FILE: 'persistentStorageDeleteFile',
   PERSISTENT_STORAGE_DOWNLOAD_FILE: 'persistentStorageDownloadFile',
+  // Paid buckets: escrow-backed billing (create/extend) + an escrow-auth preview.
+  PERSISTENT_STORAGE_INITIALIZE_PAYMENT: 'persistentStorageInitializePayment',
+  PERSISTENT_STORAGE_PAY_BUCKET: 'persistentStoragePayBucket',
+  PERSISTENT_STORAGE_LIST_PACKS: 'persistentStorageListPacks',
   // deprecated; kept as in 6.0.0: queryAccessLists and queryEscrowEvents replace them
   GET_ACCESS_LIST: 'getAccessList',
   SEARCH_ACCESS_LIST: 'searchAccessList',
@@ -138,6 +142,9 @@ export const SUPPORTED_PROTOCOL_COMMANDS: string[] = [
   PROTOCOL_COMMANDS.PERSISTENT_STORAGE_GET_FILE_OBJECT,
   PROTOCOL_COMMANDS.PERSISTENT_STORAGE_DELETE_FILE,
   PROTOCOL_COMMANDS.PERSISTENT_STORAGE_DOWNLOAD_FILE,
+  PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT,
+  PROTOCOL_COMMANDS.PERSISTENT_STORAGE_PAY_BUCKET,
+  PROTOCOL_COMMANDS.PERSISTENT_STORAGE_LIST_PACKS,
   PROTOCOL_COMMANDS.GET_ACCESS_LIST,
   PROTOCOL_COMMANDS.SEARCH_ACCESS_LIST,
   PROTOCOL_COMMANDS.GET_ESCROW_EVENTS,
@@ -241,7 +248,8 @@ export const MetadataStates = {
 export enum JobType {
   NONE = 0,
   COMPUTE = 1, // C2D compute jobs
-  SERVICE = 2 // service-on-demand
+  SERVICE = 2, // service-on-demand
+  STORAGE = 3 // paid persistent-storage buckets
 }
 /* eslint-enable no-unused-vars */
 
@@ -838,6 +846,12 @@ export const ENVIRONMENT_VARIABLES: Record<any, EnvVariable> = {
   CRON_CLEANUP_C2D_STORAGE: {
     name: 'CRON_CLEANUP_C2D_STORAGE',
     value: process.env.CRON_CLEANUP_C2D_STORAGE,
+    required: false
+  },
+  // Cron expression for the expired paid-bucket deletion sweep (default every 10 min).
+  CRON_CLEANUP_EXPIRED_BUCKETS: {
+    name: 'CRON_CLEANUP_EXPIRED_BUCKETS',
+    value: process.env.CRON_CLEANUP_EXPIRED_BUCKETS,
     required: false
   },
   DOCKER_COMPUTE_ENVIRONMENTS: {

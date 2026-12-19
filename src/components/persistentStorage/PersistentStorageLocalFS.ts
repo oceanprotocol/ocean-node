@@ -15,6 +15,7 @@ import type {
 } from '../../@types/PersistentStorage.js'
 
 import {
+  BucketIdConflictError,
   CreateBucketResult,
   PersistentStorageBucketRecord,
   PersistentStorageFactory,
@@ -36,6 +37,10 @@ import {
 // per-bucket inode quota (quotaSupport) bounds the worst case, but a listing is still capped and the
 // directory is streamed (opendir) rather than loaded whole into memory (readdir).
 const MAX_LIST_ENTRIES = 10_000
+
+// Bytes per paid GB tier when deriving a bucket's kernel disk cap from its `sizeGB`. GiB (1024^3)
+// is used (rather than 10^9) so the enforced cap is never smaller than the advertised size.
+const BYTES_PER_GB = 1024 * 1024 * 1024
 
 export class PersistentStorageLocalFS extends PersistentStorageFactory {
   /* eslint-disable security/detect-non-literal-fs-filename -- localfs backend operates on filesystem paths */
@@ -91,10 +96,13 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     return path.join(this.baseFolder, 'buckets')
   }
 
-  // localfs bounds an rw whole-bucket mount with a kernel per-bucket disk quota: it can do so only
-  // when the quota runtime is available AND a positive per-bucket cap is configured.
+  // localfs bounds an rw whole-bucket mount with a kernel per-bucket disk quota: it can do so when
+  // the quota runtime is available AND the node caps buckets at all — either a node-wide flat quota
+  // or paid mode, where each sized bucket is capped at its paid sizeGB (see hasPerBucketQuota). The
+  // per-bucket admission check (bucketIsHardCappable, in validateBucketMounts) then rejects a
+  // specific unsized/legacy bucket that still has no cap.
   public canBoundRwMounts(): boolean {
-    return getQuotaRuntimeSupport()?.ok === true && this.getPerBucketQuotaBytes() > 0
+    return getQuotaRuntimeSupport()?.ok === true && this.hasPerBucketQuota()
   }
 
   private bucketPath(bucketId: string): string {
@@ -163,9 +171,13 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     accessList: AccessList[],
     owner: string,
     label?: string,
-    writeAccessList?: AccessList[]
+    writeAccessList?: AccessList[],
+    sizeGB: number | null = null,
+    providedBucketId?: string
   ): Promise<CreateBucketResult> {
-    const bucketId = randomUUID()
+    // Caller-chosen id (idempotent create) must still be a valid UUIDv4 — bucketId is a path segment.
+    if (providedBucketId !== undefined) this.validateBucket(providedBucketId)
+    const bucketId = providedBucketId ?? randomUUID()
     const createdAt = Math.floor(Date.now() / 1000)
     const finalLabel =
       label && label.trim()
@@ -177,8 +189,11 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
 
     const accessJson = JSON.stringify(accessList ?? [])
     const writeJson = JSON.stringify(writeAccessList ?? [])
-    const persist = (maxSizeBytes: number | null, projectId: number | null) =>
-      super.dbUpsertBucket(
+    // Conflict-safe reservation insert (not an ACL-overwriting upsert): if the id already exists this
+    // throws BucketIdConflictError instead of clobbering the other bucket's row. The mkdir above is the
+    // primary collision guard (it fails on an existing dir); this closes a dir-absent/row-present race.
+    const persist = async (maxSizeBytes: number | null, projectId: number | null) => {
+      const inserted = await super.dbInsertBucketIfAbsent(
         bucketId,
         owner,
         accessJson,
@@ -186,12 +201,17 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         createdAt,
         finalLabel,
         maxSizeBytes,
-        projectId
+        projectId,
+        null, // realBucketName: localfs has no per-bucket real S3 bucket
+        sizeGB
       )
+      if (!inserted) throw new BucketIdConflictError(bucketId)
+    }
 
-    // The per-bucket disk quota is NODE-DEFINED in this phase (not caller-settable): every
-    // bucket gets the node's configured quota. 0 ⇒ no quota applied.
-    const quotaBytes = this.getPerBucketQuotaBytes()
+    // The per-bucket disk cap: in paid mode it is derived from this bucket's paid `sizeGB`, so the
+    // tenant gets exactly what they paid for; otherwise the node-wide flat quota applies. The size
+    // is NOT otherwise caller-settable. 0 ⇒ no quota applied.
+    const quotaBytes = this.bucketQuotaBytes(sizeGB)
     if (quotaBytes > 0) {
       // Serialize id allocation + quota apply + the row write. allocateProjectId derives the
       // next project id from the committed rows (max(projectId)+1), so two concurrent creations
@@ -236,9 +256,11 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
             .rm(dir, { recursive: true, force: true })
             .then(() => true)
             .catch(() => false)
-          if (removed) {
+          if (removed && !(e instanceof BucketIdConflictError)) {
+            // Our reserved row — safe to drop now that the dir is gone. On an id CONFLICT the row
+            // belongs to ANOTHER bucket, so never delete it: only the dir we just created is removed.
             await this.dbDeleteBucket(bucketId).catch(() => {})
-          } else {
+          } else if (!removed) {
             // The dir (and its reserved row) survive but were never capped. QUARANTINE the bucket so
             // a later upload re-verifies (not skips) and refuses the write until the cap can be
             // applied, rather than writing to an uncapped bucket under enforcement.
@@ -248,7 +270,13 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         }
       })
     } else {
-      await persist(null, null)
+      try {
+        await persist(null, null)
+      } catch (e) {
+        // Remove the dir we just created; never delete a row we did not insert (id conflict).
+        await fsp.rm(dir, { recursive: true, force: true }).catch(() => {})
+        throw e
+      }
     }
 
     return {
@@ -256,8 +284,59 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       owner,
       accessList,
       writeAccessList: writeAccessList ?? [],
-      label: finalLabel
+      label: finalLabel,
+      sizeGB,
+      expiresAt: null
     }
+  }
+
+  /**
+   * Set (and enable) a hard per-bucket size quota, in bytes — the seam the paid-storage layer calls
+   * on a pack UPGRADE (localfs enforces the create-time size inline in createNewBucket). Re-applies
+   * the kernel project quota at the new limit: reuses the bucket's existing project id (allocating one
+   * only if it never had a cap), re-tags only when the subtree was never fully tagged, and records the
+   * new limit. No-op for a non-positive size / an unknown bucket.
+   */
+  async setBucketQuota(bucketId: string, maxSizeBytes: number): Promise<void> {
+    if (!(maxSizeBytes > 0)) return
+    const row = await this.getBucket(bucketId)
+    if (!row) return
+    const dir = this.bucketPath(bucketId)
+    const quotaBytes = maxSizeBytes
+    await this.runExclusiveQuotaAlloc(async () => {
+      let { projectId } = row
+      if (projectId === null || projectId === undefined) {
+        projectId = await this.allocateProjectId()
+        await this.dbUpdateBucketQuota(bucketId, null, null, projectId)
+      }
+      // The subtree is already recursively tagged iff an earlier apply recorded a size (maxSizeBytes),
+      // so an upgrade only needs to change the limit on the already-tagged tree (walkComplete).
+      const walkComplete = row.maxSizeBytes !== null && row.maxSizeBytes !== undefined
+      const ok = await this.applyBucketQuota(
+        bucketId,
+        dir,
+        projectId,
+        quotaBytes,
+        walkComplete
+      )
+      if (ok) {
+        await this.dbUpdateBucketQuota(bucketId, null, quotaBytes, projectId)
+      } else if (this.isQuotaEnforced()) {
+        throw new Error(
+          'Failed to re-apply the per-bucket disk quota for the upgraded size'
+        )
+      }
+    })
+  }
+
+  async deleteBucket(bucketId: string): Promise<boolean> {
+    this.validateBucket(bucketId)
+    const path = this.bucketPath(bucketId)
+    CORE_LOGGER.debug(`Deleting bucket ${bucketId} folder ${path}`)
+    // Remove backing files first, then the registry row. `force: true` makes a missing
+    // directory a no-op so the sweep is idempotent.
+    await fsp.rm(path, { recursive: true, force: true })
+    return super.dbDeleteBucket(bucketId)
   }
 
   async listFiles(
@@ -695,6 +774,13 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   // startup while keeping the per-bucket "no write without a hard cap" guarantee.
   private quotaReconcileFailed: Set<string> = new Set()
 
+  // Monotonic high-water for project-id allocation within this process (seeded lazily from the DB
+  // max, see allocateProjectId). An id is never handed back below one already issued this run, even
+  // if the bucket holding the current DB max is deleted meanwhile — so a project id is never reused
+  // while a just-deleted bucket's tree/mount could still reference it (the sweep also refuses to
+  // delete a still-mounted bucket). Re-seeded from the DB on the next process start.
+  private projectIdHighWater: number | null = null
+
   private runExclusiveQuotaAlloc<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.quotaAllocChain.then(fn, fn)
     this.quotaAllocChain = run.then(
@@ -723,12 +809,30 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         `Quota: cannot determine max project id to allocate one: ${e?.message ?? e}`
       )
     }
-    return Math.max(max, PROJECT_ID_BASE - 1) + 1
+    // max+1, but never below the highest id already issued in THIS process: deleting the row that
+    // held the DB max must not let its id be re-issued to a new bucket. Callers are serialized by
+    // runExclusiveQuotaAlloc, so the read/compute/update of the high-water is race-free.
+    const next =
+      Math.max(max, this.projectIdHighWater ?? PROJECT_ID_BASE - 1, PROJECT_ID_BASE - 1) +
+      1
+    this.projectIdHighWater = next
+    return next
   }
 
   // Apply a project-quota hard limit on a bucket dir. Returns true on success, false when
   // kernel quotas are unavailable or the apply fails (the caller decides whether that is fatal
   // — see createNewBucket under PERSISTENT_STORAGE_QUOTA_ENFORCED).
+  // The kernel disk cap (bytes) this bucket should carry. In PAID mode a bucket's own paid `sizeGB`
+  // is the enforced cap, so a tenant gets exactly the capacity they paid for; a legacy (unsized)
+  // bucket, or any bucket in free mode, falls back to the node-wide flat quota
+  // (PERSISTENT_STORAGE_MAX_BUCKET_SIZE). 0 = this bucket is not hard-capped.
+  private bucketQuotaBytes(sizeGB: number | null | undefined): number {
+    if (this.isPaidMode() && typeof sizeGB === 'number' && sizeGB > 0) {
+      return sizeGB * BYTES_PER_GB
+    }
+    return this.getPerBucketQuotaBytes()
+  }
+
   private async applyBucketQuota(
     bucketId: string,
     dir: string,
@@ -794,11 +898,13 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   // runExclusiveQuotaAlloc (the uploadFile preamble serializes dir-create + verify under the same
   // lock, and must not re-enter it — the single promise chain would deadlock on itself).
   private async ensureBucketQuotaAppliedLocked(bucketId: string): Promise<boolean> {
-    const quotaBytes = this.getPerBucketQuotaBytes()
     const support = getQuotaRuntimeSupport()
-    if (quotaBytes <= 0 || !support?.ok) return true
+    if (!support?.ok) return true
     const dir = path.resolve(this.bucketPath(bucketId))
     const row = await this.dbGetBucket(bucketId)
+    // Derive the cap from the bucket's own paid size (paid mode) or the node flat quota.
+    const quotaBytes = this.bucketQuotaBytes(row?.sizeGB)
+    if (quotaBytes <= 0) return true
     const existingId = row && typeof row.projectId === 'number' ? row.projectId : null
     const projectId = existingId ?? (await this.allocateProjectId())
     if (existingId === null) {
@@ -848,12 +954,11 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   async reconcileQuotas(): Promise<void> {
     const support = getQuotaRuntimeSupport()
     if (!support?.ok) return
-    const quotaBytes = this.getPerBucketQuotaBytes()
-    if (quotaBytes <= 0) {
-      // Quota disabled (PERSISTENT_STORAGE_MAX_BUCKET_SIZE=0). Actively clear any limit this node
-      // previously applied so "0 = no quota" holds after a restart, instead of leaving buckets
+    if (!this.hasPerBucketQuota()) {
+      // The node caps no buckets (no flat quota AND not paid mode). Actively clear any limit this
+      // node previously applied so "no quota" holds after a restart, instead of leaving buckets
       // stuck at the old cap (uploads failing at a limit the operator meant to remove). Always
-      // best-effort: enforced + 0 is already fatal at startup (index.ts), so this path only runs
+      // best-effort: enforced + no-cap is already fatal at startup (index.ts), so this only runs
       // unenforced.
       await this.clearAppliedQuotas()
       return
@@ -897,6 +1002,33 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         this.quotaReconcileFailed.add(row.bucketId)
         continue
       }
+      const rowQuota = this.bucketQuotaBytes(row.sizeGB)
+      if (rowQuota <= 0) {
+        // This bucket must not be capped (a free/legacy unsized bucket in paid mode, or the node
+        // flat quota is 0). Lift any limit this node previously applied; keep the project id so a
+        // later re-enable reuses it. Not counted as applied or failed.
+        if (typeof row.projectId === 'number') {
+          const lifted = await this.applyBucketQuota(
+            row.bucketId,
+            dir,
+            row.projectId,
+            0,
+            true
+          )
+          if (lifted) {
+            this.quotaReconcileFailed.delete(row.bucketId)
+            await this.dbUpdateBucketQuota(row.bucketId, null, null, row.projectId).catch(
+              (e) =>
+                CORE_LOGGER.error(
+                  `Quota reconcile: cannot clear recorded quota for ${row.bucketId}: ${
+                    e?.message ?? e
+                  }`
+                )
+            )
+          }
+        }
+        continue
+      }
       const projectId = row.projectId ?? ++maxProjectId
       // Reserve a freshly-allocated id (persist it) BEFORE applying, so a crash/write-failure
       // after a successful apply cannot leave the kernel associating this bucket with an id that
@@ -929,7 +1061,7 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         row.bucketId,
         dir,
         projectId,
-        quotaBytes,
+        rowQuota,
         walkComplete
       )
       if (!ok) {
@@ -946,15 +1078,15 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       // reads as quotaBytes, so a "skip the write when unchanged" optimisation here would leave the
       // DB marker null and force every later mount to repeat the full O(files) walk. Writing the
       // marker unconditionally (idempotent) is cheap and keeps the fast path available after recovery.
-      await this.dbUpdateBucketQuota(row.bucketId, null, quotaBytes, projectId).catch(
-        (e) =>
-          CORE_LOGGER.error(
-            `Quota reconcile: cannot persist quota for ${row.bucketId}: ${e?.message ?? e}`
-          )
+      await this.dbUpdateBucketQuota(row.bucketId, null, rowQuota, projectId).catch((e) =>
+        CORE_LOGGER.error(
+          `Quota reconcile: cannot persist quota for ${row.bucketId}: ${e?.message ?? e}`
+        )
       )
     }
     CORE_LOGGER.info(
-      `Persistent-storage quota reconcile: applied ${applied}/${rows.length} buckets (${quotaBytes} bytes each)` +
+      `Persistent-storage quota reconcile: applied ${applied}/${rows.length} buckets ` +
+        `(per-bucket cap)` +
         (failed > 0 ? `, ${failed} failed` : '')
     )
     // A bucket left without its hard cap is QUARANTINED, not fatal. Aborting the whole node here
