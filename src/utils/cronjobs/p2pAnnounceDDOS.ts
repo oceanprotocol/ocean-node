@@ -11,6 +11,7 @@ import {
   logProvideFailure,
   P2P_ERROR
 } from '../../components/P2P/errors.js'
+import { isDiscoverableState } from '../constants.js'
 
 /**
  * How many documents to ask for per round trip. Small enough that a page's worth of provides
@@ -32,6 +33,7 @@ export async function p2pAnnounceDDOS(node: OceanNode) {
     const ddoDb = db.ddo
 
     let advertised = 0
+    let cancelled = 0
     let seen = 0
     let failed = 0
     let cacheFailed = 0
@@ -61,11 +63,32 @@ export async function p2pAnnounceDDOS(node: OceanNode) {
         documents.map((ddo: any) =>
           provideLimit(async () => {
             try {
-              // `advertiseString` returns false when it could not provide right now and
-              // queued the DID for a later flush instead, so only a true counts as
-              // advertised.
-              if (await p2pNode.advertiseString(ddo.id)) {
-                advertised++
+              // Issue #1658: a non-discoverable asset (REVOKED / DEPRECATED / END_OF_LIFE) still
+              // lives in the ddo store as a short record, so a plain re-provide here would
+              // re-create the very provider record a live METADATA_UNADVERTISE cancelled. This
+              // startup-only walk is the only re-provide after a restart, so without this gate
+              // it would silently undo that cancel on every restart - reintroducing #1658.
+              // Cancel it instead (local, idempotent); this also reconciles a revoke that landed
+              // while the node was down, which the live advertise/cancel pairing cannot.
+              if (isDiscoverableState(ddo.indexedMetadata?.nft?.state)) {
+                // `advertiseString` returns false when it could not provide right now and
+                // queued the DID for a later flush instead, so only a true counts as
+                // advertised.
+                if (await p2pNode.advertiseString(ddo.id)) {
+                  advertised++
+                }
+              } else {
+                try {
+                  await p2pNode.cancelAdvertiseString(ddo.id)
+                  cancelled++
+                } catch (e) {
+                  // This walk runs once at startup, never on an interval, so a dropped cancel
+                  // here would leave the stale provider record with nothing to retry it. Hand it
+                  // to the P2P flush queue so the 60s tick retries the local delete (issue #1658
+                  // S2), then rethrow to the per-DDO catch below - failures stay isolated per DDO.
+                  p2pNode.queueCancelRetry(ddo.id)
+                  throw e
+                }
               }
             } catch (e) {
               // timeouts are normal in a sparse DHT: only other failures count towards the summary
@@ -106,7 +129,9 @@ export async function p2pAnnounceDDOS(node: OceanNode) {
     }
     // A real count: `advertiseString` rejects on a failed provide, so the catch above fires
     // and that hit is not counted, and it returns false when it only queued the DID.
-    const summary = `Re-announced ${advertised}/${seen} DDOs to the DHT`
+    const summary =
+      `Re-announced ${advertised}/${seen} DDOs to the DHT` +
+      (cancelled > 0 ? ` (${cancelled} non-discoverable cancelled)` : '')
     if (failed > 0 || cacheFailed > 0) {
       P2P_LOGGER.warn(
         `${summary} (${failed} provide failures, ${cacheFailed} cache failures)`

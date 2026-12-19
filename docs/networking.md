@@ -233,11 +233,14 @@ in `src/utils/conversions.ts`.
 2. `findProviders(cid)` → a set of `{ peerId, multiaddrs }`.
 3. Dial a provider and send `status` to **confirm** it still indexes that chain (the `indexer[]`
    array lists `{ chainId, network, block }`). This confirmation is required, not optional: a node
-   does **not** drop its indexing record when it stops indexing a chain, and kad-dht's reprovider
-   keeps re-announcing this node's own records from the persistent p2p-store **indefinitely**
-   (it re-provides even expired self records), so a stale "I index chain X" hit can persist until
-   the record is explicitly cancelled (`contentRouting.cancelReprovide`) or the p2p-store is
-   cleared. Treat discovery as a coarse prefilter; the `status` round-trip is the source of truth.
+   drops its indexing record only on a **best-effort** basis. An admin stop of a specific chain
+   (`stopChainIndexer`) now cancels that chain's record (`contentRouting.cancelReprovide`), but a
+   full shutdown/DB-reconnect, a chain removed from config across a restart, or a chain that
+   disappears while the node is offline do **not**, and kad-dht's reprovider keeps re-announcing
+   this node's own records from the persistent p2p-store **indefinitely** (it re-provides even
+   expired self records). So a stale "I index chain X" hit can persist until the record is
+   explicitly cancelled or the p2p-store is cleared. Treat discovery as a coarse prefilter; the
+   `status` round-trip is the source of truth.
 4. Then `query` / `getDDO` on a confirmed node to fetch indexed data.
 
 Over HTTP, step 2 maps to `GET /getProvidersForString/?input=<content>` (see

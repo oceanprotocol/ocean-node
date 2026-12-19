@@ -2,6 +2,7 @@ import { expect } from 'chai'
 import { p2pAnnounceDDOS } from '../../../utils/cronjobs/p2pAnnounceDDOS.js'
 import { scheduleCronJobs } from '../../../utils/cronjobs/scheduleCronJobs.js'
 import { OceanNode } from '../../../OceanNode.js'
+import { MetadataStates } from '../../../utils/index.js'
 
 /**
  * The startup re-advertise is the only thing that can put this node's provider records back
@@ -105,6 +106,30 @@ describe('The startup re-advertise republishes everything the node holds', () =>
     const { node, advertised } = nodeWith(db)
     await p2pAnnounceDDOS(node)
     expect(advertised.length).to.equal(0)
+  })
+
+  // This walk runs once at startup, never on a timer, so a dropped cancel for a non-discoverable
+  // DDO would leave a stale provider record with nothing to retry it. A failed cancel must be
+  // handed to the P2P flush queue (issue #1658 S2), and the walk must keep going.
+  it('queues failed cancellations of non-discoverable DDOs and keeps processing', async () => {
+    const revoked = (tag: string): any => ({
+      id: `did:op:${tag}`,
+      version: '4.7.0',
+      indexedMetadata: { nft: { state: MetadataStates.REVOKED } }
+    })
+    const { db } = storeFake([revoked('a'), revoked('b')])
+    const queued: string[] = []
+    const node = {
+      getDatabase: () => Promise.resolve({ ddo: db }),
+      getP2PNode: () => ({
+        advertiseString: () => Promise.resolve(true),
+        cancelAdvertiseString: () => Promise.reject(new Error('datastore boom')),
+        queueCancelRetry: (did: string) => queued.push(did),
+        cacheDDO: () => {}
+      })
+    } as unknown as OceanNode
+    await p2pAnnounceDDOS(node)
+    expect(queued.sort()).to.deep.equal(['did:op:a', 'did:op:b'])
   })
 })
 

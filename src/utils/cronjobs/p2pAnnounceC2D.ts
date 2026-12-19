@@ -11,6 +11,33 @@ import {
 // invalid resource configs are warned about once per process, then logged at debug
 const warnedInvalidResources = new Set<string>()
 
+// The C2D capability strings this process believes are advertised on the DHT. Each run diffs the
+// freshly computed set against this one and cancels whatever dropped out (an env/resource the
+// operator removed from the config), so a withdrawn capability stops being reprovided on the
+// DHT instead of lingering forever (issue #1658). In-memory by design: this is the live
+// reconciliation path only, it resets on restart (a cross-restart sweep was out of scope - see
+// the follow-up tracked as issue #1658 S5).
+let announcedC2D = new Set<string>()
+
+// capability string -> number of consecutive runs it has been absent while still believed
+// advertised. A capability is cancelled only after it has been absent for
+// C2D_WITHDRAWAL_CONFIRM_RUNS consecutive runs (hysteresis), so a transient *partial*
+// fetchEnvironments() result - an engine briefly returning a shorter non-empty list WITHOUT
+// throwing, e.g. an external OPERATOR_SERVICE_URL cluster hiccup - cannot retract a still-present
+// capability over a single blip (issue #1658 S4). The all-empty blip stays separately guarded
+// below.
+const missingStreakC2D = new Map<string, number>()
+const C2D_WITHDRAWAL_CONFIRM_RUNS = 2
+
+/**
+ * Test-only: clears the cross-run capability tracking so a suite's diff scenarios do not leak
+ * state into one another. Not used in production (there the state is process-lifetime).
+ */
+export function resetAnnouncedC2DForTests(): void {
+  announcedC2D = new Set<string>()
+  missingStreakC2D.clear()
+}
+
 function logInvalidResource(key: string, message: string): void {
   if (warnedInvalidResources.has(key)) {
     P2P_LOGGER.debug(message)
@@ -131,6 +158,85 @@ export async function p2pAnnounceC2D(node: OceanNode) {
     if (!p2p) {
       return
     }
+    // Cancel capabilities that were advertised last run but are gone now (a removed env or
+    // resource): the inverse of the advertise loop below. cancelAdvertiseString is a local,
+    // cheap datastore delete with no network fan-out, so it does not go through provideLimit.
+    // Done before re-advertising so a capability that merely changed buckets is not briefly
+    // dropped. The tracked set becomes the current capabilities (plus any cancel that failed,
+    // kept so the next run retries it) regardless of advertise outcome, since it records what
+    // *should* be advertised now, not what the network PUT happened to achieve.
+    //
+    // Guard against a transient fetch that returns NO environments (an engine briefly down, or a
+    // partial result that resolved to an empty list): treating that as "every capability was
+    // withdrawn" would cancel the node's entire C2D advertisement over a blip, to be re-added
+    // only on the next tick (hours later). A real "operator removed all compute" case simply
+    // waits for the next non-empty run, or a restart. We keep the previous set untouched so the
+    // next run diffs against it. A partial shrink (some envs present) is NOT specially guarded -
+    // it is indistinguishable from a real removal here.
+    if (result.length === 0) {
+      if (announcedC2D.size > 0) {
+        P2P_LOGGER.warn(
+          'p2pAnnounceC2D: fetchEnvironments returned no environments; skipping cancel/advertise this run to avoid retracting all capabilities over a transient blip'
+        )
+      }
+      return
+    }
+    // Hysteresis: advance the consecutive-absent streak for every believed-advertised capability,
+    // and cancel one only once it has been absent for C2D_WITHDRAWAL_CONFIRM_RUNS consecutive runs
+    // (issue #1658 S4). A capability present again this run resets its streak.
+    const toCancel: string[] = []
+    for (const content of announcedC2D) {
+      if (capabilities.has(content)) {
+        missingStreakC2D.delete(content)
+        continue
+      }
+      const streak = (missingStreakC2D.get(content) ?? 0) + 1
+      if (streak >= C2D_WITHDRAWAL_CONFIRM_RUNS) {
+        toCancel.push(content)
+        missingStreakC2D.delete(content)
+      } else {
+        missingStreakC2D.set(content, streak)
+      }
+    }
+    const failedToCancel: string[] = []
+    if (toCancel.length > 0) {
+      await Promise.all(
+        toCancel.map(async (content) => {
+          try {
+            await p2p.cancelAdvertiseString(content)
+          } catch (err) {
+            // A failed cancel means the DHT record is still (being) reprovided, so keep this
+            // string in the tracked set and retry the cancel next run. Dropping it would leak
+            // the record forever - the exact issue #1658 behaviour the cancel exists to stop.
+            failedToCancel.push(content)
+            P2P_LOGGER.warn(
+              `p2pAnnounceC2D: failed to cancel withdrawn capability ${content}: ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            )
+          }
+        })
+      )
+      P2P_LOGGER.debug(
+        `p2pAnnounceC2D: cancelled ${toCancel.length - failedToCancel.length}/${
+          toCancel.length
+        } withdrawn c2d capability strings`
+      )
+    }
+    // Push failed cancels to the confirm threshold so the next run re-cancels them immediately
+    // (they are still on the DHT) instead of waiting out the hysteresis window again.
+    for (const content of failedToCancel) {
+      missingStreakC2D.set(content, C2D_WITHDRAWAL_CONFIRM_RUNS)
+    }
+    // Believed-advertised after this run = current capabilities + those still inside the confirm
+    // window (streak set, not yet cancelled) + failed cancels (retry next run). A fresh set, never
+    // `capabilities` itself, so the retained entries are not also fed to the advertise loop below
+    // (they must be cancelled, not re-advertised).
+    announcedC2D = new Set<string>([
+      ...capabilities,
+      ...missingStreakC2D.keys(),
+      ...failedToCancel
+    ])
     // bounded concurrency and a real await. The bare `p2p.advertiseString(...)` in a
     // `for` loop launched one un-awaited provide per capability CID, all at once.
     let advertised = 0

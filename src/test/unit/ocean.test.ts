@@ -78,7 +78,12 @@ describe('Status command tests', () => {
   after(async () => {
     // Restore original local setup / env variables after test
     await tearDownEnvironment(envOverrides)
-    await oceanIndexer.stopAllChainIndexers()
+    // Full stop() (not just stopAllChainIndexers()): the OceanIndexer constructor auto-registers
+    // relay handlers on the shared module-level INDEXER_CRAWLING_EVENT_EMITTER via
+    // setupEventListeners(), and only stop() tears those down (teardownEventListeners()).
+    // stopAllChainIndexers() alone would leak this suite's MetadataState handler onto the shared
+    // emitter, double-firing METADATA_UNADVERTISE for any later suite that asserts on it.
+    await oceanIndexer.stop()
   })
 
   it('Ocean Node instance', () => {

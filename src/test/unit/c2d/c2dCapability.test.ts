@@ -5,7 +5,10 @@ import {
   c2dCapabilityContent
 } from '../../../components/P2P/c2dCapability.js'
 import { translateC2DStringToBucket } from '../../../components/httpRoutes/dids.js'
-import { p2pAnnounceC2D } from '../../../utils/cronjobs/p2pAnnounceC2D.js'
+import {
+  p2pAnnounceC2D,
+  resetAnnouncedC2DForTests
+} from '../../../utils/cronjobs/p2pAnnounceC2D.js'
 
 /**
  * Golden vectors for the compute-capability content string and its bucketing rule.
@@ -211,7 +214,13 @@ describe('POST /getProvidersForStrings exact-to-bucket translation', () => {
  * reports it with an integer max. This is the design goal the frozen format exists to satisfy.
  */
 describe('p2pAnnounceC2D: unknown resource type end to end (fpga acceptance test)', () => {
-  afterEach(() => sinon.restore())
+  // The cron now diffs against a module-level "previously announced" set and cancels withdrawn
+  // capabilities; reset it so these advertise-only assertions do not see cross-test cancels.
+  beforeEach(() => resetAnnouncedC2DForTests())
+  afterEach(() => {
+    resetAnnouncedC2DForTests()
+    sinon.restore()
+  })
 
   function buildFakeNode(environments: any[]) {
     const advertised: string[] = []
@@ -219,13 +228,16 @@ describe('p2pAnnounceC2D: unknown resource type end to end (fpga acceptance test
       advertised.push(content)
       return Promise.resolve(true)
     })
+    // cancelAdvertiseString must exist on the fake even in advertise-only tests: the cron calls
+    // it for any capability that dropped out between runs (issue #1658).
+    const cancelAdvertiseString = sinon.stub().resolves()
     const node: any = {
       getC2DEngines: () => ({
         fetchEnvironments: sinon.stub().resolves(environments)
       }),
-      getP2PNode: () => ({ advertiseString })
+      getP2PNode: () => ({ advertiseString, cancelAdvertiseString })
     }
-    return { node, advertised, advertiseString }
+    return { node, advertised, advertiseString, cancelAdvertiseString }
   }
 
   it('announces bucketed strings for an fpga resource nothing in this codebase special-cases', async () => {
