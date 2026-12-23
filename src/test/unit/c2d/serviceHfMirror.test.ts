@@ -50,7 +50,9 @@ function readTar(tar: Buffer): Promise<TarEntry[]> {
   return new Promise((resolve, reject) => {
     extract.on('entry', (header, stream, next) => {
       const chunks: Buffer[] = []
-      stream.on('data', (c: Buffer) => chunks.push(c))
+      stream.on('data', (c) => {
+        chunks.push(c as Buffer)
+      })
       stream.on('end', () => {
         entries.push({
           name: header.name,

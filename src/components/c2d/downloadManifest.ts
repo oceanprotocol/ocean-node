@@ -56,7 +56,7 @@ async function readContainerFile(
       }
       const chunks: Buffer[] = []
       for await (const chunk of entry) {
-        chunks.push(chunk)
+        chunks.push(chunk as Buffer)
       }
       return Buffer.concat(chunks).toString('utf8')
     }
