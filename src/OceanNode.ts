@@ -295,6 +295,24 @@ export class OceanNode {
   }
 
   /**
+   * Rebuild the persistent-storage backend from the CURRENT (already reloaded) config and eagerly
+   * validate it before it goes live. The running backend captures its options (S3 endpoint +
+   * credentials) at construction and caches its client, so a pushConfig that changes those would
+   * otherwise keep using the OLD credentials until a full restart. init() validates the new backend
+   * (S3: HeadBucket); the previous backend is only replaced AFTER that succeeds, so a configuration
+   * that cannot authenticate leaves the working backend in place and the caller can reject it.
+   */
+  public async reloadPersistentStorage(): Promise<void> {
+    if (!this.config?.persistentStorage?.enabled) {
+      this.persistentStorage = null
+      return
+    }
+    const next = createPersistentStorage(this, this.db?.buckets)
+    await next.init()
+    this.persistentStorage = next
+  }
+
+  /**
    * Get a Blockchain instance for the given chainId.
    * Delegates to BlockchainRegistry.
    */

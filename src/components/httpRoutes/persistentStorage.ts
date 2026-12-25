@@ -19,8 +19,26 @@ import {
   PersistentStorageUpdateBucketHandler,
   PersistentStorageUploadFileHandler
 } from '../core/handler/persistentStorage.js'
+import {
+  PersistentStorageInitializePaymentHandler,
+  PersistentStoragePayBucketHandler,
+  PersistentStorageListPacksHandler
+} from '../core/handler/persistentStoragePayment.js'
 
 export const persistentStorageRoutes = express.Router()
+
+/**
+ * Drain any unread bytes of a request body. After a failed streaming upload the body may be left
+ * paused (the backend deliberately does not tear down the HTTP source so the route can send its
+ * mapped error first). An un-drained paused request blocks the next keepalive request on the same
+ * socket, so resume it once the response has been sent. No-op when the body is already consumed.
+ */
+function drainRequest(req: express.Request): void {
+  if (!req.readableEnded) {
+    req.unpipe()
+    req.resume()
+  }
+}
 
 // Create bucket
 persistentStorageRoutes.post(
@@ -49,6 +67,118 @@ persistentStorageRoutes.post(
   }
 )
 
+// List the storage packs this node offers (public read; no auth). Optional ?chainId= filter.
+persistentStorageRoutes.get(
+  `${SERVICES_API_BASE_PATH}/persistentStorage/packs`,
+  async (req, res) => {
+    try {
+      let chainId: number | undefined
+      if (req.query.chainId !== undefined) {
+        chainId = Number(req.query.chainId)
+        if (!Number.isFinite(chainId)) {
+          res.status(400).send('Invalid query parameter: "chainId" must be a number')
+          return
+        }
+      }
+      const response = await new PersistentStorageListPacksHandler(req.oceanNode).handle({
+        command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_LIST_PACKS,
+        chainId,
+        caller: req.caller
+      } as any)
+      if (!response.stream) {
+        res.status(response.status.httpStatus).send(response.status.error)
+        return
+      }
+      const payload = await streamToObject(response.stream as Readable)
+      res.status(200).json(payload)
+    } catch (error) {
+      HTTP_LOGGER.error(`PersistentStorage list packs error: ${error}`)
+      res.status(500).send('Internal Server Error')
+    }
+  }
+)
+
+// Preview a pack payment for a NEW bucket (no bucketId): escrow authorization + amount (read-only).
+persistentStorageRoutes.post(
+  `${SERVICES_API_BASE_PATH}/persistentStorage/payment/initialize`,
+  express.json(),
+  async (req, res) => {
+    try {
+      const response = await new PersistentStorageInitializePaymentHandler(
+        req.oceanNode
+      ).handle({
+        ...req.body,
+        command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT,
+        authorization: req.headers?.authorization,
+        caller: req.caller
+      })
+      if (!response.stream) {
+        res.status(response.status.httpStatus).send(response.status.error)
+        return
+      }
+      const payload = await streamToObject(response.stream as Readable)
+      res.status(200).json(payload)
+    } catch (error) {
+      HTTP_LOGGER.error(`PersistentStorage initialize payment (create) error: ${error}`)
+      res.status(500).send('Internal Server Error')
+    }
+  }
+)
+
+// Initialize a RENEWAL payment for an existing bucket: escrow authorization + amount (read-only).
+persistentStorageRoutes.post(
+  `${SERVICES_API_BASE_PATH}/persistentStorage/buckets/:bucketId/payment/initialize`,
+  express.json(),
+  async (req, res) => {
+    try {
+      const response = await new PersistentStorageInitializePaymentHandler(
+        req.oceanNode
+      ).handle({
+        ...req.body,
+        command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT,
+        bucketId: req.params.bucketId,
+        authorization: req.headers?.authorization,
+        caller: req.caller
+      })
+      if (!response.stream) {
+        res.status(response.status.httpStatus).send(response.status.error)
+        return
+      }
+      const payload = await streamToObject(response.stream as Readable)
+      res.status(200).json(payload)
+    } catch (error) {
+      HTTP_LOGGER.error(`PersistentStorage initialize payment error: ${error}`)
+      res.status(500).send('Internal Server Error')
+    }
+  }
+)
+
+// Renew or upgrade an existing paid bucket (the first payment happens at create time).
+persistentStorageRoutes.post(
+  `${SERVICES_API_BASE_PATH}/persistentStorage/buckets/:bucketId/pay`,
+  express.json(),
+  async (req, res) => {
+    try {
+      const response = await new PersistentStoragePayBucketHandler(req.oceanNode).handle({
+        ...req.body,
+        command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_PAY_BUCKET,
+        bucketId: req.params.bucketId,
+        authorization: req.headers?.authorization,
+        caller: req.caller
+      })
+      if (!response.stream) {
+        res.status(response.status.httpStatus).send(response.status.error)
+        return
+      }
+      const payload = await streamToObject(response.stream as Readable)
+      res.status(200).json(payload)
+    } catch (error) {
+      HTTP_LOGGER.error(`PersistentStorage pay bucket error: ${error}`)
+      res.status(500).send('Internal Server Error')
+    }
+  }
+)
+
 // Update bucket (rename / set label)
 persistentStorageRoutes.patch(
   `${SERVICES_API_BASE_PATH}/persistentStorage/buckets/:bucketId`,
@@ -64,6 +194,8 @@ persistentStorageRoutes.patch(
         nonce: req.query.nonce as string,
         bucketId: req.params.bucketId,
         label: req.body?.label,
+        accessLists: req.body?.accessLists,
+        writeAccessLists: req.body?.writeAccessLists,
         authorization: req.headers?.authorization,
         caller: req.caller
       } as any)
@@ -255,6 +387,11 @@ persistentStorageRoutes.post(
       )
       if (!response.stream) {
         res.status(response.status.httpStatus).send(response.status.error)
+        // The upload failed, possibly before the request body was fully read (the backend leaves the
+        // HTTP source open deterministically for the route to reclaim — see PersistentStorageS3.
+        // uploadFile). Drain any unread bytes so the paused request cannot block the next keepalive
+        // request on this socket.
+        drainRequest(req)
         return
       }
       const payload = await streamToObject(response.stream as Readable)
@@ -262,6 +399,7 @@ persistentStorageRoutes.post(
     } catch (error) {
       HTTP_LOGGER.error(`PersistentStorage upload error: ${error}`)
       res.status(500).send('Internal Server Error')
+      drainRequest(req)
     }
   }
 )

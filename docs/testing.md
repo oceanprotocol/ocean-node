@@ -80,6 +80,51 @@ If you started barge without c2d components you can run a lighter version of int
 npm run test:integration:light
 ```
 
+### Per-bucket disk-quota tests (real ext4 / XFS)
+
+`src/test/integration/persistentStorageQuotaFs.test.ts` exercises the kernel-enforced per-bucket
+quota layer (block cap, inode cap, populated-bucket tagging, the XFS symlink-swap fail-closed, and
+the startup enforcement probe) against a **real** project-quota filesystem. It needs `CAP_SYS_ADMIN`
+(run as root) and a mount point that actually enforces project quotas, so it is **skipped** unless
+you point it at one — an ordinary `npm test` never runs it.
+
+A normal folder has no project quotas, so create two disposable loopback filesystems (one ext4, one
+XFS) mounted with `prjquota` and point the suite at them via `OCEAN_TEST_EXT4_MOUNT` /
+`OCEAN_TEST_XFS_MOUNT`. This needs `sudo` and the `xfsprogs`, `quota` and `e2fsprogs` packages on the
+host. (This is exactly what the `test_integration_quota` CI job does.)
+
+```bash
+# one-time setup: two loopback project-quota filesystems
+sudo mkdir -p /mnt/ocean-ext4 /mnt/ocean-xfs
+for fs in ext4 xfs; do
+  dd if=/dev/zero of=/tmp/$fs.img bs=1M count=512 status=none
+  [ "$fs" = ext4 ] && mkfs.ext4 -q -O project,quota /tmp/$fs.img || mkfs.xfs -q /tmp/$fs.img
+  loop=$(sudo losetup --show -f /tmp/$fs.img)
+  sudo mount -o prjquota "$loop" "/mnt/ocean-$fs" && sudo chmod 777 "/mnt/ocean-$fs"
+done
+
+# build + run the suite as root (applying a project quota needs CAP_SYS_ADMIN)
+npm run build-tests
+sudo env "PATH=$PATH" "HOME=$HOME" \
+  OCEAN_TEST_EXT4_MOUNT=/mnt/ocean-ext4 \
+  OCEAN_TEST_XFS_MOUNT=/mnt/ocean-xfs \
+  ./node_modules/.bin/mocha --node-env=test --config .mocharc.json \
+  ./dist/test/integration/persistentStorageQuotaFs.test.js
+
+# teardown (detach only our own loop devices)
+for fs in ext4 xfs; do
+  loop=$(findmnt -no SOURCE "/mnt/ocean-$fs" 2>/dev/null || true)
+  sudo umount "/mnt/ocean-$fs" 2>/dev/null || true
+  [ -n "$loop" ] && sudo losetup -d "$loop" 2>/dev/null || true
+done
+rm -f /tmp/ext4.img /tmp/xfs.img
+```
+
+Each `OCEAN_TEST_*_MOUNT` is optional and tested independently; whichever you omit (or whichever
+does not enforce — e.g. ext4 project quotas are only *accounted*, not enforced, on some kernels such
+as WSL2) is skipped. The node's startup probe is what decides enforcement, so a non-enforcing mount
+is skipped rather than reported as a failure.
+
 ## Unit and integration .environments
 
 Whenever possible, we should avoid overriding .env variables, as it might affect local configuration and other tests

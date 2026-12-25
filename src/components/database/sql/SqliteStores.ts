@@ -58,6 +58,26 @@ export async function upgradeLegacyTables(clients: SqliteClients): Promise<void>
   await addColumnIfMissing(metrics, 'node_metrics_samples', 'instanceId', 'TEXT')
   await addColumnIfMissing(metrics, 'node_metrics_hourly', 'instanceId', 'TEXT')
   await addColumnIfMissing(clients.buckets, 'persistent_storage_buckets', 'label', 'TEXT')
+  // Paid-bucket columns (added in the paid-buckets feature). Legacy rows get NULLs, i.e.
+  // free/unpriced buckets with no expiry — exactly the pre-feature behaviour.
+  await addColumnIfMissing(
+    clients.buckets,
+    'persistent_storage_buckets',
+    'sizeGB',
+    'BIGINT'
+  )
+  await addColumnIfMissing(
+    clients.buckets,
+    'persistent_storage_buckets',
+    'expiresAt',
+    'BIGINT'
+  )
+  await addColumnIfMissing(
+    clients.buckets,
+    'persistent_storage_buckets',
+    'paymentJson',
+    'TEXT'
+  )
   await addColumnIfMissing(clients.authToken, 'authTokens', 'chainId', 'TEXT')
   await hashPlainTokens(clients.authToken)
   await addColumnIfMissing(clients.c2d, 'service_jobs', 'outputArchiveCount', 'BIGINT')

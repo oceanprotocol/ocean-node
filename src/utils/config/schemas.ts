@@ -11,6 +11,7 @@ import { parseMemoryTotalToBytes } from '../../components/c2d/gpu/types.js'
 import { parsePassContainerEnvs } from '../../components/c2d/containerEnvs.js'
 import { booleanFromString, jsonFromString } from './transforms.js'
 import { parseAllowedRange } from '../safeUrl.js'
+import { isValidRealBucketPrefix } from '../../components/persistentStorage/realBucketNaming.js'
 import {
   DEFAULT_BOOTSTRAP_ADDRESSES,
   DEFAULT_RATE_LIMIT_PER_MINUTE,
@@ -29,6 +30,13 @@ import {
   normalizeP2pBudget
 } from '../../components/P2P/timeouts.js'
 import { MAX_SUBSIDY_PROVIDERS_PER_LOCK } from '../../components/core/utils/subsidyProviders.js'
+
+// Smallest positive per-bucket disk quota the node will accept (bytes). A positive but tiny limit
+// is dangerous: on XFS a block hard limit below the 512-byte basic block unit rounds down to 0,
+// which XFS treats as UNLIMITED — an operator who typed a small number would silently get no cap at
+// all. 1 MiB is comfortably above that granularity on both XFS and ext4 and is a sane floor for a
+// real bucket. 0 stays valid (quota deliberately disabled).
+export const PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES = 1024 * 1024
 
 function isValidUrl(urlString: string): boolean {
   try {
@@ -285,10 +293,162 @@ export const PersistentStorageConfigSchema = z
       .default([]),
     // Unless true, bucket accessLists are ignored and only the bucket owner can use it.
     allowBucketSharing: booleanFromString.optional().default(false),
+    // When true, the node refuses to start unless kernel project quotas are available on the
+    // localfs folder. Default false (warn + fall back to soft du accounting).
+    quotaEnforced: booleanFromString.optional().default(false),
+    // Node-defined per-bucket disk quota (bytes) applied to every bucket. 0 = no quota.
+    maxBucketSizeBytes: z.coerce.number().int().nonnegative().optional().default(0),
+    // Max buckets per owner; 0 = unlimited (default). Bounds row/inode growth from repeated creates.
+    maxBucketsPerOwner: z.coerce.number().int().nonnegative().optional().default(0),
+    // Optional paid-bucket billing as operator-defined PACKS, configured like compute env `fees`:
+    // keyed by chainId -> list of per-token groups -> list of packs. Absent / no packs => free mode.
+    pricing: z
+      .object({
+        // { [chainId]: [ { feeToken, packs: [ { id, sizeGB, durationDays, price } ] } ] }
+        packs: z.record(
+          z.string(),
+          z.array(
+            z.object({
+              feeToken: z.string().min(1),
+              packs: z
+                .array(
+                  z.object({
+                    id: z.string().min(1),
+                    // Whole GB (the sizeGB column is an integer: BIGINT / ES long).
+                    sizeGB: z.coerce.number().int().positive(),
+                    durationDays: z.coerce.number().int().positive(),
+                    // Price may be fractional (e.g. 0.5 token); charged whole per purchase.
+                    // 0 = FREE pack (no escrow payment; may be gated by `accessList`).
+                    price: z.coerce.number().nonnegative(),
+                    // Optional access gate: array of { [chainId]: [accessListContractAddress, ...] }.
+                    // When present (non-empty), only on-chain members of one of these access lists may
+                    // buy/renew this pack. Omitted/empty => public pack.
+                    accessList: z
+                      .array(z.record(z.string(), z.array(z.string())))
+                      .optional()
+                  })
+                )
+                .min(1, 'each pricing.packs group must list at least one pack')
+            })
+          )
+        ),
+        deleteGraceDays: z.coerce.number().int().nonnegative().optional().default(7),
+        maxValidityDays: z.coerce.number().int().positive().optional().default(365)
+      })
+      .optional(),
     options: z.any().optional()
   })
   .superRefine((data, ctx) => {
     if (!data.enabled) return
+
+    // Reject a positive-but-tiny per-bucket quota: on XFS a block hard limit below 512 bytes
+    // becomes "unlimited", so an operator who meant to cap buckets would silently get no cap.
+    if (
+      typeof data.maxBucketSizeBytes === 'number' &&
+      data.maxBucketSizeBytes > 0 &&
+      data.maxBucketSizeBytes < PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          `persistentStorage.maxBucketSizeBytes must be 0 (no quota) or at least ` +
+          `${PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES} bytes (1 MiB); a smaller positive value ` +
+          `can round down to an unlimited quota on XFS`,
+        path: ['maxBucketSizeBytes']
+      })
+    }
+
+    // Validate packs: numeric chain keys, one group per token per chain (resolvePack takes the FIRST
+    // matching token group, so a second group for the same token — even case-variant — would hide its
+    // packs), unique ids within each group, and no pack whose single duration exceeds the max validity
+    // window (it could then never be purchased).
+    if (data.pricing && data.pricing.packs) {
+      const maxValidityDays = data.pricing.maxValidityDays ?? 365
+      const isAddr = (a: unknown): boolean =>
+        typeof a === 'string' && /^0x[0-9a-fA-F]{40}$/.test(a)
+      // Track whether any PUBLIC (ungated) free pack (price 0) is offered — combined with an
+      // unlimited per-owner cap it is a free-bucket flood DoS (checked after the loop).
+      let hasPublicFreePack = false
+      for (const [chainId, groups] of Object.entries(data.pricing.packs)) {
+        if (!/^\d+$/.test(chainId)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `persistentStorage.pricing.packs: chain key "${chainId}" must be a numeric chain id`,
+            path: ['pricing', 'packs', chainId]
+          })
+        }
+        const seenTokens = new Set<string>()
+        for (const group of groups as any[]) {
+          const tokenKey = String(group.feeToken ?? '').toLowerCase()
+          if (seenTokens.has(tokenKey)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `persistentStorage.pricing.packs: duplicate feeToken group "${group.feeToken}" on chain ${chainId} (merge them — later groups are unreachable)`,
+              path: ['pricing', 'packs', chainId]
+            })
+          }
+          seenTokens.add(tokenKey)
+          const seen = new Set<string>()
+          for (const pack of group.packs as any[]) {
+            if (seen.has(pack.id)) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: `persistentStorage.pricing.packs: duplicate pack id "${pack.id}" for token ${group.feeToken} on chain ${chainId}`,
+                path: ['pricing', 'packs', chainId]
+              })
+            }
+            seen.add(pack.id)
+            if (pack.durationDays > maxValidityDays) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: `persistentStorage.pricing: pack "${pack.id}" duration (${pack.durationDays}d) exceeds maxValidityDays (${maxValidityDays}d) — it could never be purchased`,
+                path: ['pricing', 'packs', chainId]
+              })
+            }
+            // Validate an optional access gate: if `accessList` is present, it must actually gate —
+            // at least one entry carrying at least one valid contract address. A non-empty list with
+            // no usable address (`[{}]`, `[{ "8996": [] }]`, a bad address) would make the pack
+            // silently unbuyable by EVERYONE (fail-closed deny-all) with no startup signal, so reject
+            // it at config time instead.
+            const lists = pack.accessList
+            const gated = Array.isArray(lists) && lists.length > 0
+            if (gated) {
+              const anyAddress = (lists as any[]).some(
+                (m) =>
+                  m &&
+                  typeof m === 'object' &&
+                  Object.values(m).some(
+                    (addrs) => Array.isArray(addrs) && (addrs as any[]).some(isAddr)
+                  )
+              )
+              if (!anyAddress) {
+                ctx.addIssue({
+                  code: z.ZodIssueCode.custom,
+                  message: `persistentStorage.pricing: pack "${pack.id}" has an accessList with no valid contract address — it would be unbuyable by everyone. Add an access-list contract address, or remove accessList to make the pack public.`,
+                  path: ['pricing', 'packs', chainId]
+                })
+              }
+            }
+            // A public (ungated) free pack has no barrier to creation at all.
+            if (pack.price === 0 && !gated) hasPublicFreePack = true
+          }
+        }
+      }
+      // DoS guard: a public free pack with an unlimited per-owner cap lets one address create
+      // unbounded free buckets (each reserving its full sizeGB quota) — the escrow charge that
+      // otherwise bounds creation is absent at price 0. Require a finite cap in that pairing. (A
+      // GATED free pack is bounded to its on-chain access-list members, so it is exempt.)
+      if (hasPublicFreePack && (data.maxBucketsPerOwner ?? 0) === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'persistentStorage: a public (ungated) free pack (price 0) requires a non-zero ' +
+            'maxBucketsPerOwner, otherwise one address can create unlimited free buckets. Set ' +
+            'maxBucketsPerOwner > 0, or gate the free pack with an accessList.',
+          path: ['maxBucketsPerOwner']
+        })
+      }
+    }
 
     if (data.type === 'localfs') {
       if (!data.options || typeof data.options !== 'object') {
@@ -320,7 +480,7 @@ export const PersistentStorageConfigSchema = z
         })
         return
       }
-      const required = ['endpoint', 'objectKey', 'accessKeyId', 'secretAccessKey']
+      const required = ['endpoint', 'bucket', 'accessKeyId', 'secretAccessKey']
       for (const key of required) {
         if (
           typeof (data.options as any)[key] !== 'string' ||
@@ -330,6 +490,99 @@ export const PersistentStorageConfigSchema = z
             code: z.ZodIssueCode.custom,
             message: `persistentStorage.options.${key} is required for s3`,
             path: ['options', key]
+          })
+        }
+      }
+      // objectKey is an optional key prefix; when present it must be a string.
+      const { objectKey } = data.options as any
+      if (objectKey !== undefined && typeof objectKey !== 'string') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'persistentStorage.options.objectKey must be a string when provided',
+          path: ['options', 'objectKey']
+        })
+      }
+      // volumePlugin is the optional Docker volume plugin name (Phase 3 mounting); a string.
+      const { volumePlugin } = data.options as any
+      if (volumePlugin !== undefined && typeof volumePlugin !== 'string') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'persistentStorage.options.volumePlugin must be a string when provided',
+          path: ['options', 'volumePlugin']
+        })
+      }
+      // vfsCacheMaxSize is the optional fallback cap for the compute-mount VFS cache; a string.
+      const { vfsCacheMaxSize } = data.options as any
+      if (vfsCacheMaxSize !== undefined && typeof vfsCacheMaxSize !== 'string') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'persistentStorage.options.vfsCacheMaxSize must be a string when provided',
+          path: ['options', 'vfsCacheMaxSize']
+        })
+      }
+      // Optional string fields for the S3 backend layout / RGW Admin Ops.
+      for (const key of [
+        'adminEndpoint',
+        'adminPath',
+        'adminAccessKeyId',
+        'adminSecretAccessKey',
+        'bucketOwnerUid',
+        'realBucketPrefix'
+      ]) {
+        const v = (data.options as any)[key]
+        if (v !== undefined && typeof v !== 'string') {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `persistentStorage.options.${key} must be a string when provided`,
+            path: ['options', key]
+          })
+        }
+      }
+      // mode selects the backend layout; only two values are valid.
+      const { mode } = data.options as any
+      if (mode !== undefined && mode !== 'prefix' && mode !== 'realBucket') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "persistentStorage.options.mode must be 'prefix' or 'realBucket'",
+          path: ['options', 'mode']
+        })
+      }
+      // realBucket mode (Ceph RGW) hard-caps each bucket via the Admin Ops API, which needs admin
+      // credentials and the owning uid. Fail fast at startup if any is missing.
+      if (mode === 'realBucket') {
+        for (const key of [
+          'adminAccessKeyId',
+          'adminSecretAccessKey',
+          'bucketOwnerUid'
+        ]) {
+          const v = (data.options as any)[key]
+          if (typeof v !== 'string' || !v) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `persistentStorage.options.${key} is required when mode is 'realBucket'`,
+              path: ['options', key]
+            })
+          }
+        }
+        // realBucket mode's whole purpose is a hard per-bucket cap, so a positive maxBucketSizeBytes is
+        // required — but that check is deferred to builder.ts, AFTER the PERSISTENT_STORAGE_MAX_BUCKET_SIZE
+        // env override is applied: this refinement runs on the parsed JSON only, where an env-supplied
+        // quota is not yet visible and would be wrongly seen as the default 0. The backend constructor
+        // also enforces it (defence in depth, post-override).
+        // realBucketPrefix is concatenated with a 36-char UUID to form the real bucket name, so it must
+        // yield a DNS-compliant name. Validate with the SAME rule the backend constructor enforces.
+        const { realBucketPrefix } = data.options as any
+        if (
+          realBucketPrefix !== undefined &&
+          !isValidRealBucketPrefix(realBucketPrefix)
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message:
+              "persistentStorage.options.realBucketPrefix must be a lowercase DNS-safe prefix (only [a-z0-9.-], starting alphanumeric, no '..', short enough to leave room for the 36-char bucket id)",
+            path: ['options', 'realBucketPrefix']
           })
         }
       }
@@ -521,7 +774,10 @@ export const EnvironmentResourceRefSchema = z
 const ComputeEnvFeaturesSchema = z
   .object({
     computeJobs: z.boolean().optional().default(true),
-    services: z.boolean().optional().default(true)
+    services: z.boolean().optional().default(true),
+    // Per-service persistent cache volume (SERVICE_CACHE_PATH). Enabled unless explicitly
+    // set to false; left undefined, the runtime treats it as enabled.
+    serviceCache: z.boolean().optional()
   })
   .strict() // reject unknown feature keys (catches typos like "computejobs")
 

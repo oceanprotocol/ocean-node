@@ -4,6 +4,7 @@ import type {
   ComputeResourceRequestWithPrice,
   ContainerMetricsSnapshot
 } from './C2D.js'
+import type { BucketMount } from '../PersistentStorage.js'
 /**
  * One allowed way to spread the recommended VRAM over identical GPUs of ONE type on ONE host.
  * `gpuCount` is exactly what gets booked and used (TP width, TEP width, or one-model-per-card placement).
@@ -147,6 +148,14 @@ export const MAX_SERVICE_PORTS = 64
 // the handler does not actually enforce. `[30000, 32767]` is the IANA ephemeral/dynamic range
 // and is clear of the ports the node itself binds (HTTP 8000, P2P 9000-9005, DB 5432/9200).
 export const DEFAULT_SERVICE_HOST_PORT_RANGE: [number, number] = [30000, 32767]
+
+// Container path of the per-service persistent cache. Backed by a Docker named volume
+// (ocean-svc-cache-<serviceId>) that survives container recreation across restarts, so a
+// service (e.g. a model server) does not re-download its weights every restart. Counted
+// against the rented `disk` resource (it is an RW volume, already sized by the disk-quota
+// code) and deleted only when the reservation expires. Mounted RW. Operators can disable
+// it per environment via the `serviceCache` feature flag.
+export const SERVICE_CACHE_PATH = '/tmp/cache_bucket'
 
 export interface ServiceOnDemandConfig {
   enabled: boolean
@@ -341,6 +350,10 @@ export interface ServiceJob {
   // compute equivalent is readable by anyone holding the jobId, whereas this is owner-only.
   metadata?: DBComputeJobMetadata
   outputBucketId?: string // persistent-storage bucket bind-mounted at /data/outputs
+  // User-declared whole-bucket mounts (RO or RW) at /data/persistentStorage/<bucketId>/.
+  // Set once at SERVICE_START and IMMUTABLE thereafter: SERVICE_RESTART has no buckets field and
+  // carries this set over to the new container unchanged (no add/remove/mode change).
+  buckets?: BucketMount[]
   // Archives of /data/outputs, only for services without an outputBucketId.
   outputArchives?: ServiceOutputArchive[]
   // Kept for services with an outputBucketId too: the bucket holds only /data/outputs. Only the
@@ -350,6 +363,12 @@ export interface ServiceJob {
   // /data/outputs has been carried over into the new one (orphan recovery archives and
   // removes it if the node dies before that). Never returned to clients.
   previousContainerId?: string
+  // True when the service's writable areas are hard-capped by filesystem quota (container root
+  // via HostConfig.StorageOpt AND the /tmp/cache_bucket volume via DriverOpts size), so the
+  // du/df disk monitor is turned OFF for it. Set only after the container + capped cache volume
+  // were created and the caps actually took (not stripped by a fallback). Persisted so the
+  // monitor re-reads it after a restart/reboot. Absent/false ⇒ the sampling monitor enforces.
+  diskHardCapped?: boolean
   resources: ComputeResourceRequestWithPrice[]
   payment: DBComputeJobPayment // initial start payment
   extendPayments?: DBComputeJobPayment[] // one entry per successful SERVICE_EXTEND

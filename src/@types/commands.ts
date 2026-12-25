@@ -10,6 +10,7 @@ import type {
 } from './C2D/C2D.js'
 import { FileObjectType, StorageObject, EncryptMethod } from './fileObject'
 import type { AccessList } from './AccessList.js'
+import type { BucketMount } from './PersistentStorage.js'
 export interface Command {
   command: string // command name
   node?: string // if not present it means current node
@@ -325,6 +326,9 @@ export interface FreeComputeStartCommand extends Command {
   datasets?: ComputeAsset[]
   output?: string // this is always an ECIES encrypted string, that decodes to ComputeOutput interface
   outputBucketId?: string
+  // Whole persistent-storage buckets to bind-mount into the job container, each at the
+  // server-derived path /data/persistentStorage/<bucketId>/ in the chosen mode (default 'ro').
+  buckets?: BucketMount[]
   resources?: ComputeResourceRequest[]
   maxJobDuration?: number
   policyServer?: any // object to pass to policy server
@@ -429,7 +433,61 @@ export interface PersistentStorageCreateBucketCommand extends Command {
   signature: string
   nonce: string
   accessLists: AccessList[]
+  // Optional WRITE access list. Members here may mount the bucket rw and upload/delete; members
+  // of `accessLists` only get read/ro. The owner always has full access. Requires bucket sharing
+  // to be enabled. Set at create time (like `accessLists`).
+  writeAccessLists?: AccessList[]
   label?: string
+  // Paid mode (packs configured): the pack to purchase at creation. REQUIRED in paid mode — a bucket
+  // cannot be created without a valid escrow payment. `packId` identifies the pack within the
+  // (chainId, feeToken) group. Ignored in free mode. The caller must first authorize the escrow
+  // amount from persistentStorageInitializePayment.
+  chainId?: number
+  feeToken?: string
+  packId?: string
+  // Resolved subsidy-provider addresses for this chain (see DBComputeJobPayment).
+  subsidyProviders?: string[]
+  // Optional client-generated idempotency key (a UUIDv4), used as the bucketId. Makes create safe to
+  // retry after a lost response: a second create with the same key returns the existing bucket's
+  // state instead of creating a new bucket and charging again. Because the client chose the id, it
+  // knows the bucketId even if the first response never arrived, and can also finish a half-paid
+  // bucket via `.../:bucketId/pay`. Omitted ⇒ the node generates a random bucketId (not retry-safe).
+  idempotencyKey?: string
+}
+
+// Returns the escrow authorization the caller must set up (and the amount) to buy a pack — for a NEW
+// bucket (omit bucketId) or to renew/upgrade an existing one (give bucketId). Read-only; charges nothing.
+export interface PersistentStorageInitializePaymentCommand extends Command {
+  consumerAddress: string
+  signature: string
+  nonce: string
+  // Omit for a create-time quote; give the existing bucket to quote a renewal/upgrade.
+  bucketId?: string
+  // The pack to quote.
+  chainId: number
+  feeToken: string
+  packId: string
+}
+
+// Renew or upgrade an existing paid bucket: escrow createLock -> claim -> extend expiresAt. The pack
+// may be the same or LARGER than the bucket's current size (downgrades are rejected).
+export interface PersistentStoragePayBucketCommand extends Command {
+  consumerAddress: string
+  signature: string
+  nonce: string
+  bucketId: string
+  // The pack to renew/upgrade with.
+  chainId: number
+  feeToken: string
+  packId: string
+  // Resolved subsidy-provider addresses for this bucket's chain (see DBComputeJobPayment).
+  subsidyProviders?: string[]
+}
+
+// Lists the storage packs this node offers (per chain + token). No payment; public read.
+export interface PersistentStorageListPacksCommand extends Command {
+  // Optional filter: only packs on this chain.
+  chainId?: number
 }
 
 export interface PersistentStorageUpdateBucketCommand extends Command {
@@ -438,6 +496,12 @@ export interface PersistentStorageUpdateBucketCommand extends Command {
   nonce: string
   bucketId: string
   label?: string
+  // Owner-only: replace the bucket's READ access lists (members may read / mount ro). Omitted =
+  // unchanged; [] clears sharing. A non-empty list requires bucket sharing to be enabled.
+  accessLists?: AccessList[]
+  // Owner-only: replace the bucket's WRITE access lists (members may upload/delete / mount rw; write
+  // implies read). Omitted = unchanged; [] clears it. A non-empty list requires sharing enabled.
+  writeAccessLists?: AccessList[]
 }
 
 export interface PersistentStorageGetBucketsCommand extends Command {
@@ -526,6 +590,10 @@ export interface ServiceStartCommand extends Command {
   userData?: string // ECIES-encrypted (to the node's public key) JSON object → the container's env-var map
   metadata?: DBComputeJobMetadata // optional user-defined labels for the service; node-opaque, ≤1 KB
   outputBucketId?: string // persistent-storage bucket bind-mounted at /data/outputs
+  // Whole persistent-storage buckets to bind-mount into the service container, each at the
+  // server-derived path /data/persistentStorage/<bucketId>/ in the chosen mode (default 'ro').
+  // Carried over unchanged across SERVICE_RESTART.
+  buckets?: BucketMount[]
   payment: { chainId: number; token: string }
   // Optional user-supplied Subsidy Provider contract addresses for payment.chainId. undefined =
   // use the node config; [] = no providers; non-empty = use ONLY these. See
@@ -613,6 +681,9 @@ export interface ServiceRestartCommand extends Command {
   nonce: string
   signature: string
   serviceId: string
+  // NOTE: there is intentionally no `buckets` / `outputBucketId` here. Persistent-storage
+  // mounts are fixed at SERVICE_START and cannot be changed on restart; the stored
+  // ServiceJob.buckets/outputBucketId are carried over to the new container unchanged.
   // Image spec (RESPEC mode). `image` is required as soon as any container param is sent;
   // provide at most one of tag/checksum/dockerfile.
   image?: string // base image name (or build label when dockerfile is set)
@@ -635,6 +706,13 @@ export interface ServiceRestartCommand extends Command {
   // ignored before this feature, so honouring it now would be a breaking change for clients that
   // echo a start body into a restart).
   ports?: ServicePortRequest[]
+  // When true, the persistent /tmp/cache_bucket cache volume is DELETED before the new
+  // container is created, so the service comes back with a fresh, empty cache. Default false
+  // (the cache is re-attached with its data intact). This is the recovery path for a service
+  // whose cache filled up — under a disk hard-cap a full cache surfaces as an in-container
+  // ENOSPC with no DiskQuotaExceeded stop, so the automatic disk-quota wipe never fires.
+  // Independent of REUSE/RESPEC and of hard-cap state.
+  wipeCache?: boolean
 }
 
 export interface ServiceExtendCommand extends Command {

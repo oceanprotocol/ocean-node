@@ -26,9 +26,11 @@ export class FetchConfigHandler extends AdminCommandHandler {
     }
 
     try {
-      // Redact ALL secrets (privateKey, jwtSecret, DB credentials, KMS config), not just the
-      // private key: a leaked jwtSecret alone lets the holder forge auth tokens for any user.
-      // Also drops any `over` copy of the raw key echoed back into the file by a client.
+      // Redact ALL secrets (privateKey, jwtSecret, DB credentials, KMS config, and the S3
+      // persistent-storage accessKeyId/secretAccessKey), not just the private key: a leaked
+      // jwtSecret alone lets the holder forge auth tokens for any user, and the long-lived S3
+      // credentials are high-value (all logical buckets live in one real S3 bucket). Also drops
+      // any `over` copy of the raw key echoed back into the file by a client.
       const config = redactConfigSecrets(loadConfigFromFile())
 
       return new Promise<P2PCommandResponse>((resolve) => {
