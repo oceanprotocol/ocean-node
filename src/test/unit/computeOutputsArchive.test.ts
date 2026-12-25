@@ -28,7 +28,7 @@ function outputsTar(empty = false): Promise<Buffer> {
     tar.entry({ name: 'outputs/nested/data.txt' }, 'nested')
   }
   tar.finalize()
-  return buffer(tar)
+  return buffer(tar as unknown as AsyncIterable<Buffer>)
 }
 
 async function zipContents(bytes: Buffer): Promise<Record<string, string>> {

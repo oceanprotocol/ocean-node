@@ -40,7 +40,9 @@ function makeTar(entries: TarEntry[]): Promise<Buffer> {
   pack.finalize()
   const chunks: Buffer[] = []
   return new Promise((resolve, reject) => {
-    pack.on('data', (c: Buffer) => chunks.push(c))
+    pack.on('data', (c) => {
+      chunks.push(c as Buffer)
+    })
     pack.on('end', () => resolve(Buffer.concat(chunks)))
     pack.on('error', reject)
   })
@@ -286,7 +288,9 @@ describe('service /data/outputs archives', () => {
         s.on('end', next)
         s.resume()
       })
-      const done = new Promise((resolve) => extract.on('finish', resolve))
+      const done = new Promise((resolve) =>
+        extract.on('finish', () => resolve(undefined))
+      )
       extract.end(await emptyOutputsDirTar(root))
       await done
       return found

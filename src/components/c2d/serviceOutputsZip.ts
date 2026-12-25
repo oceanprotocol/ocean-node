@@ -75,29 +75,32 @@ export function tarToZip(
   }
 
   extract.on('entry', (header, stream, next) => {
+    // tar-stream's entry stream is a streamx Readable; the Node stream APIs below (yazl,
+    // our `skip`) are structurally compatible with it at runtime but not in the types.
+    const entryStream = stream as unknown as Readable
     // A tar that ends inside an entry (Docker stops writing it when a file shrinks while it is
     // archived, or the archive request breaks) errors the entry's stream, not only `extract`.
     // yazl never listens on the streams it is given, so without this the error is unhandled
     // and takes the node down — and the client is left with a truncated zip.
-    stream.on('error', (err) => out.destroy(err))
+    entryStream.on('error', (err) => out.destroy(err))
     const name = zipEntryName(header.name)
     const permissions = (header.mode ?? 0o644) & 0o7777
     const mtime = header.mtime ?? new Date()
     if (name === null) {
       stats.skipped++
-      return skip(stream, next)
+      return skip(entryStream, next)
     }
     if (header.type === 'directory') {
       if (name !== '') {
         zip.addEmptyDirectory(name, { mtime, mode: 0o040000 | permissions })
         stats.directories++
       }
-      return skip(stream, next)
+      return skip(entryStream, next)
     }
     if ((header.type === 'file' || header.type === 'contiguous-file') && name !== '') {
       stats.files++
-      stream.on('end', () => next())
-      zip.addReadStream(stream, name, {
+      entryStream.on('end', () => next())
+      zip.addReadStream(entryStream, name, {
         mtime,
         mode: 0o100000 | permissions,
         size: header.size,
@@ -106,7 +109,7 @@ export function tarToZip(
       return
     }
     stats.skipped++
-    skip(stream, next)
+    skip(entryStream, next)
   })
 
   pipeline(tar as Readable, extract, (err) => {
@@ -149,7 +152,9 @@ export function emptyOutputsDirTar(root: '/' | '/data'): Promise<Buffer> {
   pack.finalize()
   const chunks: Buffer[] = []
   return new Promise((resolve, reject) => {
-    pack.on('data', (c: Buffer) => chunks.push(c))
+    pack.on('data', (c) => {
+      chunks.push(c as Buffer)
+    })
     pack.on('end', () => resolve(Buffer.concat(chunks)))
     pack.on('error', reject)
   })

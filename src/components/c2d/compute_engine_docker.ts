@@ -5264,7 +5264,10 @@ export class C2DEngineDocker extends C2DEngine {
         abortSignal: controller.signal
       }
       // Build the image using the tar stream as context (Node IncomingMessage extends stream.Readable)
-      const buildStream = (await this.docker.buildImage(pack, buildOptions)) as Readable
+      const buildStream = (await this.docker.buildImage(
+        pack as unknown as Readable,
+        buildOptions
+      )) as Readable
 
       const onBuildData = (data: Buffer) => {
         try {
@@ -5530,7 +5533,10 @@ export class C2DEngineDocker extends C2DEngine {
         buildOptions.cpuperiod = 100000
       }
 
-      const buildStream = (await this.docker.buildImage(pack, buildOptions)) as Readable
+      const buildStream = (await this.docker.buildImage(
+        pack as unknown as Readable,
+        buildOptions
+      )) as Readable
       await new Promise<void>((resolve, reject) => {
         this.docker.modem.followProgress(buildStream, (err: any) =>
           err ? reject(err) : resolve()
@@ -9484,11 +9490,10 @@ export class C2DEngineDocker extends C2DEngine {
     const folderToTar = jobFolderPath + '/data'
     const destination = jobFolderPath + '/tarData/upload.tar.gz'
     try {
-      tar.create(
+      tar.createSync(
         {
           gzip: true,
           file: destination,
-          sync: true,
           C: folderToTar
         },
         ['./']
