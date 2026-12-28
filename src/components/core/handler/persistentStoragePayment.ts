@@ -327,6 +327,7 @@ async function persistBilling(
  * set when funds already moved), or null when there is nothing to recover.
  */
 export async function recoverClaimedUncredited(
+  node: any,
   storage: PersistentStorageFactory,
   bucket: BucketRow
 ): Promise<{
@@ -340,16 +341,51 @@ export async function recoverClaimedUncredited(
   chainId?: number
   token?: string
 } | null> {
+  const { escrow } = node
   const { bucketId } = bucket
   const payments = parsePayments(bucket.paymentJson)
   const claimedUncredited = payments.filter(
     (p) => p.claimTx && !p.cancelTx && p.credited === false
   )
   if (claimedUncredited.length === 0) return null
+
+  // A record carries `claimTx` as soon as the claim was SUBMITTED — not once it settled. Before
+  // crediting, re-confirm each claim RECEIPT (status === 1) against chain state: `claimLock` only
+  // submits the tx and ethers v6 resolves even a reverted (status 0) receipt, so a reverted, dropped
+  // or not-yet-mined claim must NOT grant validity. `confirmTransaction` reads the live receipt (the
+  // zero-payment sentinel counts as confirmed) and is safe to re-run.
+  const confirmed: BucketPaymentRecord[] = []
+  let anyUnconfirmed = false
+  for (const rec of claimedUncredited) {
+    let ok = false
+    try {
+      ok = await escrow.confirmTransaction(rec.chainId, rec.claimTx)
+    } catch (e: any) {
+      CORE_LOGGER.error(
+        `Bucket ${bucketId}: claim ${rec.claimTx} receipt re-check inconclusive on chain ${rec.chainId}: ${e.message}`
+      )
+    }
+    if (ok) confirmed.push(rec)
+    else anyUnconfirmed = true
+  }
+  if (confirmed.length === 0) {
+    // A claim reference exists but none has settled on-chain yet (reverted, dropped, or still mining).
+    // Do NOT credit, and do NOT return null — returning null would let the caller charge fresh and risk
+    // a double charge if the submitted claim later settles. Report it as pending so the owner retries
+    // (a settling claim then credits; a genuinely failed one needs operator reconciliation of the lock).
+    return {
+      committed: true,
+      response: err(
+        402,
+        'A previous payment for this bucket was submitted but has not confirmed on-chain yet — retry ' +
+          'shortly to apply it; if it does not resolve, contact the node operator'
+      )
+    }
+  }
   const now = Date.now()
   let newExpiresAt = bucket.expiresAt && bucket.expiresAt > now ? bucket.expiresAt : now
   let upgradeSize: number | null | undefined
-  for (const rec of claimedUncredited) {
+  for (const rec of confirmed) {
     newExpiresAt += (rec.durationDays || 0) * DAY_MS
     rec.credited = true
     // Apply the size the customer PAID for, read from the record itself so a later pack edit
@@ -385,9 +421,12 @@ export async function recoverClaimedUncredited(
     }
   }
   CORE_LOGGER.info(
-    `Bucket ${bucketId}: applied ${claimedUncredited.length} previously-claimed payment(s) on retry`
+    `Bucket ${bucketId}: applied ${confirmed.length} previously-claimed payment(s) on retry` +
+      (anyUnconfirmed
+        ? ' (one or more other claim references are still unconfirmed and left for a later retry)'
+        : '')
   )
-  const last = claimedUncredited[claimedUncredited.length - 1]
+  const last = confirmed[confirmed.length - 1]
   return {
     newExpiresAt,
     claimTx: last.claimTx,
@@ -436,7 +475,7 @@ export async function settlePackPayment(
   // ── Recovery BEFORE charging again, so a crash in a prior attempt is never a double-charge. ──
   // A CLAIMED-but-not-CREDITED record means funds moved but the validity bump did not persist:
   // complete it idempotently and return — do NOT create a new lock or charge again.
-  const recoveredResult = await recoverClaimedUncredited(storage, bucket)
+  const recoveredResult = await recoverClaimedUncredited(node, storage, bucket)
   if (recoveredResult) return recoveredResult
 
   // A prior attempt's pending lock: a lock submitted (lockTx set) OR a durable pre-lock guard whose
@@ -768,10 +807,55 @@ export async function settlePackPayment(
     }
   }
 
-  // Payment successful — funds moved. Settle in TWO durable writes so a crash between them is
-  // recoverable WITHOUT a re-charge: (A) claimTx alone, then (B) expiresAt bump + credited.
+  // Claim SUBMITTED (claimLock returns the tx hash without waiting for a receipt). Settle in TWO
+  // durable writes so a crash between them is recoverable WITHOUT a re-charge: (A) claimTx alone, then
+  // (B) expiresAt bump + credited. Record the claim reference (write A) BEFORE confirming, so even a
+  // reverted/slow claim leaves a durable reference the /pay retry can re-confirm and reconcile.
   intent.claimTx = claimTx
-  await persistBilling(storage, bucket, bucket.expiresAt ?? null, payments)
+  const claimRecorded = await persistBilling(
+    storage,
+    bucket,
+    bucket.expiresAt ?? null,
+    payments
+  )
+  if (!claimRecorded) {
+    // The claim reference could not be persisted (DB outage past persistBilling's internal retries).
+    // Crediting now would grant validity with no durable record to reconcile against, so refuse and
+    // surface it; chain state remains the source of truth for operator reconciliation. committed:true
+    // keeps a pay-at-create caller from deleting the row.
+    CORE_LOGGER.error(
+      `Bucket ${bucketId}: claim ${claimTx} submitted but the claim reference could not be persisted — not crediting; recover on retry or via operator reconciliation`
+    )
+    return {
+      committed: true,
+      response: err(
+        500,
+        'Payment was submitted but could not be recorded yet — retry shortly to apply it, or contact the node operator'
+      )
+    }
+  }
+
+  // Confirm the claim RECEIPT (status === 1) before granting any validity: ethers v6 resolves even a
+  // reverted (status 0) receipt, so submission is not settlement. A not-yet-confirmed claim leaves the
+  // recorded claimTx for the /pay retry (recoverClaimedUncredited re-confirms before it credits).
+  let claimConfirmed = false
+  try {
+    claimConfirmed = await escrow.confirmTransaction(pack.chainId, claimTx)
+  } catch (e: any) {
+    CORE_LOGGER.error(
+      `Bucket ${bucketId}: claim ${claimTx} receipt not confirmed on chain ${pack.chainId}: ${e.message}`
+    )
+  }
+  if (!claimConfirmed) {
+    return {
+      committed: true,
+      response: err(
+        402,
+        'Escrow claim was submitted but has not confirmed on-chain yet — retry shortly to apply it; ' +
+          'if it does not resolve and funds were debited, contact the node operator'
+      )
+    }
+  }
 
   const now = Date.now()
   const base = bucket.expiresAt && bucket.expiresAt > now ? bucket.expiresAt : now
@@ -1019,7 +1103,11 @@ export class PersistentStoragePayBucketHandler extends CommandHandler {
       // RECOVERY FIRST: credit any already-claimed-but-uncredited payment. Needs no valid pack and no
       // access-list check — the granted terms come from the ledger record — so this path survives the
       // operator removing the pack. Only when there is nothing to recover do we validate a new pack.
-      const recovered = await recoverClaimedUncredited(storage, bucket)
+      const recovered = await recoverClaimedUncredited(
+        this.getOceanNode(),
+        storage,
+        bucket
+      )
       if (recovered) {
         if (recovered.response) return recovered.response
         return {

@@ -180,18 +180,14 @@ function scheduleCleanExpiredC2DJobs(dbconn: Database | null) {
 // Acts only in paid mode (pricing configured); a free-mode node has no expiring buckets.
 // The sweep is idempotent and catch-up-safe: deleteBucket treats a missing bucket as a no-op.
 function scheduleCleanExpiredBuckets(node: OceanNode) {
-  const storage = node.getPersistentStorage()
-  if (!storage) {
-    OCEAN_NODE_LOGGER.debug(
-      'Expired-bucket CronJob: persistent storage not configured (not scheduled).'
-    )
-    return
-  }
   const expression =
     process.env[ENVIRONMENT_VARIABLES.CRON_CLEANUP_EXPIRED_BUCKETS.name] || '*/10 * * * *'
-  // Always schedule; decide paid-vs-free on each tick (reading live config) so enabling pricing
-  // at runtime (pushConfig) starts the sweep without a restart, and disabling it stops deletions
-  // immediately. isPaidMode()/graceMs()/getUsability() all read live config.
+  // ALWAYS schedule — do NOT return early when persistent storage is absent at startup. A node that
+  // starts without storage can enable paid storage later via pushConfig, and neither the handler nor
+  // reloadPersistentStorage() (re)schedules this cron; without the callback installed here, expired
+  // buckets would then never be swept until a restart. The tick itself decides paid-vs-free on each
+  // run reading LIVE config (sweepExpiredBuckets returns 0 when storage is absent or the node is not
+  // in paid mode), so an idle callback on a storage-less node is a cheap no-op.
   scheduleCron(expression, async () => {
     try {
       await sweepExpiredBuckets(node)
@@ -251,7 +247,21 @@ export async function sweepExpiredBuckets(node: OceanNode): Promise<number> {
         )
         continue
       }
-      await storage.deleteBucket(bucket.bucketId)
+      // Re-validate AFTER the async mount check: that await yields, and an admin pushConfig can
+      // change pricing/grace (node-wide — NOT under this per-bucket lock) or swap the storage
+      // backend in that window, either of which can make the bucket no longer sweep-eligible.
+      // Confirm the backend is still the active paid one and the bucket is still expired past grace
+      // with no pending payment, so a policy change during the wait cannot trigger a stale deletion.
+      const active = node.getPersistentStorage()
+      if (!active || active !== storage || !active.isPaidMode()) continue
+      const recheck = await active.getBucket(bucket.bucketId)
+      if (
+        !recheck ||
+        active.getUsability(recheck) !== 'expired' ||
+        hasPendingPayment(recheck.paymentJson)
+      )
+        continue
+      await active.deleteBucket(bucket.bucketId)
       deleted++
     } catch (e) {
       OCEAN_NODE_LOGGER.throttled(
@@ -298,7 +308,19 @@ export async function sweepExpiredBuckets(node: OceanNode): Promise<number> {
         )
         continue
       }
-      await storage.deleteBucket(bucket.bucketId)
+      // Re-validate AFTER the async mount check (see the expired loop): a config change or backend
+      // swap during the await can make the bucket no longer sweep-eligible. Confirm against the
+      // currently-active paid backend and the still-unpaid state before the destructive delete.
+      const active = node.getPersistentStorage()
+      if (!active || active !== storage || !active.isPaidMode()) continue
+      const recheck = await active.getBucket(bucket.bucketId)
+      if (
+        !recheck ||
+        active.getUsability(recheck) !== 'unpaid' ||
+        hasPendingPayment(recheck.paymentJson)
+      )
+        continue
+      await active.deleteBucket(bucket.bucketId)
       deleted++
     } catch (e) {
       OCEAN_NODE_LOGGER.throttled(

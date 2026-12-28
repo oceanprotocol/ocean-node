@@ -188,24 +188,28 @@ describe('Paid persistent-storage buckets — escrow pay flow (Barge)', () => {
           0 // expiryTimestamp: indefinite
         )
       ).wait()
-
-      const created = await storage.createNewBucket(
-        [],
-        owner.address,
-        'paid-it',
-        undefined,
-        sizeGB
-      )
-      bucketId = created.bucketId
       chainReady = true
     } catch (e) {
-      // Barge not running / escrow not deployed — the suite skips rather than failing.
+      // Barge not running / escrow not deployed — the suite skips rather than failing. This catch is
+      // scoped to the chain/contract setup above ONLY; it must NOT also swallow application errors.
       console.warn(
         `Paid-bucket integration setup skipped (Barge unavailable): ${
           e instanceof Error ? e.message : String(e)
         }`
       )
+      return
     }
+
+    // Chain + contracts are up. Bucket creation is APPLICATION logic — a failure here is a real bug,
+    // so let it reject the hook (fail the suite) rather than be miscounted as "Barge unavailable".
+    const created = await storage.createNewBucket(
+      [],
+      owner.address,
+      'paid-it',
+      undefined,
+      sizeGB
+    )
+    bucketId = created.bucketId
   })
 
   after(async () => {

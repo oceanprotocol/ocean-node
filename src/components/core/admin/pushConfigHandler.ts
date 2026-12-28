@@ -198,6 +198,37 @@ export class PushConfigHandler extends AdminCommandHandler {
         }
       }
 
+      // PRE-COMMIT gate: when the persistent-storage config changed and the candidate enables storage,
+      // validate a backend bound to the CANDIDATE config (S3: init() = SSRF + HeadBucket / ListBuckets
+      // + layout; localfs: folder) BEFORE publishing. The validation builds the backend against the
+      // candidate snapshot (not the live config), so it proves the proposed backend is reachable /
+      // authorized without setting the config live — closing the window where a rejected push could
+      // otherwise go live (setConfig) during validation and let a concurrent bucket op run against an
+      // unvalidated configuration. On failure nothing is written or activated; the previous config stays.
+      if (
+        persistentStorageChanged &&
+        (candidateConfig?.persistentStorage as any)?.enabled
+      ) {
+        try {
+          await this.getOceanNode().validatePersistentStorageConfig(candidateConfig)
+        } catch (error) {
+          CORE_LOGGER.error(
+            `Admin pushConfig: persistent storage validation failed, rejecting: ${error.message}`
+          )
+          return new Promise<P2PCommandResponse>((resolve) => {
+            resolve({
+              status: {
+                httpStatus: 400,
+                error:
+                  'persistentStorage configuration was rejected: the proposed storage backend could ' +
+                  `not be validated (${error.message}). No changes were applied.`
+              },
+              stream: null
+            })
+          })
+        }
+      }
+
       // All pre-commit gates passed — publish the configuration now: write the file, then rebuild the
       // live config from it (this updates the getConfiguration() cache and re-registers the P2P budget
       // config) and set it on the node.

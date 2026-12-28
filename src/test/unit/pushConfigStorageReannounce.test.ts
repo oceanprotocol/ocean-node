@@ -57,6 +57,7 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
   let cancelled: string[]
   let reloadCalls: number
   let reloadShouldFail: boolean
+  let validateShouldFail: boolean
   // Resolves the moment the handler's fire-and-forget announce first calls advertiseString, so a
   // positive test can await the effect deterministically instead of racing a fixed delay.
   let advertiseGate: Promise<void>
@@ -98,6 +99,14 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
       // announce correctly computes an empty capability set.
       getPersistentStorage: () =>
         current.persistentStorage?.enabled ? PAID_STORAGE : null,
+      // Pre-commit validation seam the handler calls before publishing. Has its OWN failure flag,
+      // separate from reloadShouldFail: a pre-commit rejection short-circuits before setConfig/reload,
+      // whereas reloadShouldFail exercises the post-commit transient-failure + rollback path.
+      validatePersistentStorageConfig: () => {
+        if (validateShouldFail)
+          return Promise.reject(new Error('candidate backend unreachable'))
+        return Promise.resolve()
+      },
       reloadPersistentStorage: () => {
         reloadCalls++
         if (reloadShouldFail) return Promise.reject(new Error('backend unreachable'))
@@ -143,6 +152,7 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
     cancelled = []
     reloadCalls = 0
     reloadShouldFail = false
+    validateShouldFail = false
     advertiseGate = new Promise<void>((resolve) => {
       openAdvertiseGate = resolve
     })
@@ -207,5 +217,22 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
       []
     )
     expect(cancelled, 'nothing was tracked to cancel').to.deep.equal([])
+  })
+
+  it('rejects BEFORE publishing (no reload, no announce) when the candidate backend fails pre-commit validation', async () => {
+    validateShouldFail = true
+    const response = await new PushConfigHandler(node).handle({
+      ...signedCommand(PROTOCOL_COMMANDS.PUSH_CONFIG),
+      config: { persistentStorage: storageConfig() }
+    })
+    expect(response.status.httpStatus).to.equal(400)
+    // Pre-commit rejection short-circuits before setConfig: the live reload is never attempted and
+    // nothing is advertised — the config never went live, so there is no window and nothing to roll back.
+    expect(reloadCalls, 'reload never attempted on a pre-commit rejection').to.equal(0)
+    await settle()
+    expect(advertised, 'nothing advertised when rejected before publish').to.deep.equal(
+      []
+    )
+    expect(cancelled, 'nothing cancelled when rejected before publish').to.deep.equal([])
   })
 })

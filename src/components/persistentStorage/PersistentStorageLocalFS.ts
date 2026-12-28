@@ -23,6 +23,7 @@ import {
   PersistentStorageQuotaExceededError
 } from './PersistentStorageFactory.js'
 import { OceanNode } from '../../OceanNode.js'
+import type { OceanNodeConfig } from '../../@types/OceanNode.js'
 import type { BucketRegistry } from '../database/BucketRegistry.js'
 import { CORE_LOGGER } from '../../utils/logging/common.js'
 import {
@@ -42,13 +43,38 @@ const MAX_LIST_ENTRIES = 10_000
 // is used (rather than 10^9) so the enforced cap is never smaller than the advertised size.
 const BYTES_PER_GB = 1024 * 1024 * 1024
 
+// Process-wide project-id allocation state, keyed by the resolved storage folder. The serialization
+// chain AND the high-water mark are shared by every localfs instance that points at the same folder,
+// so the brief overlap during a pushConfig-triggered reloadPersistentStorage (old instance finishing
+// an in-flight create while the replacement takes new ones) cannot let two instances read the same
+// registry max before either reservation commits and allocate the SAME project id — which would merge
+// two buckets into one kernel quota pool, with no uniqueness constraint to reject the duplicate. The
+// high-water is likewise shared so a reload does not reset it and re-enable reuse of a just-deleted
+// bucket's id. Keyed by folder (not global) so unrelated backends never serialize against each other.
+type QuotaAllocState = { chain: Promise<unknown>; highWater: number | null }
+const QUOTA_ALLOC_STATES = new Map<string, QuotaAllocState>()
+function getQuotaAllocState(folder: string): QuotaAllocState {
+  let state = QUOTA_ALLOC_STATES.get(folder)
+  if (!state) {
+    state = { chain: Promise.resolve(), highWater: null }
+    QUOTA_ALLOC_STATES.set(folder, state)
+  }
+  return state
+}
+
 export class PersistentStorageLocalFS extends PersistentStorageFactory {
   /* eslint-disable security/detect-non-literal-fs-filename -- localfs backend operates on filesystem paths */
   private baseFolder: string
 
-  constructor(node: OceanNode, buckets: BucketRegistry) {
+  constructor(
+    node: OceanNode,
+    buckets: BucketRegistry,
+    configOverride?: OceanNodeConfig
+  ) {
     super(node, buckets)
-    const options = node.getConfig().persistentStorage
+    // Default to the live config; a `configOverride` lets pushConfig build this backend against the
+    // CANDIDATE config for pre-publish validation (see createPersistentStorage).
+    const options = (configOverride ?? node.getConfig()).persistentStorage
       .options as PersistentStorageLocalFSOptions
 
     // Resolve to an absolute path so all derived paths (incl. Docker bind-mount Source,
@@ -241,8 +267,15 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
             throw new Error(
               'Failed to apply the required per-bucket disk quota; bucket not created'
             )
+          } else if (this.isPaidSizedBucket(sizeGB)) {
+            // Best-effort mode, but a PAID bucket must never be left writable without its purchased
+            // cap. QUARANTINE it so the first upload re-verifies (and refuses) until the cap can be
+            // applied, rather than silently accepting writes beyond the paid size. This keeps the
+            // "present, non-quarantined dir ⇒ capped" invariant the upload path relies on. Reconcile
+            // (startup) also retries the cap and lifts the quarantine on success.
+            this.quotaReconcileFailed.add(bucketId)
           }
-          // else best-effort: leave the reserved row (size null) — reconcile retries the cap.
+          // else node-wide best-effort: leave the reserved row (size null) — reconcile retries the cap.
         } catch (e) {
           // The create failed. Clean up WHILE STILL HOLDING the quota-alloc lock: an upload's
           // enforced preamble serializes on this same lock, so doing the cleanup here (rather than
@@ -321,7 +354,12 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       )
       if (ok) {
         await this.dbUpdateBucketQuota(bucketId, null, quotaBytes, projectId)
-      } else if (this.isQuotaEnforced()) {
+      } else {
+        // This is an EXPLICIT resize (paid upgrade / reconcile), not a best-effort create-time apply,
+        // so a failure must THROW regardless of the `quotaEnforced` flag. Swallowing it when
+        // quotaEnforced=false would let applyUpgradeQuota treat the resize as applied and stop
+        // retrying, recording the larger paid size while the kernel still enforces the old, smaller
+        // cap — under-provisioning a bucket the owner paid to grow until a later reconcile.
         throw new Error(
           'Failed to re-apply the per-bucket disk quota for the upgraded size'
         )
@@ -400,7 +438,14 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     this.validateFileName(fileName)
 
     const targetDir = this.bucketPath(bucketId)
-    if (this.isQuotaEnforced()) {
+    // Enforce the per-bucket cap on this write when the operator runs enforced mode, OR when the
+    // bucket is a PAID, sized bucket — a paid bucket must stay under its purchased cap even in
+    // best-effort mode, or an owner could store more than they paid for on a bucket whose cap was
+    // never applied (create-time apply failed, or startup reconcile quarantined it). Node-wide
+    // best-effort (soft-accounted) buckets are intentionally left unchanged.
+    const quotaRow = await this.dbGetBucket(bucketId)
+    const mustCap = this.isQuotaEnforced() || this.isPaidSizedBucket(quotaRow?.sizeGB)
+    if (mustCap) {
       // Under enforcement a write must NEVER land in a directory that is not kernel-capped. The
       // dir may be missing (a storage move that startup reconcile skipped with ENOENT) or present
       // but quarantined (startup could not cap it). Detect + (re)create + verify the cap as ONE
@@ -763,8 +808,8 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
 
   // Serializes the project-id allocation critical section (see createNewBucket). A simple
   // promise chain is enough: it runs the callbacks one at a time and never lets a rejection
-  // break the chain for the next caller.
-  private quotaAllocChain: Promise<unknown> = Promise.resolve()
+  // break the chain for the next caller. The chain lives in process-wide, folder-keyed state
+  // (QUOTA_ALLOC_STATES) rather than on the instance, so it still serializes across a backend swap.
 
   // Buckets whose startup quota reconcile could not (re)apply the kernel cap — e.g. a workload
   // planted a symlink or enough files in its rw bucket to make `chattr -R` fail/time out, or set
@@ -774,16 +819,10 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
   // startup while keeping the per-bucket "no write without a hard cap" guarantee.
   private quotaReconcileFailed: Set<string> = new Set()
 
-  // Monotonic high-water for project-id allocation within this process (seeded lazily from the DB
-  // max, see allocateProjectId). An id is never handed back below one already issued this run, even
-  // if the bucket holding the current DB max is deleted meanwhile — so a project id is never reused
-  // while a just-deleted bucket's tree/mount could still reference it (the sweep also refuses to
-  // delete a still-mounted bucket). Re-seeded from the DB on the next process start.
-  private projectIdHighWater: number | null = null
-
   private runExclusiveQuotaAlloc<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.quotaAllocChain.then(fn, fn)
-    this.quotaAllocChain = run.then(
+    const state = getQuotaAllocState(this.baseFolder)
+    const run = state.chain.then(fn, fn)
+    state.chain = run.then(
       (): void => {},
       (): void => {}
     )
@@ -811,11 +850,12 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     }
     // max+1, but never below the highest id already issued in THIS process: deleting the row that
     // held the DB max must not let its id be re-issued to a new bucket. Callers are serialized by
-    // runExclusiveQuotaAlloc, so the read/compute/update of the high-water is race-free.
+    // runExclusiveQuotaAlloc, so the read/compute/update of the high-water is race-free. The
+    // high-water is process-wide, folder-keyed state so it survives a backend swap (reload).
+    const state = getQuotaAllocState(this.baseFolder)
     const next =
-      Math.max(max, this.projectIdHighWater ?? PROJECT_ID_BASE - 1, PROJECT_ID_BASE - 1) +
-      1
-    this.projectIdHighWater = next
+      Math.max(max, state.highWater ?? PROJECT_ID_BASE - 1, PROJECT_ID_BASE - 1) + 1
+    state.highWater = next
     return next
   }
 
@@ -831,6 +871,13 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       return sizeGB * BYTES_PER_GB
     }
     return this.getPerBucketQuotaBytes()
+  }
+
+  // A PAID, sized bucket: its hard cap is the size the owner purchased, so it MUST be enforced even
+  // when the operator runs best-effort (quotaEnforced=false) — otherwise the owner could store more
+  // than they paid for. Distinct from a node-wide flat-quota bucket, which best-effort leaves soft.
+  private isPaidSizedBucket(sizeGB: number | null | undefined): boolean {
+    return this.isPaidMode() && typeof sizeGB === 'number' && sizeGB > 0
   }
 
   private async applyBucketQuota(

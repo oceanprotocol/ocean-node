@@ -795,7 +795,14 @@ export abstract class PersistentStorageFactory {
     // callers keep the default false (fail-closed: deny on error).
     throwOnError = false
   ): Promise<void> {
-    const bucket = await this.getBucket(bucketId)
+    // In strict mode use the THROWING registry lookup: `getBucket` swallows DB errors and returns
+    // null, which `if (!bucket)` below would convert into a (false) access-denied — so a transient
+    // registry failure would look like a revocation and stop a healthy workload. `dbGetBucket`
+    // propagates the DB error (surfacing as a non-AccessDenied error the C10 re-check tolerates) and
+    // still returns null for a genuinely missing bucket, which correctly denies.
+    const bucket = throwOnError
+      ? await this.dbGetBucket(bucketId)
+      : await this.getBucket(bucketId)
     if (!bucket) {
       throw new PersistentStorageAccessDeniedError()
     }

@@ -46,10 +46,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # FOWNER and DAC_OVERRIDE are in Docker's default capability set (present unless the deployment drops
 # default caps); only SYS_ADMIN must be added explicitly. Otherwise the calls fail and the node
 # degrades to soft accounting.
+# `find` ALSO needs CAP_DAC_OVERRIDE: the ext4 tagging does `chattr -R -p` (chattr has the caps and
+# can descend) and THEN `find -type d -exec chattr +P` to set the project-inherit flag on every
+# directory. The `find` process must itself traverse the subtree, so without the traversal capability
+# it exits non-zero on a workload-created root-owned 0700/0000 directory — failing the apply and
+# quarantining an otherwise valid bucket. It does not need SYS_ADMIN/FOWNER (the -exec'd chattr carries
+# those); only the traversal bypass.
 # `|| true`: tolerate a distro path change — the startup probe reports if quotas are unusable.
 RUN setcap cap_sys_admin,cap_fowner,cap_dac_override+ep /usr/sbin/xfs_quota 2>/dev/null || true; \
     setcap cap_sys_admin,cap_fowner,cap_dac_override+ep /usr/sbin/setquota 2>/dev/null || true; \
-    setcap cap_sys_admin,cap_fowner,cap_dac_override+ep /usr/bin/chattr 2>/dev/null || true
+    setcap cap_sys_admin,cap_fowner,cap_dac_override+ep /usr/bin/chattr 2>/dev/null || true; \
+    setcap cap_dac_override+ep /usr/bin/find 2>/dev/null || true
 
 ENV NODE_ENV=production \
     IPFS_GATEWAY='https://ipfs.io/' \

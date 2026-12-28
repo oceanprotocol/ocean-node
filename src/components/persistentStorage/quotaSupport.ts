@@ -342,6 +342,9 @@ export async function applyProjectQuota(
     // New files created afterwards inherit the id from their +P-tagged parent dir. On a freshly
     // created empty bucket step (2) still tags the single root dir. argv only (no shell); `find`'s
     // own -exec runs chattr directly, so bucket ids / paths cannot inject commands.
+    // NOTE: `find` itself must traverse the subtree, including workload-created root-owned
+    // 0700/0000 dirs, so the shipped image grants it CAP_DAC_OVERRIDE (see Dockerfile) — without it
+    // the walk exits non-zero on such a dir, failing the apply and quarantining a valid bucket.
     if (!alreadyTagged) {
       await run('chattr', ['-R', '-p', String(projectId), absolute])
       await run('find', [absolute, '-type', 'd', '-exec', 'chattr', '+P', '{}', '+'])

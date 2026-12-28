@@ -532,31 +532,49 @@ export class PersistentStorageUpdateBucketHandler extends CommandHandler {
     try {
       const storage = requirePersistentStorage(this)
       const ownerNormalized = getAddress(isAuthRequestValid.consumerAddress)
-      const label = await storage.updateBucketLabel(
-        task.bucketId,
-        task.label,
-        ownerNormalized
-      )
-      const result: {
-        bucketId: string
-        label: string | null
-        accessLists?: AccessList[]
-        writeAccessLists?: AccessList[]
-      } = { bucketId: task.bucketId, label }
-      // Owner-only read/write access-list update (PATCH): only touched when a list is provided.
-      if (task.accessLists !== undefined || task.writeAccessLists !== undefined) {
-        const lists = await storage.updateBucketAccessLists(
+      // Serialize the whole label + access-list read-merge-write under the per-bucket lock.
+      // updateBucketAccessLists snapshots BOTH ACL columns, fills omitted fields from the snapshot,
+      // then rewrites both — so two concurrent PATCHes without this lock could lose an update (B's
+      // merged write resurrecting a list A just cleared). The lock also makes an ACL change mutually
+      // exclusive with a pay/extend/sweep on the same bucket (same lock).
+      if (!tryLockBucket(task.bucketId)) {
+        return {
+          stream: null,
+          status: {
+            httpStatus: 409,
+            error: 'Another operation for this bucket is in progress — retry shortly'
+          }
+        }
+      }
+      try {
+        const label = await storage.updateBucketLabel(
           task.bucketId,
-          task.accessLists,
-          task.writeAccessLists,
+          task.label,
           ownerNormalized
         )
-        result.accessLists = lists.accessLists
-        result.writeAccessLists = lists.writeAccessLists
-      }
-      return {
-        stream: Readable.from(JSON.stringify(result)),
-        status: { httpStatus: 200, error: null }
+        const result: {
+          bucketId: string
+          label: string | null
+          accessLists?: AccessList[]
+          writeAccessLists?: AccessList[]
+        } = { bucketId: task.bucketId, label }
+        // Owner-only read/write access-list update (PATCH): only touched when a list is provided.
+        if (task.accessLists !== undefined || task.writeAccessLists !== undefined) {
+          const lists = await storage.updateBucketAccessLists(
+            task.bucketId,
+            task.accessLists,
+            task.writeAccessLists,
+            ownerNormalized
+          )
+          result.accessLists = lists.accessLists
+          result.writeAccessLists = lists.writeAccessLists
+        }
+        return {
+          stream: Readable.from(JSON.stringify(result)),
+          status: { httpStatus: 200, error: null }
+        }
+      } finally {
+        unlockBucket(task.bucketId)
       }
     } catch (e) {
       if (e instanceof PersistentStorageAccessDeniedError) {

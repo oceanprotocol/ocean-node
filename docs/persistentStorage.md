@@ -86,9 +86,9 @@ export interface AccessList {
 - **`accessLists`** — the **read/use** list. A member may read the bucket (list/download/checksum) and mount it **read-only** (`mode: "ro"`), and may use its files as compute inputs.
 - **`writeAccessLists`** — the **write** list. A member may additionally **upload/delete** and mount the bucket **read-write** (`mode: "rw"`), including as an `outputBucketId`. **Write implies read.**
 
-The **owner** always has full read + write access. A consumer on the read list only is **denied** a write/`rw` request (HTTP 403 / `PersistentStorageAccessDeniedError`). Both lists are set at bucket-create time and require [bucket sharing](#bucket-sharing-toggle) to be enabled; when sharing is off, only the owner can access the bucket at all.
+The **owner** always has full read + write access. A consumer on the read list only is **denied** a write/`rw` request (HTTP 403 / `PersistentStorageAccessDeniedError`). Both lists can be set at bucket-create time and later changed by the owner with the update command (`PATCH persistentStorage/buckets/:bucketId`, fields `accessLists` / `writeAccessLists` — see [Update bucket](#update-bucket-rename--access-lists)); a non-empty list requires [bucket sharing](#bucket-sharing-toggle) to be enabled. When sharing is off, only the owner can access the bucket at all.
 
-> **Upgrade note (read/write split).** Before this split a bucket had a **single** access list that governed read *and* write, so any shared member could upload, delete, or use the bucket as an `outputBucketId`. The write list is new, and buckets created by an older node upgrade with an **empty `writeAccessLists`** — so after upgrade **only the owner can write** to a pre-existing bucket. Previously-shared members will get **403** on upload/delete/output (and `serviceExtend`/`serviceRestart` for their running services that write to such a bucket will fail). Access lists are **fixed at bucket-create time** — the update command only changes the `label`, so there is no way to add writers to an existing bucket. To restore write sharing the owner must **create a new bucket** (with the intended members on its `writeAccessLists`), **copy** the existing files into it, and **repoint** workloads at the new `bucketId`. Note the file API exposes only flat, **top-level regular files** (a `fileName` can never contain `/`), so if an `rw` workload created nested directories in the old bucket, copy at the **host-directory** level to preserve them — an API-driven copy would miss the nested content. Services that mounted the old bucket must be **stopped and started again** with the new id (a service's `buckets` are fixed at `serviceStart` and cannot be changed by `serviceRestart`). This tightening is intentional (read-only sharing must not imply write); it only affects deployments that had sharing enabled with non-owner writers.
+> **Upgrade note (read/write split).** Before this split a bucket had a **single** access list that governed read *and* write, so any shared member could upload, delete, or use the bucket as an `outputBucketId`. The write list is new, and buckets created by an older node upgrade with an **empty `writeAccessLists`** — so after upgrade **only the owner can write** to a pre-existing bucket. Previously-shared members will get **403** on upload/delete/output (and `serviceExtend`/`serviceRestart` for their running services that write to such a bucket will fail). To restore write sharing the owner simply updates the bucket in place: `PATCH persistentStorage/buckets/:bucketId` with the intended members on `writeAccessLists` (bucket sharing must be enabled). The update takes effect on new operations (uploads, new mounts) immediately; there is **no need to create a new bucket or copy data**. (For already-running workloads a granted/revoked member takes effect on a running **service** within one bucket-policy tick, while a running **compute job** is not ACL-re-checked mid-run — it keeps its admitted access until it ends, bounded by `maxJobDuration`.) This tightening is intentional (read-only sharing must not imply write); it only affects deployments that had sharing enabled with non-owner writers, and only until the owner re-grants write.
 
 ### Bucket sharing toggle
 
@@ -132,8 +132,8 @@ Access checks happen at two levels:
 - **Create bucket**
   - Creates a bucket id (UUID), persists it in the `buckets` index with `owner` and `accessListJson`. On localfs it also creates a local directory and the node applies its configured [per-bucket disk quota](#per-bucket-disk-quotas) automatically; on s3 no object is created (the key prefix is implicit) but S3 reachability is verified first.
 
-- **Update bucket**
-  - Owner-gated change of a bucket's `label`.
+- **Update bucket (rename / access lists)**
+  - Owner-gated change of a bucket's `label` and/or its read/write **access lists** (`accessLists` / `writeAccessLists`) via `PATCH persistentStorage/buckets/:bucketId`. PATCH semantics: an omitted field is left unchanged, an empty array clears a list. Setting a non-empty list requires bucket sharing to be enabled. This is how an owner adds or removes readers/writers on an existing bucket — no need to recreate it.
 
 - **Mount whole buckets into compute/services**
   - Declare `buckets: [{ bucketId, mode }]` on compute/service start — see [Mounting whole buckets](#mounting-whole-buckets-into-compute-jobs-and-services). Supported on the localfs backend; not on s3.
@@ -189,15 +189,18 @@ The S3 backend has two layouts, selected by `options.mode`:
   a non-positive size — `max-size=0` would *lock* the bucket) that a paid-storage layer will call to
   apply a bucket's paid size.
 
-  > **`maxBucketSizeBytes` applies at create time only.** The node sets each real bucket's RGW quota
-  > **once, when the bucket is created**. Changing `maxBucketSizeBytes` (or
-  > `PERSISTENT_STORAGE_MAX_BUCKET_SIZE`) later affects only **buckets created after the change** —
-  > existing buckets keep the quota they were created with; the node does **not** re-apply the new value
-  > to them at startup. This is deliberate: once the paid-storage layer drives per-bucket sizes through
-  > `setBucketQuota`, a blanket startup re-apply of the node-wide value would clobber those per-bucket
-  > quotas. To change an existing bucket's cap, call the `setBucketQuota` seam for that bucket (or adjust
-  > its RGW quota directly with `radosgw-admin quota set`). Bucket deletion empties and removes the real bucket (so neither the bucket
-  nor its quota leaks); teardown is idempotent (a `NoSuchBucket` on retry is treated as already-gone).
+  > **`maxBucketSizeBytes` is re-applied at startup.** The node sets each real bucket's RGW quota at
+  > create time **and reconciles it on every startup** (`reconcileQuotas()`): for each `realBucket` row it
+  > re-applies the **recorded paid `sizeGB`** for a paid bucket, or the current **node-wide**
+  > `maxBucketSizeBytes` for an unsized (free/legacy) bucket. Two consequences follow. First, changing
+  > `maxBucketSizeBytes` (or `PERSISTENT_STORAGE_MAX_BUCKET_SIZE`) **does** alter existing *unsized*
+  > buckets — the new value is re-applied to them at the next restart (paid buckets keep their own
+  > `sizeGB`-derived cap, since reconcile reads it from the row, so the node-wide value never clobbers a
+  > paid quota). Second, a cap you set by hand on an unsized bucket with `radosgw-admin quota set` is
+  > **overwritten by the node-wide value at the next restart**; to give a single bucket a durable
+  > different cap, record it as that bucket's paid `sizeGB` (call the `setBucketQuota` seam / buy a pack)
+  > rather than editing RGW directly. Bucket deletion empties and removes the real bucket (so neither the
+  > bucket nor its quota leaks); teardown is idempotent (a `NoSuchBucket` on retry is treated as already-gone).
 
   > **Note:** `deleteBucket` is currently an **internal seam** — there is no delete route/caller on this
   > branch; it is exercised by tests and will be driven by the paid-buckets sweep once that lands. A
@@ -233,10 +236,18 @@ Practical consequences:
 - **`realBucket` mode hard-enforces per bucket, but eventually.** The cap is real (RGW refuses writes
   once a bucket is over quota), but not byte-exact in time: treat `maxBucketSizeBytes` as a tight
   ceiling, not an instantaneous cutoff. Lower `rgw_bucket_quota_ttl` on the cluster to tighten it.
-- **Compute `rw` mounts** are admitted on S3 because host-disk growth is bounded by rclone streaming +
-  a `vfs-cache-max-size` cap (see [S3 + compute mounting](#s3--compute-mounting-phase-3)); the
-  *logical bucket* size is bounded by the backing store's quota — which, again, only actually exists
-  per-bucket in `realBucket` mode.
+- **Compute `rw` mounts** are admitted on S3 because write-only data streams to the remote and the
+  read+write VFS cache is given a `vfs-cache-max-size` sized from the job's disk reservation (see
+  [S3 + compute mounting](#s3--compute-mounting-phase-3)); the *logical bucket* size is bounded by
+  the backing store's quota — which, again, only actually exists per-bucket in `realBucket` mode.
+  > **Host-side cache is a SOFT bound.** `vfs-cache-max-size` is a target rclone enforces by evicting
+  > *closed, clean* cache items; it cannot reclaim a file a workload holds **open read-write** or
+  > **dirty** (not-yet-uploaded) data, so a writer can transiently grow the plugin's VFS cache past
+  > the reservation. Those bytes live in the rclone **plugin container**, outside the job's disk
+  > accounting. The node treats this as a soft bound and does **not** reject `rw` S3 mounts for it;
+  > an operator who needs a hard guarantee should place the volume plugin's cache directory on its own
+  > disk-quota'd / isolated filesystem as part of the plugin deployment. Read-only mounts stream and
+  > do not buffer dirty data, so they are unaffected.
 
 #### Setting up Ceph RGW for `realBucket` mode
 
@@ -651,7 +662,7 @@ The profile is **allow-default** by necessity: a conditional `ioctl` deny only b
 >
 > Note that if a compute environment's advanced configuration already supplies its own `seccomp=` security option, the node does **not** add the bucket-quota guard on top (a container takes a single seccomp profile — the operator's is assumed to already be hardened). Operators who set a custom `seccomp=` on such an environment must include the project-id / inode-flag `ioctl` denials (`FS_IOC_FSSETXATTR`, `FS_IOC_SETFLAGS`, `FS_IOC32_SETFLAGS`) **and a name-deny of `file_setattr`** in that profile themselves.
 
-> A workload can also plant a symlink, an immutable file, or a very large number of files in its own `rw` bucket, which makes the node's `chattr -R` (re)tagging fail or time out. Such a bucket is **quarantined** at startup rather than aborting the node: the node still boots and serves every other bucket. **Under `PERSISTENT_STORAGE_QUOTA_ENFORCED=true`** the quarantine covers **node-mediated writes and newly-established mounts**: the upload API re-verifies the cap on each attempt and **refuses** the write until the bucket can be capped again, and a new `rw` bucket mount is likewise refused. That keeps one tenant from bricking an enforced node's startup without dropping the hard-cap guarantee for every write the node still gates. It does **not** retroactively cap a *live* mount that predates the quarantine — e.g. a service container resumed across the same restart that quarantined the bucket keeps writing through its existing `rw` bind until it stops (a kernel project tag cannot be forced onto an already-running mount). When enforcement is **off** the node is best-effort: a reconcile failure was never fatal in that mode, and uploads to such a bucket **bypass the quarantine recheck entirely and proceed unverified and uncapped** (the upload API does not `du`-measure them), exactly as for any bucket on a node without quota support.
+> A workload can also plant a symlink, an immutable file, or a very large number of files in its own `rw` bucket, which makes the node's `chattr -R` (re)tagging fail or time out. Such a bucket is **quarantined** at startup rather than aborting the node: the node still boots and serves every other bucket. **Under `PERSISTENT_STORAGE_QUOTA_ENFORCED=true`** the quarantine covers **node-mediated writes and newly-established mounts**: the upload API re-verifies the cap on each attempt and **refuses** the write until the bucket can be capped again, and a new `rw` bucket mount is likewise refused. That keeps one tenant from bricking an enforced node's startup without dropping the hard-cap guarantee for every write the node still gates. It does **not** retroactively cap a *live* mount that predates the quarantine — e.g. a service container resumed across the same restart that quarantined the bucket keeps writing through its existing `rw` bind until it stops (a kernel project tag cannot be forced onto an already-running mount). When enforcement is **off** the node is best-effort **for free / node-wide-quota buckets**: a reconcile failure was never fatal in that mode, and uploads to such a bucket **bypass the quarantine recheck entirely and proceed unverified and uncapped** (the upload API does not `du`-measure them), exactly as for any bucket on a node without quota support. **A paid, sized bucket is the exception**: because the owner paid for a specific `sizeGB`, its cap is enforced on upload **even when `PERSISTENT_STORAGE_QUOTA_ENFORCED` is off** — the upload API re-verifies the cap and refuses the write while the bucket is quarantined or has no applied cap, and a create-time cap failure quarantines the paid bucket so that recheck fires. This prevents an owner from storing more than they paid for; it does not change free-bucket best-effort behaviour.
 
 #### XFS
 
@@ -810,8 +821,13 @@ Set `pricing` to switch the node to **paid mode**:
     "deleteGraceDays": 7,                      // read-only grace after expiry before deletion (default 7)
     "maxValidityDays": 365                     // most validity a bucket may hold ahead of now (default 365)
   },
-  "maxBucketsPerOwner": 0                      // cap on buckets per owner; 0 = unlimited (default). Applies
+  "maxBucketsPerOwner": 50                     // cap on buckets per owner; 0 = unlimited (default). Applies
                                               // in both free and paid mode; bounds abuse via repeated creates.
+                                              // NOTE: a public (ungated) free pack like "free-1gb-30d" above
+                                              // REQUIRES a non-zero cap here (config validation rejects the
+                                              // 0 + public-free-pack pairing), else one address could create
+                                              // unlimited free buckets. Gate the free pack with an accessList
+                                              // instead if you want an unlimited (0) cap.
 }
 ```
 

@@ -88,9 +88,17 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
   private readonly realBucketMode: boolean
   private adminClient: RgwAdminClient | null = null
 
-  constructor(node: OceanNode, buckets: BucketRegistry) {
+  constructor(
+    node: OceanNode,
+    buckets: BucketRegistry,
+    configOverride?: OceanNodeConfig
+  ) {
     super(node, buckets)
-    this.config = node.getConfig()
+    // Snapshot the config at construction (default: the live config). A `configOverride` lets
+    // pushConfig build this backend against the CANDIDATE config to validate init() (endpoint /
+    // credentials / bucket / layout) before the candidate is published — init() reads only this
+    // snapshot (this.options + this.config.allowedPrivateUrlRanges), never the live config.
+    this.config = configOverride ?? node.getConfig()
     this.options = this.config.persistentStorage.options as PersistentStorageS3Options
     this.prefix = (this.options.objectKey ?? '').replace(/^\/+|\/+$/g, '')
     this.realBucketMode = this.options.mode === 'realBucket'
@@ -1036,8 +1044,8 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
   // mirrors the localfs method: mode-aware ACL, then the whole bucket prefix mounted at the fixed
   // convention target `/data/persistentStorage/<bucketId>` (files resolve at <target>/<fileName>, the
   // same path localfs produces). The compute engine materialises the returned volume descriptor into a
-  // per-job rclone volume and, for an rw mount, caps its VFS cache from the job disk quota — so host
-  // disk is bounded without a kernel quota (see canBoundRwMounts / materializePersistentStorageMount).
+  // per-job rclone volume and, for an rw mount, sets `vfs-cache-max-size` from the job disk quota —
+  // a SOFT target on the plugin's steady-state cache, not a hard host-disk bound (see canBoundRwMounts).
   async getDockerBucketMountObject(
     bucketId: string,
     consumerAddress: string,
@@ -1059,12 +1067,20 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     )
   }
 
-  // S3 bounds an rw whole-bucket mount without a kernel quota: write-only files stream straight to
-  // the remote and the read+write VFS cache is capped from the job disk quota
-  // (materializePersistentStorageMount sets vfs-cache-max-size), so host disk cannot fill. The logical
-  // bucket size is bounded by the backing store's quota: in `prefix` mode by the shared bucket's remote
-  // quota (a global cap), and in `realBucket` mode by the per-bucket hard quota the node itself sets via
-  // the RGW Admin Ops API at create time (guaranteed > 0 by the constructor/schema).
+  // S3 admits an rw whole-bucket mount without a kernel quota: writes stream to the remote and the
+  // read+write VFS cache gets `vfs-cache-max-size` set from the job disk quota
+  // (materializePersistentStorageMount).
+  //
+  // CAVEAT (host-side cache is a SOFT bound): `vfs-cache-max-size` is a target rclone enforces by
+  // periodically evicting CLOSED, CLEAN cache items. It cannot reclaim a file the workload holds
+  // OPEN read-write, nor DIRTY (not-yet-uploaded) data, so a writable mount can transiently grow the
+  // plugin's VFS cache past the reservation. Those bytes live in the rclone PLUGIN container —
+  // outside the job's disk accounting — and need not have reached the remote quota yet. By design we
+  // treat this as a soft bound and leave HARD isolation of the plugin cache (its own disk-quota'd /
+  // isolated filesystem) to the operator's volume-plugin deployment, rather than rejecting rw mounts.
+  // The logical bucket SIZE is still bounded by the backing store's quota: in `prefix` mode by the
+  // shared bucket's remote quota (a global cap), and in `realBucket` mode by the per-bucket hard quota
+  // the node sets via the RGW Admin Ops API at create time (guaranteed > 0 by the constructor/schema).
   public canBoundRwMounts(): boolean {
     return true
   }
@@ -1121,6 +1137,30 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     return this.openObjectStream(s3Bucket, bucketId, fileName, offset)
   }
 
+  /**
+   * S3 override of the base getFileInfo + getReadableStream composition: read the size and
+   * lastModified from the SAME GetObject response that yields the body, so the download handler's
+   * Content-Length / Content-Range headers describe exactly the bytes being streamed. The base
+   * default issues a separate HEAD then a GET — a TOCTOU on a writable bucket where a concurrent
+   * re-upload between the two makes the headers describe a different object than the body.
+   */
+  async getReadableStreamWithInfo(
+    bucketId: string,
+    fileName: string,
+    consumerAddress?: string,
+    offset: number = 0
+  ): Promise<{ stream: NodeJS.ReadableStream; size: number; lastModified: number }> {
+    const s3Bucket = await this.ensureBucketExists(bucketId)
+    if (!consumerAddress) {
+      throw new Error(
+        'Access denied: consumerAddress is required to access persistent storage'
+      )
+    }
+    await this.assertConsumerAllowedForBucket(consumerAddress, bucketId)
+    PersistentStorageS3.validateFileName(fileName)
+    return this.openObjectStreamWithInfo(s3Bucket, bucketId, fileName, offset)
+  }
+
   /** Open a GetObject body as a readable stream, with an optional byte offset (Range). */
   private async openObjectStream(
     s3Bucket: string,
@@ -1128,6 +1168,22 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     fileName: string,
     offset: number = 0
   ): Promise<Readable> {
+    return (await this.openObjectStreamWithInfo(s3Bucket, bucketId, fileName, offset))
+      .stream
+  }
+
+  /**
+   * One GetObject that returns the body AND the object's size + lastModified from the same response,
+   * so a caller can report headers that match the streamed bytes without a second request. For a
+   * ranged read (offset > 0) ContentLength is only the range length, so the TOTAL object size is
+   * taken from ContentRange ("bytes start-end/total"); for a full read ContentLength is the size.
+   */
+  private async openObjectStreamWithInfo(
+    s3Bucket: string,
+    bucketId: string,
+    fileName: string,
+    offset: number = 0
+  ): Promise<{ stream: Readable; size: number; lastModified: number }> {
     const client = await this.getClient()
     try {
       const resp = await client.send(
@@ -1141,7 +1197,13 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       if (!resp.Body) {
         throw new Error('S3 GetObject returned no body')
       }
-      return resp.Body as Readable
+      let size = resp.ContentLength ?? 0
+      if (offset > 0 && resp.ContentRange) {
+        const total = parseInt(resp.ContentRange.split('/')[1] ?? '', 10)
+        if (Number.isFinite(total)) size = total
+      }
+      const lastModified = resp.LastModified ? resp.LastModified.getTime() : Date.now()
+      return { stream: resp.Body as Readable, size, lastModified }
     } catch (e: any) {
       if (e instanceof Error && e.message === 'S3 GetObject returned no body') {
         throw e

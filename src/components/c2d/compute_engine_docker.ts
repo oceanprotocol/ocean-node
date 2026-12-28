@@ -3125,15 +3125,19 @@ export class C2DEngineDocker extends C2DEngine {
     }
     const volName = `${ownerId}-psvol-${tag}`
     const driver = mount.VolumeOptions.DriverConfig
-    // Bound the volume-plugin (rclone) VFS cache for a WRITABLE mount. Even in vfs-cache-mode
-    // 'minimal' a file opened read+write is buffered to the plugin's cache dir (and 'writes'/'full'
-    // buffer all writes); that cache lives in the plugin container, NOT the job volume, so it is
-    // not counted against the C2D disk quota and could otherwise fill host disk with data that is
-    // never uploaded. Cap it to the owner's disk reservation so rclone evicts already-uploaded data
-    // to stay under it. The per-job quota takes precedence over any operator-configured
-    // `vfsCacheMaxSize` fallback that the backend may have set in the driver options; that fallback
-    // is left in place only when there is no reservation (diskQuotaGB <= 0, e.g. a service with no
-    // disk resource). Read-only inputs are streamed, so their cache is negligible and left as is.
+    // Set a SOFT bound on the volume-plugin (rclone) VFS cache for a WRITABLE mount. Even in
+    // vfs-cache-mode 'minimal' a file opened read+write is buffered to the plugin's cache dir (and
+    // 'writes'/'full' buffer all writes); that cache lives in the plugin container, NOT the job
+    // volume, so it is not counted against the C2D disk quota. Setting vfs-cache-max-size to the
+    // owner's disk reservation makes rclone evict CLOSED, CLEAN (already-uploaded) items to stay near
+    // it — but it is a soft target, NOT a hard host-disk cap: rclone cannot reclaim a file held open
+    // read-write or DIRTY data, so a writer can transiently exceed the reservation. Hard isolation of
+    // the plugin cache (its own quota'd filesystem) is left to the operator's plugin deployment (see
+    // PersistentStorageS3.canBoundRwMounts). The per-job quota takes precedence over any
+    // operator-configured `vfsCacheMaxSize` fallback that the backend may have set in the driver
+    // options; that fallback is left in place only when there is no reservation (diskQuotaGB <= 0,
+    // e.g. a service with no disk resource). Read-only inputs are streamed, so their cache is
+    // negligible and left as is.
     const driverOptions: Record<string, string> = { ...(driver.Options ?? {}) }
     if (!mount.ReadOnly && diskQuotaGB > 0) {
       driverOptions['vfs-cache-max-size'] = `${diskQuotaGB}G`
@@ -3158,7 +3162,9 @@ export class C2DEngineDocker extends C2DEngine {
     }
     // The volume is pre-created here with its driver + options, so the mount only references it by
     // name (no VolumeOptions on the mount itself). The PS_VOLUME_LABEL lets cleanup find it later.
-    const created = await this.createDockerVolume(
+    // `createDockerVolume` returns `{ created, quotaApplied }` — a truthy object even on failure,
+    // so the failure must be read off `created`, not the result object (which would always pass).
+    const { created } = await this.createDockerVolume(
       {
         Name: volName,
         Driver: driver.Name,
@@ -5930,6 +5936,14 @@ export class C2DEngineDocker extends C2DEngine {
         AutoRemove: true,
         CapDrop: ['ALL'],
         SecurityOpt: ['no-new-privileges'],
+        // The image is TENANT-controlled, so its `chmod` could be a trojan. The resource caps below
+        // bound cpu/memory/pids but NOT disk, so without this a malicious chmod could fill the
+        // container's writable layer (shared host disk) within the timeout. ReadonlyRootfs makes the
+        // root filesystem read-only: the only writable path is the mounted cache volume (the chmod
+        // target), so there is no writable layer to fill. `chmod` writes only inode metadata on that
+        // volume and needs no rootfs writes; an image whose chmod somehow does will just fail and fall
+        // through to the next candidate image.
+        ReadonlyRootfs: true,
         Memory: SERVICE_CACHE_CHMOD_MEMORY_BYTES,
         NanoCpus: SERVICE_CACHE_CHMOD_NANO_CPUS,
         PidsLimit: SERVICE_CACHE_CHMOD_PIDS_LIMIT

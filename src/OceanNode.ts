@@ -309,7 +309,32 @@ export class OceanNode {
     }
     const next = createPersistentStorage(this, this.db?.buckets)
     await next.init()
+    // Reconcile quotas on the NEW backend BEFORE it goes live, mirroring startup. `init()` is a no-op
+    // for localfs, so without this the replacement would start with an EMPTY quarantine set: a bucket
+    // that startup could not cap (and quarantined) would silently lose its quarantine across the swap,
+    // and the next owner upload would take the "dir exists → skip" fast path and write UNCAPPED.
+    // reconcileQuotas() re-applies each bucket's cap from its recorded size and re-quarantines any it
+    // cannot cap (localfs), and re-applies RGW quotas (s3) — so write-denial is preserved for every
+    // bucket that cannot be capped. A throw here (e.g. enforced + reconcile could not run) propagates
+    // so the pushConfig caller rolls the swap back rather than going live with an uncapped backend.
+    await next.reconcileQuotas()
     this.persistentStorage = next
+  }
+
+  /**
+   * Build a persistent-storage backend bound to a CANDIDATE config and validate it (S3: init() =
+   * SSRF + HeadBucket/ListBuckets + layout; localfs: folder) WITHOUT making anything live. Used by
+   * admin pushConfig as a pre-commit gate: a configuration whose backend cannot be validated is
+   * rejected before the config is published, so a rejected push never goes live during validation.
+   * Throws on failure. Read-only — it does not reconcile/apply quotas (that happens on the live swap
+   * in reloadPersistentStorage).
+   */
+  public async validatePersistentStorageConfig(
+    candidateConfig: OceanNodeConfig
+  ): Promise<void> {
+    if (!candidateConfig?.persistentStorage?.enabled) return
+    const candidate = createPersistentStorage(this, this.db?.buckets, candidateConfig)
+    await candidate.init()
   }
 
   /**
