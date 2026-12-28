@@ -912,6 +912,51 @@ describe('Persistent storage — completion marker across re-walks (CodeRabbit)'
       ).to.not.include(bid)
     })
   }
+
+  // #25 / LocalFS:1031 — a listing failure means NO bucket is reconciled. In paid (or enforced) mode
+  // that must FAIL CLOSED (throw) so the startup / reload caller refuses rather than serving a paid
+  // bucket uncapped. reconcileQuotas is the seam src/index.ts relies on for the startup fail-closed.
+  it('reconcile FAILS CLOSED (throws) on a listing failure in PAID mode (#25 / LocalFS:1031)', async () => {
+    setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType: 'ext4', mountPoint: folder })
+    cfg.persistentStorage.pricing = {
+      packs: {
+        '8996': [
+          {
+            feeToken: '0x0000000000000000000000000000000000000001',
+            packs: [{ id: 'p10', sizeGB: 10, durationDays: 30, price: 1 }]
+          }
+        ]
+      },
+      deleteGraceDays: 7,
+      maxValidityDays: 365
+    }
+    expect(backend.isPaidMode()).to.equal(true)
+    registry.listAllBuckets = () => Promise.reject(new Error('registry read failed'))
+    let threw = false
+    try {
+      await backend.reconcileQuotas()
+    } catch {
+      threw = true
+    }
+    expect(threw, 'paid-mode reconcile must throw on a listing failure').to.equal(true)
+  })
+
+  it('reconcile is best-effort (no throw) on a listing failure when neither paid nor enforced', async () => {
+    setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType: 'ext4', mountPoint: folder })
+    // no pricing ⇒ not paid; quotaEnforced stays false
+    expect(backend.isPaidMode()).to.equal(false)
+    registry.listAllBuckets = () => Promise.reject(new Error('registry read failed'))
+    let threw = false
+    try {
+      await backend.reconcileQuotas()
+    } catch {
+      threw = true
+    }
+    expect(
+      threw,
+      'best-effort reconcile must not throw when neither paid nor enforced'
+    ).to.equal(false)
+  })
 })
 
 // Paid-mode per-bucket quota (B1): a bucket's kernel disk cap is derived from its paid `sizeGB`, so

@@ -553,6 +553,11 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       row.realBucketName ?? this.legacyRealBucketName(bucketId),
       maxSizeBytes
     )
+    // The cap was applied successfully for THIS bucket: lift any quarantine from a prior failed apply
+    // (e.g. a transient reconcile failure). A paid upgrade must restore writability immediately — not
+    // leave a now-capped, paid bucket upload-blocked until the next reconcile or a restart. Only reached
+    // when setBucketQuotaByName resolved; a failed apply throws above and the quarantine is kept.
+    this.quotaReconcileFailed.delete(bucketId)
   }
 
   /** Apply the hard quota to an already-resolved real bucket name (the self-call seam at create/upgrade
@@ -597,10 +602,13 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     try {
       rows = await this.dbListAllBuckets()
     } catch (e: any) {
-      CORE_LOGGER.error(
-        `PersistentStorageS3 realBucket quota reconcile: cannot list buckets (${e?.name ?? 'Error'})`
+      // realBucket mode caps EVERY bucket via the RGW hard quota; if we cannot even enumerate the
+      // buckets we cannot prove any of them is capped. FAIL CLOSED (throw) so the startup / reload
+      // caller refuses rather than running with possibly-uncapped PAID buckets. Mirrors the localfs
+      // reconcile. (Per-bucket apply failures below are non-fatal: they quarantine that one bucket.)
+      throw new Error(
+        `PersistentStorageS3 realBucket quota reconcile: cannot list buckets: ${e?.message ?? e}`
       )
-      return
     }
     const nodeWide = this.getPerBucketQuotaBytes()
     let applied = 0

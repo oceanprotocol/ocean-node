@@ -13,7 +13,8 @@ import { PersistentStorageS3 } from '../../components/persistentStorage/Persiste
 import type { RgwAdminClient } from '../../components/persistentStorage/rgwAdminClient.js'
 import {
   BucketIdConflictError,
-  PersistentStorageAccessDeniedError
+  PersistentStorageAccessDeniedError,
+  PersistentStorageQuotaExceededError
 } from '../../components/persistentStorage/PersistentStorageFactory.js'
 import { PersistentStorageConfigSchema } from '../../utils/config/schemas.js'
 import { isValidRealBucketPrefix } from '../../components/persistentStorage/realBucketNaming.js'
@@ -1641,6 +1642,74 @@ describe('PersistentStorageS3 realBucket mode (Ceph RGW per-bucket quota)', () =
       expect(threw, `size ${bad} must be rejected`).to.equal(true)
     }
     expect(admin.calls).to.have.length(0) // never forwarded to the admin client
+  })
+
+  // ---- #19 / #25 / S3:621 / S3:631 : quarantine + fail-closed reconcile regression tests ----
+
+  it('reconcile quarantines a bucket whose quota apply fails, and uploadFile then REFUSES it (#19)', async () => {
+    const { backend, registry, admin } = makeRealBucketBackend()
+    const bucketId = await seedBucket(registry, OWNER, [], REAL('x'))
+    // RGW rejects the per-bucket quota apply → that bucket must be quarantined, not left uncapped.
+    admin.setBucketQuota = async () => {
+      throw new Error('RGW admin down')
+    }
+    await backend.reconcileQuotas()
+    expect(backend.getQuarantinedBuckets()).to.include(bucketId)
+    // A write to the quarantined (uncapped) bucket is refused BEFORE any S3 call.
+    let err: any
+    try {
+      await backend.uploadFile(bucketId, FILE, Readable.from(Buffer.from('x')), OWNER)
+    } catch (e) {
+      err = e
+    }
+    expect(err).to.be.instanceOf(PersistentStorageQuotaExceededError)
+  })
+
+  it('a successful setBucketQuota clears the quarantine so a paid upgrade restores writes (S3:621)', async () => {
+    const { backend, registry, admin } = makeRealBucketBackend()
+    const bucketId = await seedBucket(registry, OWNER, [], REAL('x'))
+    admin.setBucketQuota = async () => {
+      throw new Error('RGW admin down')
+    }
+    await backend.reconcileQuotas()
+    expect(backend.getQuarantinedBuckets()).to.include(bucketId)
+    // RGW recovers; a paid upgrade applies the cap directly. That success MUST lift the quarantine
+    // immediately — not leave the paid bucket upload-blocked until the next reconcile / a restart.
+    admin.setBucketQuota = async () => {}
+    await backend.setBucketQuota(bucketId, 5 * GiB)
+    expect(backend.getQuarantinedBuckets()).to.not.include(bucketId)
+  })
+
+  it('a later successful reconcile clears a prior quarantine', async () => {
+    const { backend, registry, admin } = makeRealBucketBackend()
+    const bucketId = await seedBucket(registry, OWNER, [], REAL('x'))
+    let fail = true
+    admin.setBucketQuota = async () => {
+      if (fail) throw new Error('RGW admin down')
+    }
+    await backend.reconcileQuotas()
+    expect(backend.getQuarantinedBuckets()).to.include(bucketId)
+    fail = false
+    await backend.reconcileQuotas()
+    expect(backend.getQuarantinedBuckets()).to.not.include(bucketId)
+  })
+
+  it('reconcile FAILS CLOSED (throws) when buckets cannot be listed (S3:631)', async () => {
+    const { backend, registry } = makeRealBucketBackend()
+    // Cannot enumerate → cannot prove any paid bucket is capped → must throw so startup refuses.
+    registry.listAllBuckets = async () => {
+      throw new Error('registry read failed')
+    }
+    let threw = false
+    try {
+      await backend.reconcileQuotas()
+    } catch {
+      threw = true
+    }
+    expect(
+      threw,
+      'reconcile must throw on a listing failure in realBucket mode'
+    ).to.equal(true)
   })
 
   it('maps RGW TooManyBuckets to a clear bucket-limit error (and leaves no registry row)', async () => {

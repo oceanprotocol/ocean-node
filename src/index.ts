@@ -197,12 +197,17 @@ async function checkAndApplyPersistentStorageQuota(
       await storage.reconcileQuotas()
     } catch (e) {
       const detail = e instanceof Error ? e.message : String(e)
-      // Under enforcement an incomplete reconcile (a bucket that could not be hard-capped) is
-      // fatal: the node must not run with uncapped buckets. Best-effort otherwise.
-      if (enforced) {
+      // An incomplete reconcile (a bucket that could not be hard-capped, or buckets that could not be
+      // enumerated at all) is fatal both under ENFORCEMENT and in PAID mode: a paid bucket must never
+      // be writable without the cap the tenant purchased. reconcileQuotas throws in exactly those two
+      // cases, so honor it here — otherwise the throw is swallowed and startup continues with a
+      // possibly-uncapped paid bucket (uploadFile would take the "dir exists → skip" path). Best-effort
+      // only when neither enforced nor paid.
+      if (enforced || storage.isPaidMode()) {
         OCEAN_NODE_LOGGER.error(
-          `FATAL: PERSISTENT_STORAGE_QUOTA_ENFORCED is on but quota reconcile failed: ${detail}. ` +
-            `Refusing to start.`
+          `FATAL: quota reconcile failed in ${
+            enforced ? 'enforced' : 'paid'
+          } mode: ${detail}. Refusing to start.`
         )
         await flushLogs()
         process.exit(1)
@@ -405,15 +410,18 @@ if (config.persistentStorage?.enabled && config.persistentStorage.type === 's3')
       // runs in checkAndApplyPersistentStorageQuota (which returns early for non-localfs backends),
       // so S3 would otherwise never self-heal a bucket whose paid-size quota apply failed at
       // create/upgrade — leaving a tenant capped below what they paid for. No-op in prefix mode.
-      await storage
-        .reconcileQuotas()
-        .catch((e: any) =>
-          OCEAN_NODE_LOGGER.error(
-            `S3 persistent storage quota reconcile failed at startup: ${
-              e instanceof Error ? e.message : String(e)
-            }`
-          )
+      try {
+        await storage.reconcileQuotas()
+      } catch (e: any) {
+        // realBucket reconcile throws only when it cannot enumerate buckets (so it cannot prove the
+        // paid RGW caps are applied). Rethrow to the outer handler, which fails closed (exit 1) — the
+        // node must not serve possibly-uncapped paid buckets. Prefix mode returns early and never throws.
+        throw new Error(
+          `S3 persistent storage quota reconcile failed at startup: ${
+            e instanceof Error ? e.message : String(e)
+          }`
         )
+      }
     }
   } catch (e) {
     OCEAN_NODE_LOGGER.error(
