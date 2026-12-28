@@ -292,4 +292,63 @@ describe('PersistentStorageDownloadFileHandler Range/offset support', () => {
     expect(res.status.httpStatus).to.not.be.oneOf([200, 206, 416])
     expect(res.stream).to.equal(null)
   })
+
+  // S3-backed behaviour (#21): unlike localfs — where getReadableStreamWithInfo returns the size and
+  // the handler's own offset>=size check yields 416 — the S3 backend learns the object size only from
+  // the ranged GetObject, which THROWS InvalidRange ("not satisfiable") for an offset at/past EOF,
+  // BEFORE the handler's size check. The handler must map that thrown error to 416, not 500. Drive the
+  // handler over a storage stub that reproduces the S3 throw.
+  it('maps an S3-style InvalidRange throw (offset at/past EOF) to 416, not 500', async () => {
+    const size = content.length
+    const s3Storage: any = {
+      getReadableStreamWithInfo: (
+        _b: string,
+        _f: string,
+        _o: string,
+        offset?: number
+      ) => {
+        if (typeof offset === 'number' && offset >= size) {
+          // exactly what PersistentStorageS3 throws for an unsatisfiable range
+          const e: any = new Error('Requested range not satisfiable')
+          e.name = 'InvalidRange'
+          return Promise.reject(e)
+        }
+        return Promise.resolve({
+          stream: Readable.from([content.subarray(offset ?? 0)]),
+          size
+        })
+      }
+    }
+    const s3Node = {
+      getConfig: () => ({ persistentStorage: { enabled: true, type: 's3' } }),
+      getPersistentStorage: () => s3Storage
+    } as unknown as OceanNode
+    const s3Handler = new PersistentStorageDownloadFileHandler(s3Node)
+    s3Handler.verifyParamsAndRateLimits = () =>
+      Promise.resolve({ stream: null, status: { httpStatus: 200, error: null } })
+    s3Handler.validateTokenOrSignature = () =>
+      Promise.resolve({
+        stream: null,
+        status: { httpStatus: 200, error: null },
+        consumerAddress: owner
+      } as any)
+    const req = (offset: number) =>
+      s3Handler.handle({
+        command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_DOWNLOAD_FILE,
+        consumerAddress: owner,
+        signature: '0x',
+        nonce: '1',
+        bucketId,
+        fileName,
+        offset
+      } as any)
+
+    const atEof = await req(size) // offset === size → unsatisfiable (S3 throws)
+    expect(atEof.status.httpStatus, 'offset==size (S3 throw) → 416 not 500').to.equal(416)
+    expect(atEof.stream).to.equal(null)
+    const beyond = await req(size + 10)
+    expect(beyond.status.httpStatus, 'offset>size → 416').to.equal(416)
+    const ok = await req(5) // valid range → 206
+    expect(ok.status.httpStatus, 'valid S3 range → 206').to.equal(206)
+  })
 })

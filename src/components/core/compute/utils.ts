@@ -573,8 +573,14 @@ export async function validateBucketMounts(
     // runtime installs that name-based deny, so it refuses the rw mount on such a kernel unless the
     // operator asserts a capable runtime. This concern is localfs-only — S3 has no kernel project id
     // to re-tag — so gate it on the kernel-quota state, not on canBoundRwMounts.
+    //
+    // Use hasPerBucketQuota() (the SAME predicate provisioning uses to decide a kernel cap applies),
+    // not getPerBucketQuotaBytes() > 0: in PAID mode the flat quota is 0 while per-bucket caps come
+    // from each bucket's paid sizeGB, so getPerBucketQuotaBytes() > 0 would wrongly SKIP this guard at
+    // admission even though provisioning WILL apply (and escapably-enforce) a kernel cap. S3 stays
+    // excluded because it never sets the quota runtime support (getQuotaRuntimeSupport()?.ok is false).
     const kernelQuota =
-      !!getQuotaRuntimeSupport()?.ok && persistentStorage.getPerBucketQuotaBytes() > 0
+      !!getQuotaRuntimeSupport()?.ok && persistentStorage.hasPerBucketQuota()
     if (kernelQuota) {
       const cfg = node.getConfig()
       const guardRelied = isBucketQuotaSeccompEnabled(cfg?.c2dBucketSeccompGuard, true)

@@ -55,9 +55,9 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
   // Captured effects of the fake node, reset per test.
   let advertised: string[]
   let cancelled: string[]
-  let reloadCalls: number
-  let reloadShouldFail: boolean
-  let validateShouldFail: boolean
+  let prepareCalls: number
+  let activateCalls: number
+  let prepareShouldFail: boolean
   // Resolves the moment the handler's fire-and-forget announce first calls advertiseString, so a
   // positive test can await the effect deterministically instead of racing a fixed delay.
   let advertiseGate: Promise<void>
@@ -99,18 +99,20 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
       // announce correctly computes an empty capability set.
       getPersistentStorage: () =>
         current.persistentStorage?.enabled ? PAID_STORAGE : null,
-      // Pre-commit validation seam the handler calls before publishing. Has its OWN failure flag,
-      // separate from reloadShouldFail: a pre-commit rejection short-circuits before setConfig/reload,
-      // whereas reloadShouldFail exercises the post-commit transient-failure + rollback path.
-      validatePersistentStorageConfig: () => {
-        if (validateShouldFail)
+      // Prepare seam: build + init + reconcile the candidate backend BEFORE publishing (no swap). The
+      // handler rejects before writing anything if this throws, so there is no post-publish rollback.
+      preparePersistentStorage: (candidate: OceanNodeConfig) => {
+        prepareCalls++
+        if (prepareShouldFail)
           return Promise.reject(new Error('candidate backend unreachable'))
-        return Promise.resolve()
+        return Promise.resolve(
+          candidate?.persistentStorage?.enabled ? PAID_STORAGE : null
+        )
       },
-      reloadPersistentStorage: () => {
-        reloadCalls++
-        if (reloadShouldFail) return Promise.reject(new Error('backend unreachable'))
-        return Promise.resolve()
+      // Swap seam: called synchronously right after setConfig. Counted here; the live backend is
+      // otherwise config-driven via getPersistentStorage above.
+      activatePersistentStorage: () => {
+        activateCalls++
       },
       getP2PNode: () => ({
         advertiseString: (content: string) => {
@@ -150,9 +152,9 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
     node = fakeOceanNode(await getConfiguration(true))
     advertised = []
     cancelled = []
-    reloadCalls = 0
-    reloadShouldFail = false
-    validateShouldFail = false
+    prepareCalls = 0
+    activateCalls = 0
+    prepareShouldFail = false
     advertiseGate = new Promise<void>((resolve) => {
       openAdvertiseGate = resolve
     })
@@ -172,13 +174,20 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
     options: { folder: storageFolder }
   })
 
-  it('fires p2pAnnounceStorage after a successful reload when persistentStorage changes', async () => {
+  it('prepares the backend, swaps it, and fires p2pAnnounceStorage when persistentStorage changes', async () => {
     const response = await new PushConfigHandler(node).handle({
       ...signedCommand(PROTOCOL_COMMANDS.PUSH_CONFIG),
       config: { persistentStorage: storageConfig() }
     })
     expect(response.status.httpStatus).to.equal(200)
-    expect(reloadCalls, 'reloadPersistentStorage called once').to.equal(1)
+    expect(
+      prepareCalls,
+      'preparePersistentStorage called once (before publish)'
+    ).to.equal(1)
+    expect(
+      activateCalls,
+      'activatePersistentStorage called once (swap after setConfig)'
+    ).to.equal(1)
 
     // The announce is fire-and-forget (the admin response must not block on a DHT walk), so await
     // the gate that opens on its first advertiseString call.
@@ -189,46 +198,35 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
     )
   })
 
-  it('does NOT re-announce when the change does not touch persistentStorage', async () => {
+  it('does NOT prepare/swap/re-announce when the change does not touch persistentStorage', async () => {
     const response = await new PushConfigHandler(node).handle({
       ...signedCommand(PROTOCOL_COMMANDS.PUSH_CONFIG),
       config: { rateLimit: 31 }
     })
     expect(response.status.httpStatus).to.equal(200)
     await settle()
-    expect(reloadCalls, 'no storage reload').to.equal(0)
+    expect(prepareCalls, 'no storage prepare').to.equal(0)
+    expect(activateCalls, 'no storage swap').to.equal(0)
     expect(advertised, 'no advertise').to.deep.equal([])
     expect(cancelled, 'no cancel').to.deep.equal([])
   })
 
-  it('rolls back and reconciles against the RESTORED config when the storage reload fails', async () => {
-    reloadShouldFail = true
+  it('rejects BEFORE publishing (no swap, no announce, config unchanged) when the candidate backend cannot be prepared', async () => {
+    prepareShouldFail = true
     const response = await new PushConfigHandler(node).handle({
       ...signedCommand(PROTOCOL_COMMANDS.PUSH_CONFIG),
       config: { persistentStorage: storageConfig() }
     })
     expect(response.status.httpStatus).to.equal(400)
-    expect(reloadCalls, 'reload was attempted').to.equal(1)
-    await settle()
-    // The reconcile runs after rollback, but the restored config (the base config has no
-    // persistentStorage) offers no storage, so it advertises the REJECTED candidate's keys nowhere
-    // and cancels nothing. The point is that it never advertises the rejected pack strings.
-    expect(advertised, 'the rejected candidate keys are never advertised').to.deep.equal(
-      []
-    )
-    expect(cancelled, 'nothing was tracked to cancel').to.deep.equal([])
-  })
-
-  it('rejects BEFORE publishing (no reload, no announce) when the candidate backend fails pre-commit validation', async () => {
-    validateShouldFail = true
-    const response = await new PushConfigHandler(node).handle({
-      ...signedCommand(PROTOCOL_COMMANDS.PUSH_CONFIG),
-      config: { persistentStorage: storageConfig() }
-    })
-    expect(response.status.httpStatus).to.equal(400)
-    // Pre-commit rejection short-circuits before setConfig: the live reload is never attempted and
-    // nothing is advertised — the config never went live, so there is no window and nothing to roll back.
-    expect(reloadCalls, 'reload never attempted on a pre-commit rejection').to.equal(0)
+    // Prepare runs BEFORE setConfig, so its failure short-circuits before anything is published: the
+    // backend is never swapped, the live config never changed (no window, nothing to roll back), and
+    // nothing is advertised. This is the whole point of prepare-then-activate.
+    expect(prepareCalls, 'prepare was attempted').to.equal(1)
+    expect(activateCalls, 'backend never swapped on a prepare failure').to.equal(0)
+    expect(
+      node.getConfig().persistentStorage,
+      'live config unchanged (candidate never published)'
+    ).to.equal(undefined)
     await settle()
     expect(advertised, 'nothing advertised when rejected before publish').to.deep.equal(
       []

@@ -9025,8 +9025,26 @@ export class C2DEngineDocker extends C2DEngine {
         if (holder) await this.archiveServiceOutputs(job, holder)
       }
       if (previous) {
-        await previous.remove({ force: true, v: true }).catch(() => {})
-        delete job.previousContainerId
+        // Only drop the retained-container reference when removal actually succeeds (or the container
+        // is already gone, 404). A non-404 failure means the old container still EXISTS — and still
+        // references the cache volume, blocking later wipes — so KEEP job.previousContainerId (it is
+        // persisted with the Error status below) for the next cleanup/restart to retry, instead of
+        // orphaning an untracked container.
+        try {
+          await previous.remove({ force: true, v: true })
+          delete job.previousContainerId
+        } catch (e: any) {
+          if (e?.statusCode === 404) {
+            delete job.previousContainerId
+          } else {
+            logDockerCleanupError(
+              e,
+              `restart ${serviceId}: failed-path old container remove (retained for retry): ${
+                e?.message ?? e
+              }`
+            )
+          }
+        }
       }
       await this.cleanupServiceDocker(container, network, serviceId)
       // Set once the new container was recorded (before it started), and it is gone now too.

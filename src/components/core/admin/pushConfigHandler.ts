@@ -10,6 +10,7 @@ import { CORE_LOGGER } from '../../../utils/logging/common.js'
 import { ReadableString } from '../../P2P/handleProtocolCommands.js'
 import { getConfiguration, getConfigFilePath } from '../../../utils/config/index.js'
 import { p2pAnnounceStorage } from '../../../utils/cronjobs/p2pAnnounceStorage.js'
+import { PersistentStorageFactory } from '../../persistentStorage/PersistentStorageFactory.js'
 import { OceanNodeConfigSchema } from '../../../utils/config/schemas.js'
 import {
   assertNoOverlappingServiceHostPortRanges,
@@ -198,22 +199,21 @@ export class PushConfigHandler extends AdminCommandHandler {
         }
       }
 
-      // PRE-COMMIT gate: when the persistent-storage config changed and the candidate enables storage,
-      // validate a backend bound to the CANDIDATE config (S3: init() = SSRF + HeadBucket / ListBuckets
-      // + layout; localfs: folder) BEFORE publishing. The validation builds the backend against the
-      // candidate snapshot (not the live config), so it proves the proposed backend is reachable /
-      // authorized without setting the config live — closing the window where a rejected push could
-      // otherwise go live (setConfig) during validation and let a concurrent bucket op run against an
-      // unvalidated configuration. On failure nothing is written or activated; the previous config stays.
-      if (
-        persistentStorageChanged &&
-        (candidateConfig?.persistentStorage as any)?.enabled
-      ) {
+      // PRE-COMMIT prepare: when the persistent-storage config changed, build + init (S3: SSRF +
+      // HeadBucket / ListBuckets + admin probe + layout; localfs: folder) + reconcile the NEW backend
+      // against the CANDIDATE snapshot (not the live config) BEFORE publishing, WITHOUT making it live.
+      // This both validates the proposed backend (a bad one is rejected before anything is written) and
+      // yields a ready backend to swap in together with setConfig below. On failure nothing is written
+      // or activated; the previous config + backend stay. preparedStorage is null when storage is
+      // disabled in the candidate (the swap below then clears the live backend).
+      let preparedStorage: PersistentStorageFactory | null = null
+      if (persistentStorageChanged) {
         try {
-          await this.getOceanNode().validatePersistentStorageConfig(candidateConfig)
+          preparedStorage =
+            await this.getOceanNode().preparePersistentStorage(candidateConfig)
         } catch (error) {
           CORE_LOGGER.error(
-            `Admin pushConfig: persistent storage validation failed, rejecting: ${error.message}`
+            `Admin pushConfig: persistent storage backend could not be prepared, rejecting: ${error.message}`
           )
           return new Promise<P2PCommandResponse>((resolve) => {
             resolve({
@@ -221,7 +221,7 @@ export class PushConfigHandler extends AdminCommandHandler {
                 httpStatus: 400,
                 error:
                   'persistentStorage configuration was rejected: the proposed storage backend could ' +
-                  `not be validated (${error.message}). No changes were applied.`
+                  `not be prepared (${error.message}). No changes were applied.`
               },
               stream: null
             })
@@ -229,62 +229,25 @@ export class PushConfigHandler extends AdminCommandHandler {
         }
       }
 
-      // All pre-commit gates passed — publish the configuration now: write the file, then rebuild the
-      // live config from it (this updates the getConfiguration() cache and re-registers the P2P budget
-      // config) and set it on the node.
+      // All pre-commit gates passed — publish now: write the file, rebuild the live config from it
+      // (updates the getConfiguration() cache + re-registers the P2P budget), set it on the node, and
+      // SWAP IN the already-prepared backend in the SAME tick — no await between setConfig and the swap,
+      // so the live config and the live backend never disagree. Preparing the backend BEFORE this point
+      // (preparePersistentStorage above) is what closes the race: PersistentStorageFactory pricing reads
+      // use the LIVE config, so publishing the candidate config before the backend is ready would let a
+      // concurrent bucket create price against the candidate through the OLD backend, and a late reload
+      // failure would strand the mis-priced bucket. A bad backend was already rejected before anything
+      // was written, so there is no post-publish rollback to do. addC2DEngines runs after.
       await this.saveConfigToFile(mergedConfig)
       const newConfig = await getConfiguration(true, false)
       this.getOceanNode().setConfig(newConfig)
-
-      // Reload the persistent-storage backend when its config changed, so new S3 credentials/endpoint
-      // take effect immediately. The running backend captured the old options at construction (and
-      // caches its S3 client), so without this the handler would return 200 while bucket ops and new
-      // compute jobs keep using the OLD credentials until a restart. Validate eagerly: if the new
-      // backend cannot authenticate / reach its bucket, roll the push back COMPLETELY — restore the
-      // file AND rebuild the live config from it (getConfiguration(true) resyncs both the cache and
-      // the P2P budget registration) — and reject, rather than go live with a broken storage backend.
-      // addC2DEngines runs AFTER this so a failed reload has nothing else to undo.
       if (persistentStorageChanged) {
-        try {
-          await this.getOceanNode().reloadPersistentStorage()
-        } catch (error) {
-          CORE_LOGGER.error(
-            `Admin pushConfig: persistent storage reload failed, rolling back: ${error.message}`
-          )
-          await this.saveConfigToFile(currentConfig)
-          const restoredConfig = await getConfiguration(true, false)
-          this.getOceanNode().setConfig(restoredConfig)
-          // Reconcile the DHT back to the restored config too: a concurrent cron announce could
-          // have read the candidate config in the window above (the factory's pricing reads are
-          // live) and advertised the rejected keys while cancelling the real ones. The success
-          // path re-announces; the rollback path must as well, or the rejected keys linger (and
-          // the real ones stay withdrawn) until the next REPUBLISH_INTERVAL_HOURS cron. Same
-          // fire-and-forget guard as the success re-announce below.
-          p2pAnnounceStorage(this.getOceanNode()).catch((err) => {
-            CORE_LOGGER.error(
-              `Admin pushConfig: storage re-announce after rollback failed: ${
-                err instanceof Error ? err.message : String(err)
-              }`
-            )
-          })
-          return new Promise<P2PCommandResponse>((resolve) => {
-            resolve({
-              status: {
-                httpStatus: 400,
-                error:
-                  'persistentStorage configuration was rejected: the storage backend could not be ' +
-                  `initialized with the new settings (${error.message}). No changes were applied.`
-              },
-              stream: null
-            })
-          })
-        }
-        // The storage config just changed and the backend reloaded successfully: re-advertise
-        // the storage capabilities on the DHT immediately (a pack added/removed/retokened), so a
-        // runtime change does not wait out the REPUBLISH_INTERVAL_HOURS cron. Fire-and-forget —
+        this.getOceanNode().activatePersistentStorage(preparedStorage)
+        // Re-advertise the storage capabilities on the DHT immediately (a pack added/removed/retokened)
+        // so a runtime change does not wait out the REPUBLISH_INTERVAL_HOURS cron. Fire-and-forget —
         // p2pAnnounceStorage guards its own body and never throws, but the extra catch keeps a
-        // hypothetical rejection off the process-fatal unhandledRejection path, and the admin
-        // response must not block on a DHT walk either way.
+        // hypothetical rejection off the process-fatal unhandledRejection path, and the admin response
+        // must not block on a DHT walk either way.
         p2pAnnounceStorage(this.getOceanNode()).catch((err) => {
           CORE_LOGGER.error(
             `Admin pushConfig: storage re-announce failed: ${

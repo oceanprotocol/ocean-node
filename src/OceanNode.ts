@@ -322,6 +322,35 @@ export class OceanNode {
   }
 
   /**
+   * Build + validate + reconcile a persistent-storage backend bound to a CANDIDATE config, WITHOUT
+   * making anything live. Returns the ready backend (or null when the candidate disables storage) so
+   * the caller (admin pushConfig) can PUBLISH the config and SWAP the backend together via
+   * activatePersistentStorage. This closes the race where setConfig() publishes the candidate config
+   * before the backend reload finishes: PersistentStorageFactory pricing reads use the LIVE config, so
+   * in that window a concurrent bucket create would price against the candidate while the OLD backend
+   * is still serving — and a later reload failure would strand the mis-priced bucket. Preparing first
+   * means a failed prepare never publishes anything, and there is no live-config-vs-backend gap.
+   * Throws on failure (build / init / reconcile), so the caller rejects before publishing.
+   */
+  public async preparePersistentStorage(
+    candidateConfig: OceanNodeConfig
+  ): Promise<PersistentStorageFactory | null> {
+    if (!candidateConfig?.persistentStorage?.enabled) return null
+    const next = createPersistentStorage(this, this.db?.buckets, candidateConfig)
+    await next.init()
+    await next.reconcileQuotas()
+    return next
+  }
+
+  /**
+   * Swap in a backend prepared by preparePersistentStorage. MUST be called synchronously right after
+   * setConfig (no await between) so the live config and the live backend change in the same tick.
+   */
+  public activatePersistentStorage(next: PersistentStorageFactory | null): void {
+    this.persistentStorage = next
+  }
+
+  /**
    * Build a persistent-storage backend bound to a CANDIDATE config and validate it (S3: init() =
    * SSRF + HeadBucket/ListBuckets + layout; localfs: folder) WITHOUT making anything live. Used by
    * admin pushConfig as a pre-commit gate: a configuration whose backend cannot be validated is

@@ -155,50 +155,68 @@ describe('Paid persistent-storage buckets — escrow pay flow (Barge)', () => {
 
     if (!escrowAddress || !paymentToken || !storage) return
 
+    // Decide SKIP-vs-FAIL with an explicit availability probe ONLY: is the chain reachable and are the
+    // escrow + payment-token contracts actually deployed? If not, Barge is not running → skip. The
+    // funding / mint / deposit / authorize operations BELOW run only when the chain IS up, so a failure
+    // there is a real bug and MUST reject the hook — they are deliberately NOT wrapped in a
+    // skip-on-error catch (which previously miscounted a genuine mint/deposit/authorize failure as
+    // "Barge unavailable").
     try {
-      // Owner wallet: funded with ETH (gas for deposit/authorize) and OCEAN (to deposit).
-      owner = Wallet.createRandom().connect(provider)
-      await (
-        await funder.sendTransaction({ to: owner.address, value: parseUnits('1', 18) })
-      ).wait()
-      // Node signer needs ETH for the createLock/claimLock gas.
-      await (
-        await funder.sendTransaction({ to: nodeAddress, value: parseUnits('1', 18) })
-      ).wait()
-
-      tokenContract = new ethers.Contract(paymentToken, OceanToken.abi, funder)
-      await (await tokenContract.mint(owner.address, depositAmount)).wait()
-
-      // Owner deposits into escrow and authorizes the node (payee) to lock/claim.
-      const escrowAsOwner = new ethers.Contract(escrowAddress, EscrowJson.abi, owner)
-      await (
-        await (tokenContract.connect(owner) as any).approve(escrowAddress, depositAmount)
-      ).wait()
-      await (await escrowAsOwner.deposit(paymentToken, depositAmount)).wait()
-      await (
-        await escrowAsOwner.authorize(
-          paymentToken,
-          nodeAddress,
-          depositAmount, // maxLockedAmount
-          // maxLockSeconds: deliberately SHORT (2h) — far below the 30-day billing period — to
-          // prove a monthly purchase only needs a short lock authorization (the lock is claimed
-          // immediately; the paid validity is tracked off-chain).
-          2 * 60 * 60,
-          100, // maxLockCounts
-          0 // expiryTimestamp: indefinite
+      await provider.getBlockNumber()
+      const [escrowCode, tokenCode] = await Promise.all([
+        provider.getCode(escrowAddress),
+        provider.getCode(paymentToken)
+      ])
+      if (escrowCode === '0x' || tokenCode === '0x') {
+        console.warn(
+          'Paid-bucket integration skipped: escrow/payment-token contracts are not deployed (Barge unavailable)'
         )
-      ).wait()
-      chainReady = true
+        return
+      }
     } catch (e) {
-      // Barge not running / escrow not deployed — the suite skips rather than failing. This catch is
-      // scoped to the chain/contract setup above ONLY; it must NOT also swallow application errors.
       console.warn(
-        `Paid-bucket integration setup skipped (Barge unavailable): ${
+        `Paid-bucket integration skipped: chain unreachable (Barge unavailable): ${
           e instanceof Error ? e.message : String(e)
         }`
       )
       return
     }
+
+    // Chain + contracts are up — everything below is real setup; a failure is a bug, so it is NOT
+    // caught (it rejects the hook instead of being miscounted as "Barge unavailable").
+    // Owner wallet: funded with ETH (gas for deposit/authorize) and OCEAN (to deposit).
+    owner = Wallet.createRandom().connect(provider)
+    await (
+      await funder.sendTransaction({ to: owner.address, value: parseUnits('1', 18) })
+    ).wait()
+    // Node signer needs ETH for the createLock/claimLock gas.
+    await (
+      await funder.sendTransaction({ to: nodeAddress, value: parseUnits('1', 18) })
+    ).wait()
+
+    tokenContract = new ethers.Contract(paymentToken, OceanToken.abi, funder)
+    await (await tokenContract.mint(owner.address, depositAmount)).wait()
+
+    // Owner deposits into escrow and authorizes the node (payee) to lock/claim.
+    const escrowAsOwner = new ethers.Contract(escrowAddress, EscrowJson.abi, owner)
+    await (
+      await (tokenContract.connect(owner) as any).approve(escrowAddress, depositAmount)
+    ).wait()
+    await (await escrowAsOwner.deposit(paymentToken, depositAmount)).wait()
+    await (
+      await escrowAsOwner.authorize(
+        paymentToken,
+        nodeAddress,
+        depositAmount, // maxLockedAmount
+        // maxLockSeconds: deliberately SHORT (2h) — far below the 30-day billing period — to
+        // prove a monthly purchase only needs a short lock authorization (the lock is claimed
+        // immediately; the paid validity is tracked off-chain).
+        2 * 60 * 60,
+        100, // maxLockCounts
+        0 // expiryTimestamp: indefinite
+      )
+    ).wait()
+    chainReady = true
 
     // Chain + contracts are up. Bucket creation is APPLICATION logic — a failure here is a real bug,
     // so let it reject the hook (fail the suite) rather than be miscounted as "Barge unavailable".

@@ -8,7 +8,6 @@ import { Wallet } from 'ethers'
 
 import { OceanNode } from '../../OceanNode.js'
 import { PersistentStorageLocalFS } from '../../components/persistentStorage/PersistentStorageLocalFS.js'
-import { PersistentStorageQuotaExceededError } from '../../components/persistentStorage/PersistentStorageFactory.js'
 import { validateBucketMounts } from '../../components/core/compute/utils.js'
 import {
   setQuotaRuntimeSupport,
@@ -728,6 +727,86 @@ describe('Persistent storage — quota reservation + enforcement', () => {
     ).to.equal(true)
     expect(fs.existsSync(dir), 'no untagged dir left behind').to.equal(false)
   })
+
+  // #25 reload path (real backend). A pushConfig RELOAD whose new backend cannot reconcile must NOT
+  // swap: reloadPersistentStorage only assigns the new backend after reconcileQuotas() resolves, so a
+  // throw retains the PREVIOUS backend. Verified on a REAL quarantined PersistentStorageLocalFS (not a
+  // mock): its quarantine guard still refuses the upload after the failed reload.
+  it('#25 reload: a failed reload keeps the REAL quarantined localfs backend and its upload refusal', async () => {
+    // Quarantine a real bucket on the LIVE backend: best-effort create keeps the dir; then an enforced
+    // upload to a bucket whose dir went missing is refused and quarantines it (same path as above).
+    const { bucketId: bid } = await qBackend.createNewBucket([], qOwner)
+    await fsp.rm(path.join(bucketsDir(), bid), { recursive: true, force: true })
+    qCfg.persistentStorage.quotaEnforced = true
+    let firstErr: any
+    try {
+      await qBackend.uploadFile(bid, 'f.txt', Readable.from(['x']), qOwner)
+    } catch (e) {
+      firstErr = e
+    }
+    expect(firstErr, 'live backend refuses the uncapped upload').to.be.instanceOf(Error)
+    expect(
+      qBackend.getQuarantinedBuckets(),
+      'bucket quarantined on the live backend'
+    ).to.include(bid)
+
+    // A reload whose NEW backend cannot reconcile (paid mode + an unreadable registry) must fail.
+    const paidCfg: any = {
+      persistentStorage: {
+        enabled: true,
+        type: 'localfs',
+        accessLists: [],
+        maxBucketSizeBytes: 0,
+        options: { folder: qFolder },
+        pricing: {
+          packs: {
+            '8996': [
+              {
+                feeToken: '0x0000000000000000000000000000000000000001',
+                packs: [{ id: 'p', sizeGB: 10, durationDays: 30, price: 1 }]
+              }
+            ]
+          },
+          deleteGraceDays: 7,
+          maxValidityDays: 365
+        }
+      }
+    }
+    const throwingRegistry: any = {
+      listAllBuckets: () => Promise.reject(new Error('registry read failed'))
+    }
+    const fakeThis: any = {
+      config: paidCfg,
+      getConfig: () => paidCfg,
+      db: { buckets: throwingRegistry },
+      persistentStorage: qBackend
+    }
+    let reloadThrew = false
+    try {
+      await OceanNode.prototype.reloadPersistentStorage.call(fakeThis)
+    } catch {
+      reloadThrew = true
+    }
+    expect(reloadThrew, 'reload fails when the new backend cannot reconcile').to.equal(
+      true
+    )
+    // the REAL previous backend is retained, still quarantined, and still refuses the upload
+    expect(fakeThis.persistentStorage, 'previous backend retained').to.equal(qBackend)
+    expect(
+      qBackend.getQuarantinedBuckets(),
+      'quarantine preserved across the failed reload'
+    ).to.include(bid)
+    let secondErr: any
+    try {
+      await qBackend.uploadFile(bid, 'f2.txt', Readable.from(['y']), qOwner)
+    } catch (e) {
+      secondErr = e
+    }
+    expect(
+      secondErr,
+      'quarantined bucket still refuses uploads after the failed reload'
+    ).to.be.instanceOf(Error)
+  })
 })
 
 // CodeRabbit follow-up: the durable completion marker (row.maxSizeBytes) must be CLEARED before a
@@ -957,77 +1036,6 @@ describe('Persistent storage — completion marker across re-walks (CodeRabbit)'
       threw,
       'best-effort reconcile must not throw when neither paid nor enforced'
     ).to.equal(false)
-  })
-
-  // #25 reload path — a pushConfig backend RELOAD whose reconcile cannot list buckets in paid mode
-  // must NOT swap: OceanNode.reloadPersistentStorage() only assigns the new backend AFTER
-  // next.reconcileQuotas() resolves, so a throw retains the PREVIOUS backend (and its quarantine), and
-  // uploads to a quarantined bucket stay refused. Exercises the real method via .call on a minimal
-  // fake `this` (the localfs constructor needs only getConfig).
-  it('a failed reload (reconcile throws) retains the previous backend and its quarantine refusal (#25)', async () => {
-    setQuotaRuntimeSupport({ ok: true, reason: 'ok', fsType: 'ext4', mountPoint: folder })
-    const refusedBucket = 'quarantined-bid'
-    // the live (previous) backend has a quarantined bucket whose uploads are refused
-    const oldBackend: any = {
-      getQuarantinedBuckets: () => [refusedBucket],
-      uploadFile: (bid: string) =>
-        bid === refusedBucket
-          ? Promise.reject(new PersistentStorageQuotaExceededError('bucket quarantined'))
-          : Promise.resolve({})
-    }
-    const paidCfg: any = {
-      persistentStorage: {
-        enabled: true,
-        type: 'localfs',
-        accessLists: [],
-        maxBucketSizeBytes: 0,
-        options: { folder },
-        pricing: {
-          packs: {
-            '8996': [
-              {
-                feeToken: '0x0000000000000000000000000000000000000001',
-                packs: [{ id: 'p10', sizeGB: 10, durationDays: 30, price: 1 }]
-              }
-            ]
-          },
-          deleteGraceDays: 7,
-          maxValidityDays: 365
-        }
-      }
-    }
-    // the NEW backend built by the reload shares this registry; a listing failure makes its paid-mode
-    // reconcile throw, so the swap must be aborted.
-    const throwingRegistry: any = {
-      listAllBuckets: () => Promise.reject(new Error('registry read failed'))
-    }
-    const fakeThis: any = {
-      config: paidCfg,
-      getConfig: () => paidCfg,
-      db: { buckets: throwingRegistry },
-      persistentStorage: oldBackend
-    }
-    let threw = false
-    try {
-      await OceanNode.prototype.reloadPersistentStorage.call(fakeThis)
-    } catch {
-      threw = true
-    }
-    expect(
-      threw,
-      'reload must fail when the new backend cannot reconcile in paid mode'
-    ).to.equal(true)
-    // the PREVIOUS backend is retained (not swapped for an empty-quarantine replacement)
-    expect(fakeThis.persistentStorage).to.equal(oldBackend)
-    expect(fakeThis.persistentStorage.getQuarantinedBuckets()).to.include(refusedBucket)
-    // and a subsequent upload to the quarantined bucket is still refused
-    let upErr: any
-    try {
-      await fakeThis.persistentStorage.uploadFile(refusedBucket)
-    } catch (e) {
-      upErr = e
-    }
-    expect(upErr).to.be.instanceOf(PersistentStorageQuotaExceededError)
   })
 })
 
