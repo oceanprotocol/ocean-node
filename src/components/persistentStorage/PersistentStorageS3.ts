@@ -153,7 +153,15 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       // still reports true — silent unbounded growth. Refuse to construct (fail closed), the same way
       // localfs refuses a missing baseFolder. The config schema also enforces this; this is defence in
       // depth for programmatic construction.
-      if (this.getPerBucketQuotaBytes() <= 0) {
+      // Read the quota from THIS snapshot (`this.config`), not the inherited getPerBucketQuotaBytes()
+      // which reads the LIVE config: when pushConfig builds this backend from a candidate config to
+      // validate it pre-commit, the guard must judge the CANDIDATE's quota, not whatever the live
+      // config happens to be (else a valid realBucket candidate is wrongly rejected when live quota is
+      // 0/absent, or vice-versa). For normal live construction this.config === node.getConfig().
+      const snapshotQuota = (
+        this.config.persistentStorage as { maxBucketSizeBytes?: number } | undefined
+      )?.maxBucketSizeBytes
+      if (!(typeof snapshotQuota === 'number' && snapshotQuota > 0)) {
         throw new Error(
           "Persistent storage S3 mode 'realBucket' requires a positive maxBucketSizeBytes " +
             '(the per-bucket hard quota); refusing to start to avoid creating uncapped buckets'

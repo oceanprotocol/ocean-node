@@ -238,6 +238,7 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
       // just below — generated, locked and absence-checked BEFORE createNewBucket — so a collision can
       // never overwrite or delete an existing bucket either.
       let lockedId: string | undefined
+      let ownerLockKey: string | undefined
       if (idempotencyKey !== undefined) {
         try {
           storage.validateBucket(idempotencyKey)
@@ -305,8 +306,26 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
 
         // Per-owner bucket cap (0 = unlimited): bounds row/inode growth from repeated creates
         // (notably unpaid buckets in paid mode, only reclaimed after the grace window).
+        // Serialize the count-check WITH the create under an owner-scoped lock: the per-bucket-id
+        // locks use distinct ids, so without this two concurrent creates for the same owner could
+        // both read a count below the limit and both create, bypassing maxBucketsPerOwner (and the
+        // public-free-pack guard that relies on it). The lock key `owner:<addr>` can never collide
+        // with a bucket-id (UUID) lock; held until the finally. Acquire BEFORE reserving a bucket id
+        // so the lock order is always owner→id (the sweep/pay paths take only id locks).
         const maxBuckets = storage.getMaxBucketsPerOwner()
         if (maxBuckets > 0) {
+          ownerLockKey = `owner:${ownerNormalized}`
+          if (!tryLockBucket(ownerLockKey)) {
+            ownerLockKey = undefined
+            return {
+              stream: null,
+              status: {
+                httpStatus: 409,
+                error:
+                  'Another bucket create for this owner is in progress — retry shortly'
+              }
+            }
+          }
           const owned = await storage.listBuckets(ownerNormalized)
           if (owned.length >= maxBuckets) {
             return {
@@ -472,6 +491,8 @@ export class PersistentStorageCreateBucketHandler extends CommandHandler {
         // Release whichever id we reserved: the caller-supplied id (locked up front) or the
         // generated random id (locked after create). No-op in free mode with no idempotencyKey.
         if (lockedId !== undefined) unlockBucket(lockedId)
+        // Release the owner-scoped create lock (held across the count-check + create).
+        if (ownerLockKey !== undefined) unlockBucket(ownerLockKey)
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)

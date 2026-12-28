@@ -332,7 +332,12 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
    */
   async setBucketQuota(bucketId: string, maxSizeBytes: number): Promise<void> {
     if (!(maxSizeBytes > 0)) return
-    const row = await this.getBucket(bucketId)
+    // Use the THROWING lookup (not getBucket, which swallows DB errors as null): this is an EXPLICIT
+    // resize (paid upgrade / reconcile). If getBucket returned null on a transient DB error we would
+    // return here as a silent no-op, and applyUpgradeQuota would treat the resize as done and stop
+    // retrying — recording the larger paid size while the kernel keeps the old, smaller cap. A real
+    // DB error must propagate to that retry loop; only a genuine not-found is a no-op.
+    const row = await this.dbGetBucket(bucketId)
     if (!row) return
     const dir = this.bucketPath(bucketId)
     const quotaBytes = maxSizeBytes
@@ -1016,20 +1021,21 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
       rows = await this.dbListAllBuckets()
     } catch (e: any) {
       const msg = `Quota reconcile: cannot list buckets: ${e?.message ?? e}`
-      // Under enforcement a reconcile that checked NO bucket must abort startup, not silently
-      // continue as if everything were capped. Best-effort otherwise.
-      if (enforced) throw new Error(msg)
+      // Abort (throw) when a reconcile that checked NO bucket would otherwise continue as if
+      // everything were capped, in two cases: (1) under enforcement, and (2) in PAID mode. Paid mode
+      // matters because reconcileQuotas also runs on a pushConfig backend RELOAD: if the new instance
+      // cannot list buckets it would go live with an EMPTY quarantine set, and a paid bucket that the
+      // previous instance had quarantined (uncappable) could then take the uploadFile "dir exists →
+      // skip" fast path and be written UNCAPPED. Throwing rolls the reload back (or aborts startup)
+      // rather than silently dropping the quarantine. Free-mode, non-enforced stays best-effort.
+      if (enforced || this.isPaidMode()) throw new Error(msg)
       CORE_LOGGER.error(msg)
       return
     }
-    // Seed the allocator with ids already in use so a row missing a projectId gets a fresh,
-    // non-colliding one.
-    let maxProjectId = PROJECT_ID_BASE - 1
-    for (const row of rows) {
-      if (typeof row.projectId === 'number' && row.projectId > maxProjectId) {
-        maxProjectId = row.projectId
-      }
-    }
+    // A row missing a projectId is allocated one through the SHARED, folder-keyed allocator (see
+    // allocateProjectId / QUOTA_ALLOC_STATES) rather than a reconcile-local counter, so an id a
+    // concurrent create reserved — e.g. on the PREVIOUS backend while a reloadPersistentStorage swap
+    // is in flight — is never duplicated into a second bucket (shared kernel quota pool).
     let applied = 0
     let failed = 0
     for (const row of rows) {
@@ -1076,18 +1082,24 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
         }
         continue
       }
-      const projectId = row.projectId ?? ++maxProjectId
-      // Reserve a freshly-allocated id (persist it) BEFORE applying, so a crash/write-failure
-      // after a successful apply cannot leave the kernel associating this bucket with an id that
-      // is absent from committed rows and would be handed to a new bucket (shared quota pool).
-      if (row.projectId !== projectId) {
+      let projectId = row.projectId ?? undefined
+      if (projectId === null || projectId === undefined) {
+        // Allocate + reserve (persist) a fresh id under the SHARED allocator lock BEFORE applying, so
+        // (a) a crash/write-failure after a successful apply cannot leave the kernel associating this
+        // bucket with an id absent from committed rows, and (b) a concurrent create on another live
+        // instance for the same folder cannot be handed the same id (the lock + high-water are
+        // process-wide, folder-keyed).
         try {
-          await this.dbUpdateBucketQuota(
-            row.bucketId,
-            null,
-            row.maxSizeBytes ?? null,
-            projectId
-          )
+          projectId = await this.runExclusiveQuotaAlloc(async () => {
+            const id = await this.allocateProjectId()
+            await this.dbUpdateBucketQuota(
+              row.bucketId,
+              null,
+              row.maxSizeBytes ?? null,
+              id
+            )
+            return id
+          })
         } catch (e: any) {
           CORE_LOGGER.error(
             `Quota reconcile: cannot reserve project id for ${row.bucketId}: ${e?.message ?? e}`
