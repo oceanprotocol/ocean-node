@@ -404,6 +404,12 @@ export interface OceanNodeStatus {
   persistentStorage?: {
     accessLists?: AccessList[]
     allowBucketSharing?: boolean
+    // Authoritative availability signal. The config block can be present with `enabled:false` (or
+    // the backend may be uninitialised), in which case the node offers NO storage. Without this a
+    // disabled node is byte-identical to an unlimited free one (paid:false, no freeSizeGB), so the
+    // DHT "absent freeSizeGB = unlimited" rule would falsely confirm a stale discovery hit. Clients
+    // apply the freeSizeGB/pricing interpretation only when `enabled` is true.
+    enabled?: boolean
     // True when the node charges for buckets (≥1 pack configured); false => free/permanent buckets.
     paid?: boolean
     // The operator's pack catalogue (packs by chain→feeToken, plus deleteGraceDays/maxValidityDays),

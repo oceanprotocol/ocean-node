@@ -318,19 +318,28 @@ in `src/utils/conversions.ts`, the same as the compute/indexing announces.
 
 1. Build the capability string(s) with an independently written copy of the rule above, and
    compute `cid = cidFromRawString(content)`:
-   - "I need 20 GB storage" → bucket `20 → 16`, query Shape A `{"storage":{"free":false,"size":16}}`
-     (and, for a free search, **also** query the bare marker `{"storage":{"free":true}}` and union
-     the results — an unlimited free node has no sized string).
+   - "I need 20 GB storage" → bucket `20 → 16`. The `free` flag is part of the key, so a
+     `free:false` query never matches a free node (and vice versa) — pick the flag for the kind of
+     node you want:
+     - a **paid** search queries Shape A `{"storage":{"free":false,"size":16}}`;
+     - a **free** search queries the sized key with `free:true` —
+       `{"storage":{"free":true,"size":16}}` (a capped free node advertises its size this way) —
+       **and** unions in the bare marker `{"storage":{"free":true}}` (an unlimited free node has no
+       sized string).
    - "…and I want to pay with USDC on Base" → query Shape B with that `chainId` + lower-cased
      `token`.
 2. `findProviders(cid)` → a set of `{ peerId, multiaddrs }`.
 3. Dial a provider and send `status` to **confirm** the real offering: `status.persistentStorage`
-   carries `paid`, the full `pricing` pack catalogue (paid mode), and `freeSizeGB` (free mode). The
-   bucket is a coarse, lossy prefilter — verify exact size, price, token and access list here before
-   trusting a match. `freeSizeGB` disambiguates the two free-mode cases a client cannot otherwise
-   tell apart: it is **present** (a whole-GB cap, possibly `0` for a sub-1GB node) when a per-bucket
-   quota is configured, and **absent** only when the node is **unlimited**. So an unlimited free node
-   (which advertises only the bare marker) is the one that confirms for any requested size.
+   carries `enabled`, `paid`, the full `pricing` pack catalogue (paid mode), and `freeSizeGB` (free
+   mode). The bucket is a coarse, lossy prefilter — verify exact size, price, token and access list
+   here before trusting a match. **First check `enabled`:** a node whose storage is turned off
+   reports `enabled:false` and offers nothing — a stale DHT record can still point at it, so treat
+   `enabled:false` (or the absence of `enabled`) as "no offering" and stop. Only when `enabled` is
+   true do the rest of the fields mean anything. `freeSizeGB` then disambiguates the two free-mode
+   cases a client cannot otherwise tell apart: it is **present** (a whole-GB cap, possibly `0` for a
+   sub-1GB node) when a per-bucket quota is configured, and **absent** only when the node is
+   **unlimited**. So an enabled, unlimited free node (which advertises only the bare marker) is the
+   one that confirms for any requested size.
 4. Buy/renew a bucket on a confirmed node (see [persistentStorage.md](persistentStorage.md)).
 
 Over HTTP, step 2 maps to `GET /getProvidersForString/?input=<content>` (see

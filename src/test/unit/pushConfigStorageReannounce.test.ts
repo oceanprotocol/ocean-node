@@ -34,9 +34,11 @@ function signedCommand(command: string) {
 /**
  * Verifies the wiring added in pushConfigHandler: an admin pushConfig that CHANGES the
  * persistentStorage config fires an immediate `p2pAnnounceStorage(node)` (after a successful
- * reloadPersistentStorage), while a push that changes something else does not — and a push whose
- * storage reload FAILS never re-announces. The announce behaviour itself is covered by
- * p2pAnnounceStorage's own unit tests; here we only assert the handler calls it at the right time.
+ * reloadPersistentStorage), while a push that changes something else does not. A push whose storage
+ * reload FAILS is rolled back and then ALSO reconciles the DHT — against the RESTORED config, not the
+ * rejected one — so a concurrent cron that advertised the candidate keys in the reload window cannot
+ * leave them stranded. The announce behaviour itself is covered by p2pAnnounceStorage's own unit
+ * tests; here we only assert the handler calls it at the right time with the right live config.
  *
  * Uses the same lightweight admin-handler harness as pushConfigPrivateKey.test.ts: a fake OceanNode
  * exposing only the methods the handler (and p2pAnnounceStorage) touch, auth stubbed to pass, and a
@@ -90,8 +92,12 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
         addresses: [ADMIN_ADDRESS],
         accessLists: undefined as undefined
       }),
-      // Only the storage/P2P surface p2pAnnounceStorage and the reload branch touch:
-      getPersistentStorage: () => PAID_STORAGE,
+      // Only the storage/P2P surface p2pAnnounceStorage and the reload branch touch. Config-aware
+      // (as the real node is): the backend is present only while the live config enables storage, so
+      // after a rollback to a storage-less config getPersistentStorage() is null and the reconcile
+      // announce correctly computes an empty capability set.
+      getPersistentStorage: () =>
+        current.persistentStorage?.enabled ? PAID_STORAGE : null,
       reloadPersistentStorage: () => {
         reloadCalls++
         if (reloadShouldFail) return Promise.reject(new Error('backend unreachable'))
@@ -185,7 +191,7 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
     expect(cancelled, 'no cancel').to.deep.equal([])
   })
 
-  it('does NOT re-announce when the storage reload fails (push is rejected)', async () => {
+  it('rolls back and reconciles against the RESTORED config when the storage reload fails', async () => {
     reloadShouldFail = true
     const response = await new PushConfigHandler(node).handle({
       ...signedCommand(PROTOCOL_COMMANDS.PUSH_CONFIG),
@@ -194,6 +200,12 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
     expect(response.status.httpStatus).to.equal(400)
     expect(reloadCalls, 'reload was attempted').to.equal(1)
     await settle()
-    expect(advertised, 'announce never fired on a failed reload').to.deep.equal([])
+    // The reconcile runs after rollback, but the restored config (the base config has no
+    // persistentStorage) offers no storage, so it advertises the REJECTED candidate's keys nowhere
+    // and cancels nothing. The point is that it never advertises the rejected pack strings.
+    expect(advertised, 'the rejected candidate keys are never advertised').to.deep.equal(
+      []
+    )
+    expect(cancelled, 'nothing was tracked to cancel').to.deep.equal([])
   })
 })

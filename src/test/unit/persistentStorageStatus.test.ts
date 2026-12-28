@@ -148,4 +148,30 @@ describe('Persistent storage status — pack catalogue announcement', () => {
     expect(s.persistentStorage?.paid).to.equal(true)
     expect(s.persistentStorage?.freeSizeGB ?? null).to.equal(null)
   })
+
+  it('reports enabled=true while the backend is available', async () => {
+    config.persistentStorage.pricing = undefined
+    config.persistentStorage.maxBucketSizeBytes = 0
+    const s = await statusBody()
+    expect(s.persistentStorage?.enabled).to.equal(true)
+  })
+
+  // A config block that is present but disabled (enabled:false) leaves getPersistentStorage() null.
+  // Status must report enabled:false and NOT a free offering — otherwise it is byte-identical to an
+  // unlimited free node (paid:false, no freeSizeGB) and the DHT "absent freeSizeGB = unlimited" rule
+  // would falsely confirm a stale discovery hit at a node that actually offers nothing.
+  it('disabled storage: enabled=false and no freeSizeGB (not mistaken for unlimited free)', async () => {
+    config.persistentStorage.pricing = undefined
+    config.persistentStorage.maxBucketSizeBytes = 10 * 1024 * 1024 * 1024
+    config.persistentStorage.enabled = false
+    try {
+      await oceanNode.reloadPersistentStorage() // drops the backend to null, as a real disable would
+      const s = await statusBody()
+      expect(s.persistentStorage?.enabled).to.equal(false)
+      expect(s.persistentStorage?.freeSizeGB ?? null).to.equal(null)
+    } finally {
+      config.persistentStorage.enabled = true
+      await oceanNode.reloadPersistentStorage() // restore for any later test / teardown
+    }
+  })
 })

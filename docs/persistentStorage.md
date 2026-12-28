@@ -852,13 +852,16 @@ client can tell whether it qualifies before attempting a purchase.
 0. **List packs** (`GET …/persistentStorage/packs`, command `persistentStorageListPacks`):
    public read; returns every offered pack with its `chainId`, `feeToken`, `id`, `sizeGB`,
    `durationDays` and `price`, plus `deleteGraceDays` / `maxValidityDays`. The same catalogue is also
-   announced on **node status** under `persistentStorage` (`paid: boolean`, and in paid mode
-   `pricing: { packs, deleteGraceDays, maxValidityDays }`), so a client can discover pricing from the
-   status it already fetches — no separate call needed. In **free mode** status instead carries
-   `freeSizeGB` (the per-bucket cap in whole GB) **whenever `PERSISTENT_STORAGE_MAX_BUCKET_SIZE` is
-   set** — including `0` for a sub-1GB cap — and **omits** it only when storage is **unlimited** (no
-   quota). So a client reads an absent `freeSizeGB` as "unlimited" and any present value (incl. `0`)
-   as a finite cap to check the requested size against.
+   announced on **node status** under `persistentStorage` (`enabled: boolean`, `paid: boolean`, and
+   in paid mode `pricing: { packs, deleteGraceDays, maxValidityDays }`), so a client can discover
+   pricing from the status it already fetches — no separate call needed. `enabled` is the first thing
+   to check: a node whose storage is turned off (`enabled:false`) offers nothing, so the `paid` /
+   `pricing` / `freeSizeGB` fields below only mean something when `enabled` is true. In **free mode**
+   status also carries `freeSizeGB` (the per-bucket cap in whole GB) **whenever
+   `PERSISTENT_STORAGE_MAX_BUCKET_SIZE` is set** — including `0` for a sub-1GB cap — and **omits** it
+   only when storage is **unlimited** (no quota). So, for an `enabled` node, a client reads an absent
+   `freeSizeGB` as "unlimited" and any present value (incl. `0`) as a finite cap to check the
+   requested size against.
 
    **Discovering a node in the first place.** All of the above assumes you already have a node. To
    find one without knowing a peer, use **storage capability discovery on the DHT**: a node

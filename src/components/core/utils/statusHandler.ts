@@ -332,6 +332,11 @@ export async function status(
     // ≥1 pack is configured (paid mode). Guarded: status must never fail if storage is absent.
     try {
       const storage = oceanNode.getPersistentStorage()
+      // Authoritative availability signal: null here means the config block is present but storage
+      // is disabled (enabled:false) or uninitialised, so the node offers NO storage. Without this,
+      // a disabled node is byte-identical to an unlimited free one (paid:false, no freeSizeGB) and
+      // the DHT "absent freeSizeGB = unlimited" rule would falsely confirm a stale discovery hit.
+      nodeStatus.persistentStorage.enabled = storage !== null
       const pricing = storage?.getPricing() ?? null
       nodeStatus.persistentStorage.paid = pricing !== null
       if (pricing) nodeStatus.persistentStorage.pricing = pricing
@@ -350,7 +355,9 @@ export async function status(
         }
       }
     } catch {
-      // storage not initialised (e.g. no DB): leave `paid` unset rather than failing status
+      // storage not initialised (e.g. no DB): mark unavailable (and leave `paid` unset) rather
+      // than failing status, so a client does not read the gap as an unlimited free offering
+      nodeStatus.persistentStorage.enabled = false
     }
   }
 
