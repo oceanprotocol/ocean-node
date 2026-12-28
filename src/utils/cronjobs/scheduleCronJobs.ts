@@ -9,6 +9,7 @@ import { scheduleCron } from './scheduleCron.js'
 import { p2pAnnounceDDOS } from './p2pAnnounceDDOS.js'
 import { p2pAnnounceC2D } from './p2pAnnounceC2D.js'
 import { p2pAnnounceIndexing } from './p2pAnnounceIndexing.js'
+import { p2pAnnounceStorage } from './p2pAnnounceStorage.js'
 import { scheduleNodeMetricsJobs } from './nodeMetricsJobs.js'
 import {
   tryLockBucket,
@@ -113,6 +114,17 @@ export async function scheduleCronJobs(node: OceanNode) {
   runAnnounceJob('p2pAnnounceIndexing', p2pAnnounceIndexing)
   setInterval(
     () => runAnnounceJob('p2pAnnounceIndexing', p2pAnnounceIndexing),
+    REPUBLISH_INTERVAL_HOURS
+  )
+
+  // Advertise the persistent-storage packs (and free-tier storage) this node offers on the same
+  // cadence as the C2D announce: once on startup and then every REPUBLISH_INTERVAL_HOURS so the
+  // provider records do not expire. An admin pushConfig that changes the storage config fires an
+  // extra immediate announce (see pushConfigHandler), so a pack added/removed at runtime does not
+  // wait out the interval. A no-op on a node without persistent storage configured.
+  runAnnounceJob('p2pAnnounceStorage', p2pAnnounceStorage)
+  setInterval(
+    () => runAnnounceJob('p2pAnnounceStorage', p2pAnnounceStorage),
     REPUBLISH_INTERVAL_HOURS
   )
 }

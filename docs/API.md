@@ -651,13 +651,20 @@ Source: the log database when `LOG_DB` is on and the log database is available; 
 
 #### Description
 
-returns list of nodes providing the specific element(s) (dids, c2d resources, etc)
+returns list of nodes providing the specific element(s) (dids, c2d resources, storage, etc)
+
+The `input` is a DID or a byte-exact capability string. Supported capability namespaces:
+`{"c2d":{…}}` (compute), `{"indexing":{"chainId":…}}` (indexed chains) and `{"storage":{…}}`
+(persistent storage). The storage format (size buckets, optional `chainId`/`token`) is specified in
+[networking.md → Storage capability discovery (DHT)](networking.md#storage-capability-discovery-dht);
+e.g. `{"storage":{"free":false,"size":16}}` finds nodes that sell ≥16 GB, and
+`{"storage":{"free":false,"size":16,"chainId":8453,"token":"0x…"}}` narrows to a payment token/chain.
 
 #### Query Parameters
 
-| name  | type   | required | description            |
-| ----- | ------ | -------- | ---------------------- |
-| input | string | v        | did, c2d resource, etc |
+| name  | type   | required | description                       |
+| ----- | ------ | -------- | --------------------------------- |
+| input | string | v        | did, c2d / indexing / storage capability |
 
 ## Get providers for a list of strings
 

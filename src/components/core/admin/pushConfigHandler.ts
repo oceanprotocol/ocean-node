@@ -9,6 +9,7 @@ import {
 import { CORE_LOGGER } from '../../../utils/logging/common.js'
 import { ReadableString } from '../../P2P/handleProtocolCommands.js'
 import { getConfiguration, getConfigFilePath } from '../../../utils/config/index.js'
+import { p2pAnnounceStorage } from '../../../utils/cronjobs/p2pAnnounceStorage.js'
 import { OceanNodeConfigSchema } from '../../../utils/config/schemas.js'
 import {
   assertNoOverlappingServiceHostPortRanges,
@@ -222,6 +223,19 @@ export class PushConfigHandler extends AdminCommandHandler {
           await this.saveConfigToFile(currentConfig)
           const restoredConfig = await getConfiguration(true, false)
           this.getOceanNode().setConfig(restoredConfig)
+          // Reconcile the DHT back to the restored config too: a concurrent cron announce could
+          // have read the candidate config in the window above (the factory's pricing reads are
+          // live) and advertised the rejected keys while cancelling the real ones. The success
+          // path re-announces; the rollback path must as well, or the rejected keys linger (and
+          // the real ones stay withdrawn) until the next REPUBLISH_INTERVAL_HOURS cron. Same
+          // fire-and-forget guard as the success re-announce below.
+          p2pAnnounceStorage(this.getOceanNode()).catch((err) => {
+            CORE_LOGGER.error(
+              `Admin pushConfig: storage re-announce after rollback failed: ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            )
+          })
           return new Promise<P2PCommandResponse>((resolve) => {
             resolve({
               status: {
@@ -234,6 +248,19 @@ export class PushConfigHandler extends AdminCommandHandler {
             })
           })
         }
+        // The storage config just changed and the backend reloaded successfully: re-advertise
+        // the storage capabilities on the DHT immediately (a pack added/removed/retokened), so a
+        // runtime change does not wait out the REPUBLISH_INTERVAL_HOURS cron. Fire-and-forget —
+        // p2pAnnounceStorage guards its own body and never throws, but the extra catch keeps a
+        // hypothetical rejection off the process-fatal unhandledRejection path, and the admin
+        // response must not block on a DHT walk either way.
+        p2pAnnounceStorage(this.getOceanNode()).catch((err) => {
+          CORE_LOGGER.error(
+            `Admin pushConfig: storage re-announce failed: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          )
+        })
       }
 
       await this.getOceanNode().addC2DEngines()
