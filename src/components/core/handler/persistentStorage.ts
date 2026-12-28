@@ -983,8 +983,21 @@ export class PersistentStorageDownloadFileHandler extends CommandHandler {
         return { stream: null, status: { httpStatus: 403, error: e.message } }
       }
       const message = e instanceof Error ? e.message : String(e)
-      if (message.toLowerCase().includes('not found')) {
+      const lower = message.toLowerCase()
+      if (lower.includes('not found')) {
         return { stream: null, status: { httpStatus: 404, error: message } }
+      }
+      // An unsatisfiable range (first-byte-pos at/past EOF) is a 416, not a 500. The localfs path is
+      // caught above (offset >= size), but the S3 backend only learns the object size from the ranged
+      // GetObject itself: an at/past-EOF offset makes S3 throw InvalidRange ("not satisfiable") from
+      // getReadableStreamWithInfo BEFORE that check runs, so map it here. The object size is not known
+      // on this error path, so the (RFC 7233 SHOULD, not MUST) Content-Range header is omitted.
+      if (
+        (e as any)?.name === 'InvalidRange' ||
+        lower.includes('not satisfiable') ||
+        lower.includes('invalid range')
+      ) {
+        return { stream: null, status: { httpStatus: 416, error: message } }
       }
       logHandlerError('PersistentStorageDownloadFileHandler', message)
       return { stream: null, status: { httpStatus: 500, error: message } }

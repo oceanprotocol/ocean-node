@@ -341,10 +341,12 @@ const blockchainRegistry = new BlockchainRegistry(keyManager, config)
 
 if (config.hasP2P) {
   node = new OceanP2P(config, keyManager, dbconn)
-  await node.start()
-  // Attach the P2P observable-gauge callbacks now that libp2p is up. No-ops cleanly if P2P is
-  // disabled (this block only runs when hasP2P) or when telemetry is unconfigured.
-  registerP2PGauges(node)
+  // node.start() is DEFERRED until AFTER the persistent-storage quota reconcile below (see the
+  // "start P2P now" block). Starting libp2p here would let the node accept a P2P command — e.g. an
+  // upload — before buckets are reconciled/quarantined: in that window an authenticated upload to an
+  // existing bucket finds an empty quarantine set and skips quota verification (LocalFS:1031). Only
+  // the node OBJECT is needed below (OceanNode.getInstance, gauges); listening starts once storage
+  // is proven ready. HTTP (app.listen) already starts after the reconcile.
 }
 if (config.hasIndexer) {
   indexer = new OceanIndexer(dbconn, config, blockchainRegistry)
@@ -430,6 +432,17 @@ if (config.persistentStorage?.enabled && config.persistentStorage.type === 's3')
     await flushLogs()
     process.exit(1)
   }
+}
+
+// Start P2P ONLY now — after BOTH the localfs (checkAndApplyPersistentStorageQuota) and S3
+// persistent-storage quota reconciles above have completed (and failed closed via process.exit on
+// error). This closes the startup window in which libp2p would otherwise accept an upload before
+// reconcile/quarantine ran. HTTP (app.listen) likewise starts only after this point.
+if (config.hasP2P && node) {
+  await node.start()
+  // Attach the P2P observable-gauge callbacks now that libp2p is up. No-ops cleanly when telemetry
+  // is unconfigured.
+  registerP2PGauges(node)
 }
 
 function removeExtraSlashes(req: any, res: any, next: any) {
