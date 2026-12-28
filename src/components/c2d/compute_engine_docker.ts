@@ -3123,7 +3123,7 @@ export class C2DEngineDocker extends C2DEngine {
         ReadOnly: mount.ReadOnly
       } as MountSettings
     }
-    const volName = `${ownerId}-psvol-${tag}`
+    let volName = `${ownerId}-psvol-${tag}`
     const driver = mount.VolumeOptions.DriverConfig
     // Set a SOFT bound on the volume-plugin (rclone) VFS cache for a WRITABLE mount. Even in
     // vfs-cache-mode 'minimal' a file opened read+write is buffered to the plugin's cache dir (and
@@ -3150,11 +3150,22 @@ export class C2DEngineDocker extends C2DEngine {
       await this.docker.getVolume(volName).remove()
     } catch (e: any) {
       // 404 (no such volume) is the normal case — nothing to remove, fall through and create.
-      // Any other failure (e.g. 409: a container still references the volume) means we cannot
-      // guarantee the volume is re-created with current options; `createDockerVolume` is
-      // idempotent on the name and would silently keep the STALE driver opts (old endpoint /
-      // credentials). Fail loudly instead — callers turn this into a failed job / start.
-      if (e?.statusCode !== 404) {
+      if (e?.statusCode === 409) {
+        // 409 = the volume is still REFERENCED by a container. This happens on a service RESTART that
+        // retains the old container for output carry-over (copyServiceOutputs needs both containers
+        // alive at once): its mount uses this deterministic name. We can neither remove it (in use)
+        // nor reuse it (it carries the OLD container's driver opts). So give the NEW container's
+        // volume a DISTINCT name instead of throwing — fresh options are guaranteed, no collision.
+        // The old-name volume is labelled PS_VOLUME_LABEL and reclaimed by removePersistentStorageVolumes
+        // at stop/expiry once the retained container is gone.
+        volName = `${ownerId}-psvol-${tag}-${Math.random().toString(36).slice(2, 10)}`
+        CORE_LOGGER.debug(
+          `persistent-storage volume for ${ownerId}/${tag} is still in use (restart carry-over); creating replacement volume ${volName}`
+        )
+      } else if (e?.statusCode !== 404) {
+        // Any other failure means we cannot guarantee the volume is re-created with current options
+        // (createDockerVolume is idempotent on the name and would silently keep STALE driver opts).
+        // Fail loudly — callers turn this into a failed job / start.
         throw new Error(
           `failed to remove stale persistent-storage volume ${volName} before re-create: ${e?.message ?? e}`
         )
@@ -5693,6 +5704,25 @@ export class C2DEngineDocker extends C2DEngine {
       if (!reason) continue
       if (!(await this.tryAcquireServiceLifecycleLock(svc.serviceId))) continue
       try {
+        // Re-read under the lock: the verdict was computed BEFORE acquiring the lifecycle lock, and in
+        // that window the owner could have regained access and completed a restart. Only stop if the
+        // service is still Running with the SAME container we evaluated — otherwise doStopService would
+        // stop a fresh replacement, end its paid window and release its ports. Mirrors the disk-stop
+        // guard (fresh.containerId !== job.containerId).
+        const [fresh] = await this.db.getServiceJob(svc.serviceId, svc.owner)
+        if (
+          !fresh ||
+          fresh.status !== ServiceStatusNumber.Running ||
+          fresh.containerId !== svc.containerId
+        ) {
+          CORE_LOGGER.debug(
+            `Service ${svc.serviceId}: skipping C10 stop, the record moved on under the lock ` +
+              `(status ${fresh?.status ?? 'gone'}, container ${
+                fresh?.containerId ?? 'gone'
+              } vs evaluated ${svc.containerId})`
+          )
+          continue
+        }
         CORE_LOGGER.warn(`Service ${svc.serviceId}: stopping — ${reason} (C10)`)
         await this.doStopService(svc.serviceId, svc.owner, false, true)
       } catch (e: any) {
@@ -5980,7 +6010,15 @@ export class C2DEngineDocker extends C2DEngine {
   // Removes a service's cache volume. Best-effort: never throws. Returns true only when a
   // volume was actually removed (a 404/already-gone is not a removal). The caller MUST have
   // removed the container first — Docker refuses to remove a volume still attached to one.
-  private async removeServiceCacheVolume(serviceId: string): Promise<boolean> {
+  // Returns true if it removed the volume, false if the volume was already absent (404). On any
+  // OTHER error the volume may still EXIST: with throwOnError=true that throws (the caller must not
+  // treat the cache as wiped — e.g. a wipeCache restart must not reuse it), otherwise it logs and
+  // returns false for the best-effort cleanup callers. A false return therefore means "gone" ONLY
+  // when throwOnError is set; without it, false conflates absent with failed-to-remove.
+  private async removeServiceCacheVolume(
+    serviceId: string,
+    throwOnError = false
+  ): Promise<boolean> {
     const name = this.serviceCacheVolumeName(serviceId)
     try {
       await this.docker.getVolume(name).remove()
@@ -5994,6 +6032,11 @@ export class C2DEngineDocker extends C2DEngine {
       CORE_LOGGER.error(
         `service ${serviceId}: failed to remove cache volume ${name}: ${e?.message ?? e}`
       )
+      if (throwOnError) {
+        throw new Error(
+          `service ${serviceId}: cache volume ${name} could not be removed: ${e?.message ?? e}`
+        )
+      }
       return false
     }
   }
@@ -8816,16 +8859,33 @@ export class C2DEngineDocker extends C2DEngine {
         // be removed; the new container then starts from a fresh, empty cache.
         if (previous) {
           await this.archiveServiceOutputs(job, previous)
-          await previous.remove({ force: true, v: true }).catch((e) => {
+          try {
+            await previous.remove({ force: true, v: true })
+          } catch (e: any) {
+            // A 404 means it is already gone — fine. Any OTHER failure leaves the stopped old
+            // container still REFERENCING the cache volume, so the volume cannot be wiped. Do NOT
+            // clear the reference or fall through: a replacement would reuse the un-wiped cache and
+            // the now-untracked container would block later wipes. Keep job.previousContainerId and
+            // fail the restart so cleanup can retry.
+            if (e?.statusCode !== 404) {
+              throw new Error(
+                `restart ${serviceId}: cannot wipe cache — old container removal failed: ${
+                  e?.message ?? e
+                }`
+              )
+            }
             logDockerCleanupError(
               e,
               `restart ${serviceId}: disk-quota wipe old container remove: ${e.message}`
             )
-          })
+          }
           previous = null
           delete job.previousContainerId
         }
-        await this.removeServiceCacheVolume(serviceId)
+        // Require the cache volume to be gone (removed, or confirmed absent) BEFORE provisioning the
+        // replacement; a non-404 removal failure throws so the new container never starts on a cache
+        // that should have been wiped.
+        await this.removeServiceCacheVolume(serviceId, true)
         // Clear the flag BEFORE ensureServiceCacheVolume runs: the volume was just removed, so it
         // is re-created fresh below and its cap comes from the create result — not the (now
         // stale) prior flag that ensureServiceCacheVolume would otherwise trust for an existing

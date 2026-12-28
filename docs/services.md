@@ -419,6 +419,21 @@ above all — so a model server or fine-tuning job fetches them once and keeps t
   reservation stays restartable until `expiresAt`, and the cache is there when the service
   comes back. The volume is `chmod 777`'d (so a non-root container user can write) on every
   start, so a chmod that failed or was interrupted on an earlier start is retried.
+  - **How the `chmod` runs (and its one soft edge).** A named volume's mountpoint is root-owned
+    and not reachable on the host, so the node chmods it from a throwaway one-shot container that
+    mounts the cache and runs `chmod 777` as root. That container uses the **service's own image**
+    (falling back to a tiny operator image only if one is already local — it never pulls), because
+    running as root makes the chmod work regardless of the image's default user. The image is
+    tenant-controlled, so the helper is locked down: no network, all caps dropped, `no-new-privileges`,
+    cpu/memory/pid limits, a short timeout, and a **read-only root filesystem** (`ReadonlyRootfs`) —
+    so a trojan `chmod` in a tenant image has **no writable container layer to fill**. The only
+    writable path left is the mounted cache volume itself (the chmod target). When the node runs with
+    **disk hard caps active** (the recommended posture), that cache volume is size-capped, so even
+    that path is bounded. The residual: with hard caps **unavailable or disabled** (best-effort /
+    soft-accounting mode) a freshly created cache can be uncapped, and a malicious `chmod` could grow
+    it until the sampling monitor's next tick. This is accepted as part of the best-effort posture;
+    operators who need a hard guarantee should run with disk hard caps enabled and/or pre-stage a
+    small trusted helper image locally so the tenant image is never used for the chmod.
 - **A disk-quota restart starts the cache EMPTY.** The one automatic exception to "survives
   restarts": when you restart a service that is in `DiskQuotaExceeded` (monitor mode only), the
   cache volume is **wiped first** so the new container starts with an empty `/tmp/cache_bucket`.

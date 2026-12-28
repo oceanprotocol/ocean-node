@@ -24,7 +24,8 @@ import {
   BucketIdConflictError,
   CreateBucketResult,
   PersistentStorageFactory,
-  PersistentStorageFileInfo
+  PersistentStorageFileInfo,
+  PersistentStorageQuotaExceededError
 } from './PersistentStorageFactory.js'
 
 import type { AccessList } from '../../@types/AccessList.js'
@@ -87,6 +88,11 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
   /** True when each logical bucket is its own real S3 bucket with an RGW hard quota (Ceph only). */
   private readonly realBucketMode: boolean
   private adminClient: RgwAdminClient | null = null
+  // realBucket buckets whose required RGW hard quota could NOT be (re)applied — e.g. a crash left the
+  // real bucket created but uncapped and the startup reconcile could not restore the cap. Writes to a
+  // quarantined bucket are REFUSED (uploadFile) until the cap is applied, and getQuarantinedBuckets()
+  // surfaces it so a running rw mount of it is stopped (C10). Cleared only on a successful apply.
+  private quotaReconcileFailed: Set<string> = new Set()
 
   constructor(
     node: OceanNode,
@@ -579,6 +585,12 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
    * a per-bucket failure is logged and skipped so one bad bucket never aborts startup. No-op in prefix
    * mode (no per-logical-bucket object to cap) and for non-realBucket/foreign rows.
    */
+  // realBucket buckets whose required hard quota could not be applied — surfaced so the running-time
+  // policy check (C10) stops an rw mount of a now-uncapped bucket, mirroring localfs.
+  public getQuarantinedBuckets(): string[] {
+    return [...this.quotaReconcileFailed]
+  }
+
   public async reconcileQuotas(): Promise<void> {
     if (!this.realBucketMode) return
     let rows: BucketRow[]
@@ -605,10 +617,17 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
       try {
         await this.setBucketQuotaByName(row.realBucketName, bytes)
         applied++
+        // Cap restored — lift any quarantine from a prior failed apply so writes resume.
+        this.quotaReconcileFailed.delete(row.bucketId)
       } catch (e: any) {
         failed++
+        // QUARANTINE: the real bucket exists but its required hard cap could not be (re)applied
+        // (e.g. a crash left it created-but-uncapped and this restart could not restore the quota).
+        // Refuse writes to it until the cap is applied, rather than leaving an uncapped bucket
+        // available — see uploadFile / getQuarantinedBuckets. Cleared on a later successful apply.
+        this.quotaReconcileFailed.add(row.bucketId)
         CORE_LOGGER.error(
-          `PersistentStorageS3 realBucket quota reconcile: bucket ${row.bucketId} re-apply failed (${e?.name ?? 'Error'})`
+          `PersistentStorageS3 realBucket quota reconcile: bucket ${row.bucketId} re-apply failed (${e?.name ?? 'Error'}); quarantined (writes refused until capped)`
         )
       }
     }
@@ -852,6 +871,16 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     // upload is a WRITE: require write access (owner or write-list member), not just read access.
     await this.assertConsumerAllowedForBucket(consumerAddress, bucketId, 'rw')
     PersistentStorageS3.validateFileName(fileName)
+    // Refuse writes to a QUARANTINED realBucket: its required RGW hard cap could not be (re)applied
+    // (e.g. a crash left it created-but-uncapped and reconcile could not restore it). Allowing the
+    // upload would store bytes with no remote size cap. The quarantine clears on a later successful
+    // quota apply (reconcileQuotas); operators can re-run reconcile once RGW admin access is restored.
+    if (this.realBucketMode && this.quotaReconcileFailed.has(bucketId)) {
+      throw new PersistentStorageQuotaExceededError(
+        `Bucket ${bucketId} is quarantined: its per-bucket disk quota could not be applied; ` +
+          `refusing the upload until the cap is restored`
+      )
+    }
 
     const client = await this.getClient()
     // Count bytes as they stream through, so a post-commit HeadObject failure (the write itself
