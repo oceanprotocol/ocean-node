@@ -106,8 +106,46 @@ describe('Persistent storage status — pack catalogue announcement', () => {
 
   it('announces paid=false and no pricing in free mode', async () => {
     config.persistentStorage.pricing = undefined
+    config.persistentStorage.maxBucketSizeBytes = undefined
     const s = await statusBody()
     expect(s.persistentStorage?.paid).to.equal(false)
     expect(s.persistentStorage?.pricing ?? null).to.equal(null)
+  })
+
+  // freeSizeGB lets a client that discovered a free-storage provider on the DHT verify its size
+  // against status. It must be present only in free mode with a whole-GB quota, and must use the
+  // SAME bytes->GB rounding the DHT announce uses, so the two never disagree.
+  it('free mode with a whole-GB quota: reports freeSizeGB', async () => {
+    config.persistentStorage.pricing = undefined
+    config.persistentStorage.maxBucketSizeBytes = 10 * 1024 * 1024 * 1024
+    const s = await statusBody()
+    expect(s.persistentStorage?.paid).to.equal(false)
+    expect(s.persistentStorage?.freeSizeGB).to.equal(10)
+  })
+
+  it('free mode unlimited (no quota): freeSizeGB absent', async () => {
+    config.persistentStorage.pricing = undefined
+    config.persistentStorage.maxBucketSizeBytes = 0
+    const s = await statusBody()
+    expect(s.persistentStorage?.paid).to.equal(false)
+    expect(s.persistentStorage?.freeSizeGB ?? null).to.equal(null)
+  })
+
+  it('free mode sub-1GB quota: freeSizeGB reported as 0 (a finite cap, not unlimited)', async () => {
+    config.persistentStorage.pricing = undefined
+    // 500 MB -> floor(0.48) = 0. A quota IS configured, so the field is PRESENT as 0 — the signal
+    // "finite cap, below 1 GB". Only a truly-unlimited node (no quota) omits it. A client then reads
+    // 0 as "offers <1GB" and never matches a sized request, instead of mistaking absence for unlimited.
+    config.persistentStorage.maxBucketSizeBytes = 500 * 1024 * 1024
+    const s = await statusBody()
+    expect(s.persistentStorage?.freeSizeGB).to.equal(0)
+  })
+
+  it('paid mode: freeSizeGB absent even if a quota is set', async () => {
+    config.persistentStorage.pricing = PRICING
+    config.persistentStorage.maxBucketSizeBytes = 10 * 1024 * 1024 * 1024
+    const s = await statusBody()
+    expect(s.persistentStorage?.paid).to.equal(true)
+    expect(s.persistentStorage?.freeSizeGB ?? null).to.equal(null)
   })
 })

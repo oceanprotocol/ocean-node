@@ -854,7 +854,20 @@ client can tell whether it qualifies before attempting a purchase.
    `durationDays` and `price`, plus `deleteGraceDays` / `maxValidityDays`. The same catalogue is also
    announced on **node status** under `persistentStorage` (`paid: boolean`, and in paid mode
    `pricing: { packs, deleteGraceDays, maxValidityDays }`), so a client can discover pricing from the
-   status it already fetches — no separate call needed.
+   status it already fetches — no separate call needed. In **free mode** status instead carries
+   `freeSizeGB` (the per-bucket cap in whole GB) **whenever `PERSISTENT_STORAGE_MAX_BUCKET_SIZE` is
+   set** — including `0` for a sub-1GB cap — and **omits** it only when storage is **unlimited** (no
+   quota). So a client reads an absent `freeSizeGB` as "unlimited" and any present value (incl. `0`)
+   as a finite cap to check the requested size against.
+
+   **Discovering a node in the first place.** All of the above assumes you already have a node. To
+   find one without knowing a peer, use **storage capability discovery on the DHT**: a node
+   advertises the size buckets it offers (and, for paid packs, the payment `chainId`/`token`), so a
+   client can look up "who offers 20 GB" — optionally "…paid with USDC on Base" — then call `status`
+   on each hit to read the exact `pricing` / `freeSizeGB` above. The advertised bytes are a coarse,
+   lossy prefilter; `status` is the source of truth. See
+   [networking.md → Storage capability discovery (DHT)](networking.md#storage-capability-discovery-dht)
+   for the byte-exact capability format and the full client flow.
 1. **Initialize payment** (`POST …/persistentStorage/payment/initialize` for a new bucket, or
    `POST …/persistentStorage/buckets/:bucketId/payment/initialize` to renew an existing one;
    command `persistentStorageInitializePayment`): given `{ chainId, feeToken, packId }`, returns

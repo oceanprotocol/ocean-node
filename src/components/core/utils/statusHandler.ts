@@ -13,6 +13,7 @@ import { SupportedNetwork } from '../../../@types/blockchain.js'
 import { humanizeHex } from '../../../utils/humanHash.js'
 import { getPackageVersion } from '../../../utils/version.js'
 import { getNodeOwnerInfo } from '../../../utils/config.js'
+import { bytesToWholeGB } from '../../P2P/storageCapability.js'
 
 function getSupportedStorageTypes(config: OceanNodeConfig): StorageTypes {
   return {
@@ -330,9 +331,24 @@ export async function status(
     // persistentStorageListPacks command). getPricing() is the canonical check: non-null only when
     // ≥1 pack is configured (paid mode). Guarded: status must never fail if storage is absent.
     try {
-      const pricing = oceanNode.getPersistentStorage()?.getPricing() ?? null
+      const storage = oceanNode.getPersistentStorage()
+      const pricing = storage?.getPricing() ?? null
       nodeStatus.persistentStorage.paid = pricing !== null
       if (pricing) nodeStatus.persistentStorage.pricing = pricing
+      // Free mode has no pack catalogue, so a client that discovered a free-storage provider on
+      // the DHT would otherwise have no way to confirm its size from status. The field must
+      // disambiguate the two free-mode sub-cases, which otherwise both look the same to a client:
+      //   - a per-bucket quota IS configured  -> report freeSizeGB = whole GB of that cap. This is
+      //     `0` for a sub-1GB cap (the node can give less than 1 GB) — reported as 0, NOT omitted,
+      //     so a client reads it as "finite cap, 0 GB" and a sized request never matches it.
+      //   - NO quota (truly unlimited)         -> omit the field. Absence is the unlimited signal.
+      // Using the same bytes->GB conversion the DHT free-mode announce uses keeps the two in step.
+      if (storage && !pricing) {
+        const quotaBytes = storage.getPerBucketQuotaBytes()
+        if (quotaBytes > 0) {
+          nodeStatus.persistentStorage.freeSizeGB = bytesToWholeGB(quotaBytes)
+        }
+      }
     } catch {
       // storage not initialised (e.g. no DB): leave `paid` unset rather than failing status
     }
