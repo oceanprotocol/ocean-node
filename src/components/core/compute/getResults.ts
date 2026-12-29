@@ -79,7 +79,11 @@ export class ComputeGetResultHandler extends CommandHandler {
       // finished job's results are never stranded behind an opaque 500.
       try {
         for (const candidate of this.getOceanNode().getC2DEngines().getAllEngines()) {
-          const jobs = await candidate.getComputeJobStatus(task.consumerAddress, null, jobId)
+          const jobs = await candidate.getComputeJobStatus(
+            task.consumerAddress,
+            null,
+            jobId
+          )
           if (jobs && jobs.length > 0) {
             engine = candidate
             break
