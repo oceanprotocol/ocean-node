@@ -99,7 +99,7 @@ export class PersistentStorageS3 extends PersistentStorageFactory {
     buckets: BucketRegistry,
     configOverride?: OceanNodeConfig
   ) {
-    super(node, buckets)
+    super(node, buckets, configOverride)
     // Snapshot the config at construction (default: the live config). A `configOverride` lets
     // pushConfig build this backend against the CANDIDATE config to validate init() (endpoint /
     // credentials / bucket / layout) before the candidate is published — init() reads only this

@@ -5739,6 +5739,13 @@ export class C2DEngineDocker extends C2DEngine {
     const ps = OceanNode.getInstance().getPersistentStorage()
     if (!ps) throw new Error('Persistent storage is not configured on this node')
     if (job.outputBucketId) {
+      // Payment gate, matching the request-time rw gate in validateBucketMounts (compute/utils.ts).
+      // getDockerOutputMountObject checks existence + ACL + quota, but NOT payment state. This path
+      // also runs on the pre-claim refresh (after a possibly-minutes-long image step) and on restart,
+      // so a paid bucket that lapsed to readonly/expired in the meantime would otherwise still get a
+      // WRITABLE mount and the consumer would be charged at the claim to write into an unpaid bucket.
+      // No-op in free mode (nonbilled buckets are always writable); throws PaymentRequired otherwise.
+      await ps.assertBucketWritable(job.outputBucketId)
       mounts.push(await ps.getDockerOutputMountObject(job.outputBucketId, job.owner))
     }
     // This path reads the PERSISTED job.buckets and runs on restart (and node-restart resume),
@@ -5752,9 +5759,14 @@ export class C2DEngineDocker extends C2DEngine {
       throw new Error(rwRestartError)
     }
     for (const b of job.buckets ?? []) {
-      mounts.push(
-        await ps.getDockerBucketMountObject(b.bucketId, job.owner, b.mode ?? 'ro')
-      )
+      const mode = b.mode ?? 'ro'
+      // Same payment gate as the output bucket: an rw whole-bucket mount is a write path, so the
+      // bucket must be currently payable-to-write. ro mounts are reads and stay valid through the
+      // grace window, so they are NOT gated here (mirrors validateBucketMounts, which only gates rw).
+      if (mode === 'rw') {
+        await ps.assertBucketWritable(b.bucketId)
+      }
+      mounts.push(await ps.getDockerBucketMountObject(b.bucketId, job.owner, mode))
     }
     return mounts
   }

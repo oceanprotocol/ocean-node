@@ -12,6 +12,7 @@ import type {
 import type { BucketRegistry, BucketRow } from '../database/BucketRegistry.js'
 import { getAddress } from 'ethers'
 import { OceanNode } from '../../OceanNode.js'
+import type { OceanNodeConfig } from '../../@types/OceanNode.js'
 import { checkAddressOnAccessList } from '../../utils/accessList.js'
 
 export class PersistentStorageAccessDeniedError extends Error {
@@ -152,10 +153,34 @@ const DEFAULT_MAX_VALIDITY_DAYS = 365
 export abstract class PersistentStorageFactory {
   private node: OceanNode
   private buckets: BucketRegistry
+  // When this backend was built for a CANDIDATE config (admin pushConfig prepare path), the config
+  // snapshot it must read POLICY from — quota size, quota enforcement, pricing, sharing. The live
+  // config is still the PREVIOUS one until the candidate is activated, so a pre-publish reconcile
+  // that read the live config would apply the OUTGOING quotas, not the proposed ones. Undefined on a
+  // normally-constructed (live) backend, which then reads the live config dynamically. After
+  // activation the live config equals this snapshot, so a retained override never diverges from live.
+  // Only POLICY reads use it; backend options (folder / S3 endpoint+creds) are snapshotted by the
+  // subclasses. See createPersistentStorage / OceanNode.preparePersistentStorage.
+  private readonly configOverride?: OceanNodeConfig
 
-  constructor(node: OceanNode, buckets: BucketRegistry) {
+  constructor(
+    node: OceanNode,
+    buckets: BucketRegistry,
+    configOverride?: OceanNodeConfig
+  ) {
     this.node = node
     this.buckets = buckets
+    this.configOverride = configOverride
+  }
+
+  /**
+   * The `persistentStorage` config section this backend reads policy from: the CANDIDATE snapshot
+   * when the backend was built for a pushConfig prepare, otherwise the live config. Binding quota /
+   * enforcement / pricing / sharing reads to the candidate is what lets the pre-publish reconcile
+   * apply the PROPOSED policy instead of the outgoing one.
+   */
+  private psConfig(): OceanNodeConfig['persistentStorage'] {
+    return (this.configOverride ?? this.node.getConfig()).persistentStorage
   }
 
   /**
@@ -522,8 +547,7 @@ export abstract class PersistentStorageFactory {
    * phase. 0 (or unset) = no quota applied.
    */
   public getPerBucketQuotaBytes(): number {
-    const cfg = this.node.getConfig().persistentStorage as
-      { maxBucketSizeBytes?: number } | undefined
+    const cfg = this.psConfig() as { maxBucketSizeBytes?: number } | undefined
     const max = cfg?.maxBucketSizeBytes
     return typeof max === 'number' && max > 0 ? Math.floor(max) : 0
   }
@@ -555,8 +579,7 @@ export abstract class PersistentStorageFactory {
 
   /** Whether the node refuses to operate without hard quotas (PERSISTENT_STORAGE_QUOTA_ENFORCED). */
   public isQuotaEnforced(): boolean {
-    const cfg = this.node.getConfig().persistentStorage as
-      { quotaEnforced?: boolean } | undefined
+    const cfg = this.psConfig() as { quotaEnforced?: boolean } | undefined
     return cfg?.quotaEnforced === true
   }
 
@@ -647,7 +670,7 @@ export abstract class PersistentStorageFactory {
 
   /** The configured pricing (packs), or null when the node runs in FREE mode (no packs). */
   public getPricing(): PersistentStoragePricing | null {
-    const pricing = this.node.getConfig().persistentStorage?.pricing
+    const pricing = this.psConfig()?.pricing
     if (!pricing || !pricing.packs) return null
     // At least one pack must be offered on some chain/token, else it is effectively free mode.
     const hasAny = Object.values(pricing.packs).some((groups) =>
@@ -765,12 +788,12 @@ export abstract class PersistentStorageFactory {
 
   /** Whether bucket access lists are honoured (off by default). When off, only the bucket owner can use a bucket. */
   public isBucketSharingAllowed(): boolean {
-    return this.node.getConfig().persistentStorage?.allowBucketSharing === true
+    return this.psConfig()?.allowBucketSharing === true
   }
 
   /** Max buckets a single owner may hold; 0 = unlimited (default). */
   public getMaxBucketsPerOwner(): number {
-    const max = this.node.getConfig().persistentStorage?.maxBucketsPerOwner
+    const max = this.psConfig()?.maxBucketsPerOwner
     return typeof max === 'number' && max > 0 ? max : 0
   }
 

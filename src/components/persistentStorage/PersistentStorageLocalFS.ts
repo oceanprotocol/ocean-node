@@ -71,7 +71,7 @@ export class PersistentStorageLocalFS extends PersistentStorageFactory {
     buckets: BucketRegistry,
     configOverride?: OceanNodeConfig
   ) {
-    super(node, buckets)
+    super(node, buckets, configOverride)
     // Default to the live config; a `configOverride` lets pushConfig build this backend against the
     // CANDIDATE config for pre-publish validation (see createPersistentStorage).
     const options = (configOverride ?? node.getConfig()).persistentStorage
