@@ -2369,6 +2369,12 @@ export class C2DEngineDocker extends C2DEngine {
       })
       // add results for algoLogs
       res.results = await this.getResults(job.jobId)
+      // Hand clients the FULL `${clusterHash}-${jobId}` form — matching startCompute and the
+      // single-job status path — so the jobId they get back is exactly the one getComputeResult
+      // expects (previously this path returned the bare jobId, which getComputeResult could not
+      // resolve → 500). getResults above intentionally used the bare job.jobId (storage-path key),
+      // and the GET_STATUS/GET_RESULT handlers strip this prefix again before any db lookup.
+      res.jobId = `${this.getC2DConfig().hash}-${res.jobId}`
       statusResults.push(res)
     }
 

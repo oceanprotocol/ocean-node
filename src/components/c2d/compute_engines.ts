@@ -148,6 +148,16 @@ export class C2DEngines {
       const engineConfig = await engine.getC2DConfig()
       if (engineConfig.hash === clusterHash) return engine
     }
+    // Diagnostic: this path previously threw silently (callers that did not catch+fall back
+    // surfaced an opaque 500). Log what was asked vs. what exists so a mismatch — e.g. a caller
+    // passing a bare jobId instead of the `${clusterHash}-${jobId}` form — is visible.
+    const liveHashes = await Promise.all(
+      this.engines.map(async (e) => (await e.getC2DConfig()).hash)
+    )
+    CORE_LOGGER.error(
+      `getC2DByHash: no engine matched '${clusterHash}'. ` +
+        `${this.engines.length} engine(s), live hashes: [${liveHashes.join(', ')}]`
+    )
     throw new Error(`C2D Engine not found by hash: ${clusterHash}`)
   }
 
