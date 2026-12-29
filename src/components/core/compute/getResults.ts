@@ -77,6 +77,13 @@ export class ComputeGetResultHandler extends CommandHandler {
       // No cluster-hash prefix (bare jobId), or the hash lookup failed: resolve the engine that
       // actually owns this job, mirroring the status handler's getAllEngines resilience so a
       // finished job's results are never stranded behind an opaque 500.
+      //
+      // All docker engines share ONE db, so getComputeJobStatus is not engine-scoped: any engine
+      // returns the row for a given jobId. We must therefore not pick the first candidate that
+      // returns a match — that would route result retrieval to the wrong engine's storage dir in a
+      // multi-engine deployment. The status result carries the full `${ownerHash}-${jobId}` form
+      // (prefixed with the job's own clusterHash), so recover the owner hash from it and resolve
+      // the owning engine by hash; only if no prefix is present do we keep the matching candidate.
       try {
         for (const candidate of this.getOceanNode().getC2DEngines().getAllEngines()) {
           const jobs = await candidate.getComputeJobStatus(
@@ -85,7 +92,11 @@ export class ComputeGetResultHandler extends CommandHandler {
             jobId
           )
           if (jobs && jobs.length > 0) {
-            engine = candidate
+            const ownerSep = jobs[0].jobId.indexOf('-')
+            const ownerHash = ownerSep > -1 ? jobs[0].jobId.slice(0, ownerSep) : null
+            engine = ownerHash
+              ? await this.getOceanNode().getC2DEngines().getC2DByHash(ownerHash)
+              : candidate
             break
           }
         }

@@ -2374,7 +2374,12 @@ export class C2DEngineDocker extends C2DEngine {
       // expects (previously this path returned the bare jobId, which getComputeResult could not
       // resolve → 500). getResults above intentionally used the bare job.jobId (storage-path key),
       // and the GET_STATUS/GET_RESULT handlers strip this prefix again before any db lookup.
-      res.jobId = `${this.getC2DConfig().hash}-${res.jobId}`
+      // Prefix with the job's OWN clusterHash (from the pre-omit db row), not this engine's hash:
+      // all docker engines share one DB, so this method can be invoked on a non-owning engine
+      // (e.g. the getComputeResult fallback search); using this.getC2DConfig().hash there would
+      // mis-attribute the job to the querying engine and route result/log retrieval to the wrong
+      // storage dir. clusterHash is set at job creation; fall back to this engine only if absent.
+      res.jobId = `${job.clusterHash || this.getC2DConfig().hash}-${res.jobId}`
       statusResults.push(res)
     }
 
