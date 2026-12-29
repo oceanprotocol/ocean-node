@@ -200,12 +200,15 @@ export class PushConfigHandler extends AdminCommandHandler {
       }
 
       // PRE-COMMIT prepare: when the persistent-storage config changed, build + init (S3: SSRF +
-      // HeadBucket / ListBuckets + admin probe + layout; localfs: folder) + reconcile the NEW backend
-      // against the CANDIDATE snapshot (not the live config) BEFORE publishing, WITHOUT making it live.
-      // This both validates the proposed backend (a bad one is rejected before anything is written) and
-      // yields a ready backend to swap in together with setConfig below. On failure nothing is written
-      // or activated; the previous config + backend stay. preparedStorage is null when storage is
-      // disabled in the candidate (the swap below then clears the live backend).
+      // HeadBucket / ListBuckets + admin probe + layout; localfs: folder) + a read-only bucket-registry
+      // probe of the NEW backend against the CANDIDATE snapshot (not the live config) BEFORE publishing,
+      // WITHOUT making it live. This validates the proposed backend (a bad one is rejected before
+      // anything is written) and yields a ready backend to swap in together with setConfig below. Quota
+      // APPLY is deliberately NOT done here (see preparePersistentStorage): reconcileQuotas() mutates
+      // shared live filesystem caps, so it is deferred to AFTER the config is committed and the backend
+      // activated — otherwise a failed save would leave the old backend serving candidate-capped buckets.
+      // On failure nothing is written or activated; the previous config + backend stay. preparedStorage
+      // is null when storage is disabled in the candidate (the swap below then clears the live backend).
       let preparedStorage: PersistentStorageFactory | null = null
       if (persistentStorageChanged) {
         try {
@@ -233,16 +236,39 @@ export class PushConfigHandler extends AdminCommandHandler {
       // (updates the getConfiguration() cache + re-registers the P2P budget), set it on the node, and
       // SWAP IN the already-prepared backend in the SAME tick — no await between setConfig and the swap,
       // so the live config and the live backend never disagree. Preparing the backend BEFORE this point
-      // (preparePersistentStorage above) is what closes the race: PersistentStorageFactory pricing reads
-      // use the LIVE config, so publishing the candidate config before the backend is ready would let a
-      // concurrent bucket create price against the candidate through the OLD backend, and a late reload
-      // failure would strand the mis-priced bucket. A bad backend was already rejected before anything
-      // was written, so there is no post-publish rollback to do. addC2DEngines runs after.
+      // closes the pricing race: PersistentStorageFactory pricing reads use the live config, so
+      // publishing the candidate config before the backend is ready would let a concurrent bucket create
+      // price against the candidate through the OLD backend. The quota APPLY (reconcileQuotas) runs just
+      // AFTER activation, on the now-live backend — so no shared filesystem cap is changed before the
+      // config commits: a failed save leaves the old config AND the old on-disk caps intact, with nothing
+      // to roll back. addC2DEngines runs after.
       await this.saveConfigToFile(mergedConfig)
       const newConfig = await getConfiguration(true, false)
       this.getOceanNode().setConfig(newConfig)
       if (persistentStorageChanged) {
         this.getOceanNode().activatePersistentStorage(preparedStorage)
+        // POST-COMMIT quota apply: the candidate config is now live and its backend swapped in, so apply
+        // the per-bucket disk caps to the live filesystem (localfs kernel project quotas / S3 RGW
+        // quotas). Deferring to here keeps the apply on the committed side of saveConfigToFile — nothing
+        // on disk changed while the push could still fail. The registry was already probed in
+        // preparePersistentStorage, so the only throw condition (unreadable registry) is near-impossible
+        // now; a per-bucket apply failure QUARANTINES that bucket (writes refused until it can be capped),
+        // it does not throw, so the node stays up and fail-closed. A throw here would mean the committed
+        // config is live but caps are not fully applied — log it (the write path re-verifies enforced /
+        // paid buckets, so they stay fail-closed) rather than fail the response for an already-applied
+        // config; a restart re-runs the reconcile.
+        if (preparedStorage) {
+          try {
+            await preparedStorage.reconcileQuotas()
+          } catch (err) {
+            CORE_LOGGER.error(
+              `Admin pushConfig: post-activation quota reconcile failed (config committed and live; ` +
+                `enforced/paid buckets remain fail-closed at the write path; restart to re-reconcile): ${
+                  err instanceof Error ? err.message : String(err)
+                }`
+            )
+          }
+        }
         // Re-advertise the storage capabilities on the DHT immediately (a pack added/removed/retokened)
         // so a runtime change does not wait out the REPUBLISH_INTERVAL_HOURS cron. Fire-and-forget —
         // p2pAnnounceStorage guards its own body and never throws, but the extra catch keeps a

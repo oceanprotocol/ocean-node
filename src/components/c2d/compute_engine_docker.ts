@@ -3621,6 +3621,15 @@ export class C2DEngineDocker extends C2DEngine {
           return
         }
         try {
+          // Payment gate, matching the request-time rw gate (validateBucketMounts) and the service
+          // path (serviceBucketMounts): an rw whole-bucket mount is a write path, so re-check the
+          // bucket is currently payable-to-write. This path runs from the PERSISTED job.buckets after
+          // the queue/image wait and on restart/resume, so a paid bucket that lapsed to readonly/expired
+          // in the meantime would otherwise still get a WRITABLE mount. ro mounts are reads and stay
+          // valid through the grace window, so they are not gated. No-op in free mode.
+          if ((b.mode ?? 'ro') === 'rw') {
+            await ps.assertBucketWritable(b.bucketId)
+          }
           // Materialize so the mount is a valid dockerode Mount: a localfs bind passes through
           // unchanged; an S3 whole-bucket mount is turned into a per-job rclone volume (its writable
           // VFS cache capped from the job disk quota). The tag names the per-job volume for the S3 case.
@@ -3753,6 +3762,9 @@ export class C2DEngineDocker extends C2DEngine {
           if (!ps) {
             throw new Error('Persistent storage is not configured on this node')
           }
+          // Output bucket is always mounted rw: re-check payment before creating the writable mount,
+          // same as the request-time gate and the service path. No-op in free mode.
+          await ps.assertBucketWritable(job.outputBucketId)
           const outputMount = await this.materializePersistentStorageMount(
             await ps.getDockerOutputMountObject(job.outputBucketId, job.owner),
             job.jobId,

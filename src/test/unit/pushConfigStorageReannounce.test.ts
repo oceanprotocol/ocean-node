@@ -57,7 +57,9 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
   let cancelled: string[]
   let prepareCalls: number
   let activateCalls: number
+  let reconcileCalls: number
   let prepareShouldFail: boolean
+  let reconcileShouldFail: boolean
   // Resolves the moment the handler's fire-and-forget announce first calls advertiseString, so a
   // positive test can await the effect deterministically instead of racing a fixed delay.
   let advertiseGate: Promise<void>
@@ -66,6 +68,14 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
   // A paid-mode storage stub: one 1 GB pack, so computeStorageCapabilities yields a known string.
   const PAID_STORAGE = {
     isPaidMode: () => true,
+    // Post-commit quota apply: the handler awaits this AFTER activation. A throw here must NOT fail the
+    // response (the config is already committed) — it is caught and logged fail-closed.
+    reconcileQuotas: () => {
+      reconcileCalls++
+      return reconcileShouldFail
+        ? Promise.reject(new Error('reconcile cannot list buckets'))
+        : Promise.resolve()
+    },
     listPacks: () => [
       {
         id: 'p1',
@@ -99,8 +109,9 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
       // announce correctly computes an empty capability set.
       getPersistentStorage: () =>
         current.persistentStorage?.enabled ? PAID_STORAGE : null,
-      // Prepare seam: build + init + reconcile the candidate backend BEFORE publishing (no swap). The
-      // handler rejects before writing anything if this throws, so there is no post-publish rollback.
+      // Prepare seam: build + init + a read-only registry probe of the candidate backend BEFORE
+      // publishing (no swap, NO quota apply — that is deferred to reconcileQuotas() after activation).
+      // The handler rejects before writing anything if this throws, so there is no post-publish rollback.
       preparePersistentStorage: (candidate: OceanNodeConfig) => {
         prepareCalls++
         if (prepareShouldFail)
@@ -154,7 +165,9 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
     cancelled = []
     prepareCalls = 0
     activateCalls = 0
+    reconcileCalls = 0
     prepareShouldFail = false
+    reconcileShouldFail = false
     advertiseGate = new Promise<void>((resolve) => {
       openAdvertiseGate = resolve
     })
@@ -187,6 +200,10 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
     expect(
       activateCalls,
       'activatePersistentStorage called once (swap after setConfig)'
+    ).to.equal(1)
+    expect(
+      reconcileCalls,
+      'reconcileQuotas applied once AFTER activation (post-commit quota apply)'
     ).to.equal(1)
 
     // The announce is fire-and-forget (the admin response must not block on a DHT walk), so await
@@ -232,5 +249,27 @@ describe('pushConfig re-announces storage capabilities on a storage config chang
       []
     )
     expect(cancelled, 'nothing cancelled when rejected before publish').to.deep.equal([])
+  })
+
+  it('still publishes (config committed) when the POST-activation quota reconcile throws — fail closed, not rejected', async () => {
+    // reconcileQuotas runs AFTER the config is committed and the backend swapped in, so a throw there
+    // cannot un-commit the push. The handler catches it (logs fail-closed; the write path re-verifies
+    // enforced/paid buckets), returns 200, and still swaps + re-announces. This is the post-commit side
+    // of the apply: nothing on disk was mutated before the save, so there is nothing to roll back.
+    reconcileShouldFail = true
+    const response = await new PushConfigHandler(node).handle({
+      ...signedCommand(PROTOCOL_COMMANDS.PUSH_CONFIG),
+      config: { persistentStorage: storageConfig() }
+    })
+    expect(response.status.httpStatus, 'committed config is not rejected').to.equal(200)
+    expect(prepareCalls, 'prepared once before publish').to.equal(1)
+    expect(activateCalls, 'backend swapped (config committed)').to.equal(1)
+    expect(reconcileCalls, 'post-activation reconcile was attempted').to.equal(1)
+    expect(
+      node.getConfig().persistentStorage,
+      'candidate config is live (committed before the reconcile throw)'
+    ).to.not.equal(undefined)
+    await advertiseGate
+    expect(advertised, 'still re-announces on a committed change').to.not.deep.equal([])
   })
 })

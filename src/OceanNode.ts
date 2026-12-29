@@ -338,13 +338,24 @@ export class OceanNode {
     if (!candidateConfig?.persistentStorage?.enabled) return null
     const next = createPersistentStorage(this, this.db?.buckets, candidateConfig)
     await next.init()
-    await next.reconcileQuotas()
+    // VALIDATION ONLY — deliberately NOT reconcileQuotas() here. reconcileQuotas() mutates shared live
+    // filesystem state (localfs kernel project quotas on the real bucket dirs / S3 RGW quotas), so
+    // applying it pre-commit would change the live caps before the config is saved — and a failed save
+    // would then leave the OLD backend serving buckets capped to the candidate, with no clean rollback.
+    // The quota apply is therefore deferred until AFTER the config is committed and this backend is
+    // activated (admin pushConfig calls reconcileQuotas() on the now-live backend). We still probe the
+    // ONE thing that would make that post-commit reconcile THROW — an unreadable bucket registry — so a
+    // registry failure is rejected before publish, exactly as before. The deferred reconcile then only
+    // applies caps; a per-bucket apply failure QUARANTINES that bucket (fail-closed), it does not throw.
+    await next.dbListAllBuckets()
     return next
   }
 
   /**
    * Swap in a backend prepared by preparePersistentStorage. MUST be called synchronously right after
-   * setConfig (no await between) so the live config and the live backend change in the same tick.
+   * setConfig (no await between) so the live config and the live backend change in the same tick. The
+   * caller then applies per-bucket disk quotas by awaiting `next.reconcileQuotas()` — POST-commit, so
+   * no shared filesystem cap is mutated before the config is persisted (see preparePersistentStorage).
    */
   public activatePersistentStorage(next: PersistentStorageFactory | null): void {
     this.persistentStorage = next
