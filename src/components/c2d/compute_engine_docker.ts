@@ -2356,8 +2356,17 @@ export class C2DEngineDocker extends C2DEngine {
     if (jobs.length === 0) {
       return []
     }
+    const myHash = this.getC2DConfig().hash
     const statusResults = []
     for (const job of jobs) {
+      // Report ONLY the jobs this engine owns. All docker engines share one db and db.getJob is
+      // not engine-scoped, so every engine sees every engine's rows. The status handler
+      // (getStatus.ts) fans this call out across getAllEngines(), so without this guard a
+      // multi-engine node returns one DUPLICATE per engine for each job — and the non-owning
+      // copies carry an empty results[] because getResults() below reads from THIS engine's
+      // storage dir, not the owner's. Filtering here is the engine-scoping fix. A legacy row with
+      // no clusterHash is kept (owner unknown) so it is never silently dropped from status.
+      if (job.clusterHash && job.clusterHash !== myHash) continue
       // Runtime metrics are attached ONLY when the caller opted in AND is the verified owner
       // (or an additional viewer) — the same ownership rule getComputeJobResult enforces. The
       // handler verifies the signature for consumerAddress before setting includeMetrics.
@@ -2369,6 +2378,15 @@ export class C2DEngineDocker extends C2DEngine {
       })
       // add results for algoLogs
       res.results = await this.getResults(job.jobId)
+      // Hand clients the FULL `${clusterHash}-${jobId}` form — matching startCompute and the
+      // single-job status path — so the jobId they get back is exactly the one getComputeResult
+      // expects (previously this path returned the bare jobId, which getComputeResult could not
+      // resolve → 500). getResults above intentionally used the bare job.jobId (storage-path key),
+      // and the GET_STATUS/GET_RESULT handlers strip this prefix again before any db lookup.
+      // Prefix with the job's OWN clusterHash. After the ownership filter above this equals
+      // myHash for every non-legacy row; the fallback keeps legacy (clusterHash-less) rows
+      // addressable under this engine's hash rather than emitting a bare `-${jobId}`.
+      res.jobId = `${job.clusterHash || myHash}-${res.jobId}`
       statusResults.push(res)
     }
 
