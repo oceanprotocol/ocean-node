@@ -13,7 +13,7 @@ import { JobType, ZERO_PAYMENT_TX, isZeroPaymentTx } from '../../../utils/consta
 import type { ComputeEnvironment } from '../../../@types/C2D/C2D.js'
 import { ServiceStatusNumber } from '../../../@types/C2D/ServiceOnDemand.js'
 import { validateAccess } from '../compute/startCompute.js'
-import { validateOutputBucket } from '../compute/utils.js'
+import { validateBucketMounts } from '../compute/utils.js'
 import { findServiceJobAndEngine, toPublicServiceJob } from './utils.js'
 import {
   filterSubsidyByAllowedImages,
@@ -118,8 +118,12 @@ export class ServiceExtendHandler extends CommandHandler {
     // access list, bucket deleted), and extending would prolong a mount they may no longer
     // use. The service keeps running until expiresAt. Checked before any escrow operation, so
     // a refusal costs nothing. No-op for a service without a bucket.
-    const outputBucketCheck = await validateOutputBucket(
+    // Re-validate the output bucket AND the user-declared buckets[] the service mounts, for
+    // the same reason: the owner may have lost access since start. Restart already re-checks
+    // (serviceBucketMounts asserts ACL), so extend is the remaining path that must re-gate.
+    const outputBucketCheck = await validateBucketMounts(
       this.getOceanNode(),
+      job.buckets,
       job.outputBucketId,
       '',
       task.consumerAddress
@@ -200,6 +204,20 @@ export class ServiceExtendHandler extends CommandHandler {
                 `Additional duration ${task.additionalDuration}s is below minimum ${minDuration}s`
               )
             )
+          // Re-check bucket access on the FRESH job under the lock. The outer validateBucketMounts
+          // ran before the lifecycle lock, so the owner could have revoked access (sharing off,
+          // removed from the access list, bucket deleted) in between. Access lists govern the whole
+          // service lifecycle — a revoked consumer must not keep a service alive by extending it —
+          // and this runs before any escrow operation, so a refusal costs nothing.
+          const freshBucketCheck = await validateBucketMounts(
+            this.getOceanNode(),
+            freshJob.buckets,
+            freshJob.outputBucketId,
+            '',
+            task.consumerAddress
+          )
+          if (freshBucketCheck.status.httpStatus !== 200) return freshBucketCheck
+
           // Cost — same price formula as the start, priced off the env the service runs
           // on. No fallback: pricing must use runEnv (resolved above);
           // calculateResourcesCost returns null if that env has no pricing for the token.
@@ -303,6 +321,21 @@ export class ServiceExtendHandler extends CommandHandler {
               }
             }
           }
+
+          // Re-check expiry immediately before charging. The expiry gate above ran before the
+          // bucket-ACL re-validation and the unresolved-intent refund (both async, and
+          // cancelExpiredLock is an on-chain call that can take seconds), so wall-clock may have
+          // crossed expiresAt since. The lifecycle lock stops a concurrent teardown but does NOT
+          // add time — opening a new escrow lock for a window that already elapsed would bill for
+          // runtime the service cannot deliver. Nothing is charged yet, so refusing here is free.
+          // (status cannot be Expired here — the gate above already returned on it; only
+          // wall-clock may have advanced past expiresAt since, which this re-measures.)
+          if (Math.floor((freshJob.expiresAt - Date.now()) / 1000) <= 0)
+            return buildInvalidParametersResponse(
+              buildInvalidRequestMessage(
+                `Cannot extend service ${task.serviceId}: it expired while the extension was being prepared (expiresAt ${freshJob.expiresAt}). Expired services cannot be extended.`
+              )
+            )
 
           // Escrow lock + immediate claim
           let lockTx: string | null

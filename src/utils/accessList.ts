@@ -16,7 +16,12 @@ import { OceanNode } from '../OceanNode.js'
 export async function checkAddressOnAccessListWithSigner(
   accessListContractAddress: string,
   addressToCheck: string,
-  signer: Signer
+  signer: Signer,
+  // When true, a transient RPC/lookup failure is RE-THROWN instead of being collapsed to `false`
+  // ("not on the list"). Admission-time callers want fail-closed (false = deny on error); the
+  // running-time bucket re-check (C10) must tell a real revocation from an RPC blip, so it passes
+  // true and keeps the workload running on anything that is not a definite on-chain denial.
+  throwOnError = false
 ): Promise<boolean> {
   // Fail closed: an empty/invalid contract address must never grant access. ("No list
   // configured = open" is decided by the callers, before they get here.)
@@ -46,6 +51,7 @@ export async function checkAddressOnAccessListWithSigner(
       LOG_LEVELS_STR.LEVEL_ERROR,
       `Failed to check access list ${accessListContractAddress}: ${errorSummary(error)}`
     )
+    if (throwOnError) throw error
     return false
   }
 }
@@ -53,7 +59,10 @@ export async function checkAddressOnAccessListWithSigner(
 export async function checkAddressOnAccessList(
   consumerAddress: string,
   access: AccessList[],
-  oceanNode: OceanNode
+  oceanNode: OceanNode,
+  // See checkAddressOnAccessListWithSigner: when true, a transient RPC/lookup failure propagates
+  // (so the caller can tell "inconclusive" from "denied") instead of being swallowed as `false`.
+  throwOnError = false
 ): Promise<boolean> {
   if (!access || access.length === 0) {
     return false
@@ -95,7 +104,8 @@ export async function checkAddressOnAccessList(
           const hasAccess = await checkAddressOnAccessListWithSigner(
             accessListAddress,
             consumerAddress,
-            signer
+            signer,
+            throwOnError
           )
           if (hasAccess) {
             return true
@@ -105,6 +115,10 @@ export async function checkAddressOnAccessList(
         CORE_LOGGER.error(
           `Failed to check access lists on chain ${chain}: ${errorSummary(error)}`
         )
+        // In strict mode a transient failure (RPC down, signer/blockchain unavailable) is
+        // inconclusive, not a denial: propagate so the running-time re-check keeps the workload
+        // running instead of stopping it on an RPC blip.
+        if (throwOnError) throw error
       }
     }
   }

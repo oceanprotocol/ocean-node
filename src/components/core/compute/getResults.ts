@@ -51,17 +51,62 @@ export class ComputeGetResultHandler extends CommandHandler {
       return authValidationResponse
     }
 
-    // split jobId (which is already in hash-jobId format) and get the hash
-    // then get jobId which might contain dashes as well
-    const index = task.jobId.indexOf('-')
-    const hash = task.jobId.slice(0, index)
-    const jobId = task.jobId.slice(index + 1)
+    // The jobId may arrive either as the full `${clusterHash}-${jobId}` form or as the bare
+    // jobId — clients built from getComputeStatus's download hint send the bare form. Only split
+    // off the cluster-hash prefix when a dash is actually present; otherwise `indexOf('-')` is
+    // -1 and `slice(0, -1)` would silently MANGLE the hash (drop its last char), making
+    // getC2DByHash fail. Mirrors the status handler (getStatus.ts), which already tolerates both.
+    const sep = task.jobId.indexOf('-')
+    const hash = sep > -1 ? task.jobId.slice(0, sep) : null
+    const jobId = sep > -1 ? task.jobId.slice(sep + 1) : task.jobId
 
-    // env might contain
     let engine
-    try {
-      engine = await this.getOceanNode().getC2DEngines().getC2DByHash(hash)
-    } catch (e) {
+    if (hash) {
+      try {
+        engine = await this.getOceanNode().getC2DEngines().getC2DByHash(hash)
+      } catch (e) {
+        // A full jobId whose prefix does not resolve (engine-hash desync): log and fall through
+        // to the engine search below, instead of the previous UNLOGGED 500 that hid the cause.
+        CORE_LOGGER.error(
+          `getComputeResult ${task.jobId}: getC2DByHash('${hash}') failed (${e?.message}); ` +
+            `falling back to engine search`
+        )
+      }
+    }
+    if (!engine) {
+      // No cluster-hash prefix (bare jobId), or the hash lookup failed: resolve the engine that
+      // actually owns this job, mirroring the status handler's getAllEngines resilience so a
+      // finished job's results are never stranded behind an opaque 500.
+      //
+      // All docker engines share ONE db, so getComputeJobStatus is not engine-scoped: any engine
+      // returns the row for a given jobId. We must therefore not pick the first candidate that
+      // returns a match — that would route result retrieval to the wrong engine's storage dir in a
+      // multi-engine deployment. The status result carries the full `${ownerHash}-${jobId}` form
+      // (prefixed with the job's own clusterHash), so recover the owner hash from it and resolve
+      // the owning engine by hash; only if no prefix is present do we keep the matching candidate.
+      try {
+        for (const candidate of this.getOceanNode().getC2DEngines().getAllEngines()) {
+          const jobs = await candidate.getComputeJobStatus(
+            task.consumerAddress,
+            null,
+            jobId
+          )
+          if (jobs && jobs.length > 0) {
+            const ownerSep = jobs[0].jobId.indexOf('-')
+            const ownerHash = ownerSep > -1 ? jobs[0].jobId.slice(0, ownerSep) : null
+            engine = ownerHash
+              ? await this.getOceanNode().getC2DEngines().getC2DByHash(ownerHash)
+              : candidate
+            break
+          }
+        }
+      } catch (fallbackErr) {
+        CORE_LOGGER.error(
+          `getComputeResult ${task.jobId}: engine fallback search failed: ${fallbackErr?.message}`
+        )
+      }
+    }
+    if (!engine) {
       return {
         stream: null,
         status: {

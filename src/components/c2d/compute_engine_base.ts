@@ -14,7 +14,8 @@ import type {
   DBComputeJob,
   dockerDeviceRequest,
   DBComputeJobMetadata,
-  ComputeEnvFees
+  ComputeEnvFees,
+  BucketMount
 } from '../../@types/C2D/C2D.js'
 import {
   DEFAULT_SERVICE_MAX_DURATION_SECONDS,
@@ -34,6 +35,12 @@ import {
 import { ValidateParams } from '../httpRoutes/validateCommands.js'
 import { EncryptMethod } from '../../@types/fileObject.js'
 import { CORE_LOGGER } from '../../utils/logging/common.js'
+import {
+  bucketQuotaSeccompSecurityOpt,
+  hasWritableBucketMount,
+  isBucketQuotaSeccompEnabled
+} from './seccomp.js'
+import { getQuotaRuntimeSupport } from '../persistentStorage/quotaSupport.js'
 import { DockerRegistryAuthSchema } from '../../utils/config/schemas.js'
 
 /**
@@ -155,7 +162,8 @@ export abstract class C2DEngine {
     metadata?: DBComputeJobMetadata,
     outputBucketId?: string,
     requestedHostPorts?: Record<string, number>, // pinned host ports keyed by containerPort
-    secureTls?: number[]
+    secureTls?: number[],
+    buckets?: BucketMount[]
   ): Promise<ServiceJob | null> {
     return null
   }
@@ -206,7 +214,8 @@ export abstract class C2DEngine {
     newMetadata?: DBComputeJobMetadata,
     newExposedPorts?: number[], // present ⇒ change ports; undefined ⇒ keep current
     newRequestedHostPorts?: Record<string, number>, // pinned host ports keyed by containerPort
-    newSecureTls?: number[]
+    newSecureTls?: number[],
+    requestWipeCache?: boolean // true ⇒ delete the cache volume before re-create (fresh cache)
   ): Promise<ServiceJob | null> {
     return null
   }
@@ -272,7 +281,8 @@ export abstract class C2DEngine {
     additionalViewers?: string[],
     queueMaxWaitTime?: number,
     encryptedDockerRegistryAuth?: string,
-    outputBucketId?: string
+    outputBucketId?: string,
+    buckets?: BucketMount[]
   ): Promise<ComputeJob[]>
 
   public abstract stopComputeJob(
@@ -1119,6 +1129,57 @@ export abstract class C2DEngine {
 
   public getConfig(): OceanNodeConfig {
     return this.config
+  }
+
+  // Whether a compute/service job mounts at least one WRITABLE bucket: an rw `buckets[]` entry or
+  // an `outputBucketId` (always mounted rw at /data/outputs). Only such a mount gives the workload
+  // a file it owns on a project-quota tree, i.e. the only case the seccomp guard protects.
+  protected jobHasRwBucketMount(job: {
+    buckets?: { mode?: string }[]
+    outputBucketId?: string
+  }): boolean {
+    return hasWritableBucketMount(job)
+  }
+
+  // The `seccomp=<json>` SecurityOpt for the bucket-quota guard, or null when it should not be
+  // applied. Added to compute and service containers so an rw-bucket workload cannot re-tag files'
+  // project ids to escape/forge their kernel disk quota (see components/c2d/seccomp.ts). It is
+  // ONLY useful — and only applied — when the container has a writable bucket mount; applying it
+  // otherwise is pointless overhead.
+  //
+  // The guard defaults ON whenever HARD kernel quotas are actually in effect for buckets, NOT only
+  // when quotaEnforced is set. The startup matrix (src/index.ts) applies hard project quotas
+  // whenever the quota runtime is available — the `!enforced + available` row applies them too —
+  // and such a quota is equally escapable via an owner project-id re-tag whether or not
+  // quotaEnforced is set. Keying the guard on quotaEnforced alone therefore left rw mounts on a
+  // runtime-capable, non-enforcing node unguarded. The rw-mount admission gate
+  // (components/core/compute/utils.ts) keys on the same runtime-available + positive per-bucket
+  // quota state, so the guard is bound to exactly that state here. Operators still opt out with
+  // C2D_BUCKET_SECCOMP_GUARD=false.
+  protected bucketQuotaSeccompOpt(hasRwBucketMount: boolean): string | null {
+    if (!hasRwBucketMount) return null
+    const cfg = this.getConfig()
+    const perBucketQuota = cfg?.persistentStorage?.maxBucketSizeBytes
+    // A hard per-bucket cap is in effect when the quota runtime is available AND the node caps
+    // buckets: either a node-wide flat quota, OR paid mode (each sized bucket is capped at its paid
+    // sizeGB). Either cap is escapable via an owner project-id re-tag, so the guard must engage for
+    // both — not just the flat-quota case.
+    const pricing = cfg?.persistentStorage?.pricing
+    // Paid mode = at least one pack configured on some chain/token (mirrors factory.isPaidMode()).
+    const paidMode =
+      !!pricing &&
+      !!pricing.packs &&
+      Object.values(pricing.packs).some((groups) =>
+        (groups ?? []).some((g) => (g.packs ?? []).length > 0)
+      )
+    const hardQuotasInEffect =
+      getQuotaRuntimeSupport()?.ok === true &&
+      ((typeof perBucketQuota === 'number' && perBucketQuota > 0) || paidMode)
+    const enabled = isBucketQuotaSeccompEnabled(
+      cfg?.c2dBucketSeccompGuard,
+      hardQuotasInEffect
+    )
+    return bucketQuotaSeccompSecurityOpt(enabled, cfg?.c2dSeccompBaseProfilePath)
   }
 
   public async checkEncryptedDockerRegistryAuth(

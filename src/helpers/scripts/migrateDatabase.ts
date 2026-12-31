@@ -230,15 +230,35 @@ async function stateTables(
       rows: await select('persistent_storage_buckets'),
       // the upsert keeps the label of a row that exists: the label is set after it
       write: async (b) => {
-        const { bucketId, owner, accessListJson, createdAt, label } = b
+        const { bucketId, owner, accessListJson, writeAccessListJson, createdAt, label } =
+          b
         await target.buckets.upsertBucket(
           bucketId,
           owner,
           accessListJson,
+          writeAccessListJson ?? null,
           Number(createdAt),
-          label
+          label,
+          b.maxSizeBytes ?? null,
+          b.projectId ?? null,
+          // preserve the S3 realBucket layout marker, else a migrated node would refuse to start
+          b.realBucketName ?? null,
+          b.sizeGB ?? null
         )
         await target.buckets.updateBucketLabel(bucketId, owner, label)
+        // Preserve paid-bucket billing (expiresAt/paymentJson/sizeGB): upsert's ON CONFLICT only
+        // rewrites the access lists, so the validity ledger AND the size must be re-applied
+        // explicitly. Pass sizeGB too, so a re-run over a destination row left by a prior partial
+        // migration (where the owner since upgraded the pack) copies the current size, not a stale one.
+        if (b.expiresAt != null || b.paymentJson != null) {
+          await target.buckets.updateBucketBilling(
+            bucketId,
+            owner,
+            b.expiresAt ?? null,
+            b.paymentJson ?? null,
+            b.sizeGB ?? null
+          )
+        }
       },
       check: async (b) => (await target.buckets.getBucket(b.bucketId)) !== null
     },

@@ -168,7 +168,10 @@ describe('The re-advertise runs once per process, not on a timer', () => {
           environmentFetches++
           return Promise.resolve([])
         }
-      })
+      }),
+      // No persistent storage configured: the storage announce is a clean no-op (it still
+      // registers its startup run and 4 h interval, but advertises nothing).
+      getPersistentStorage: (): any => null
     } as unknown as OceanNode
 
     try {
@@ -193,10 +196,11 @@ describe('The re-advertise runs once per process, not on a timer', () => {
     // the startup pass happened
     expect(ddoSearches).to.equal(1)
     expect(environmentFetches).to.equal(1)
-    // two repeating jobs remain - the C2D announce and the indexing announce, both on the
-    // 4 h interval - and neither is the DDO re-advertise. (The indexing announce is a no-op
-    // here: this node fake has no indexer, so ticking it changes nothing observable.)
-    expect(intervals.length).to.equal(2)
+    // three repeating jobs remain - the C2D announce, the indexing announce and the storage
+    // announce, all on the 4 h interval - and none of them is the DDO re-advertise. (The
+    // indexing and storage announces are no-ops here: this node fake has no indexer and no
+    // persistent storage, so ticking them changes nothing observable.)
+    expect(intervals.length).to.equal(3)
     for (const tick of intervals) {
       tick()
     }

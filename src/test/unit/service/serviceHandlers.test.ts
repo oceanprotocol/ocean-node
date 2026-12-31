@@ -205,7 +205,10 @@ function buildFakes(opts: FakeOpts = {}) {
   // Valid by default; override validateBucket/assertConsumerAllowedForBucket to fail it.
   const persistentStorage: any = {
     validateBucket: sinon.stub(),
-    assertConsumerAllowedForBucket: sinon.stub().resolves(undefined)
+    assertConsumerAllowedForBucket: sinon.stub().resolves(undefined),
+    // Output bucket is mounted rw, so validateOutputBucket also gates it on payment state;
+    // writable by default (override to reject unpaid/expired buckets).
+    assertBucketWritable: sinon.stub().resolves(undefined)
   }
 
   const node: any = {

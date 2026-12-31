@@ -154,6 +154,43 @@ describe('**********         Persistent storage handlers (integration)', functio
     const nodeStatus = JSON.parse(body) as OceanNodeStatus
     expect(nodeStatus.persistentStorage).to.be.an('object')
     expect(nodeStatus.persistentStorage?.accessLists).to.be.an('array').with.lengthOf(1)
+    // Free mode (no pricing configured): status announces paid=false and no pricing catalogue.
+    expect(nodeStatus.persistentStorage?.paid).to.equal(false)
+    expect(nodeStatus.persistentStorage?.pricing ?? null).to.equal(null)
+  })
+
+  it('announces the pack catalogue on node status when pricing is configured', async () => {
+    const cfg = oceanNode.getConfig()
+    const saved = cfg.persistentStorage.pricing
+    cfg.persistentStorage.pricing = {
+      packs: {
+        '8996': [
+          {
+            feeToken: '0x0000000000000000000000000000000000000001',
+            packs: [{ id: '5gb-30d', sizeGB: 5, durationDays: 30, price: 5 }]
+          }
+        ]
+      },
+      deleteGraceDays: 7,
+      maxValidityDays: 365
+    }
+    try {
+      const response = await new StatusHandler(oceanNode).handle({
+        command: PROTOCOL_COMMANDS.STATUS,
+        node: oceanNode.getKeyManager().getPeerId().toString()
+      })
+      const nodeStatus = JSON.parse(
+        await streamToString(response.stream as Readable)
+      ) as OceanNodeStatus
+      expect(nodeStatus.persistentStorage?.paid).to.equal(true)
+      expect(
+        nodeStatus.persistentStorage?.pricing?.packs?.['8996']?.[0]?.packs?.[0]?.id
+      ).to.equal('5gb-30d')
+      expect(nodeStatus.persistentStorage?.pricing?.deleteGraceDays).to.equal(7)
+      expect(nodeStatus.persistentStorage?.pricing?.maxValidityDays).to.equal(365)
+    } finally {
+      cfg.persistentStorage.pricing = saved
+    }
   })
 
   it('getDockerMountObject returns an absolute Source even when folder is relative', async () => {

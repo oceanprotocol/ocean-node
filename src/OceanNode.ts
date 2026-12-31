@@ -295,6 +295,89 @@ export class OceanNode {
   }
 
   /**
+   * Rebuild the persistent-storage backend from the CURRENT (already reloaded) config and eagerly
+   * validate it before it goes live. The running backend captures its options (S3 endpoint +
+   * credentials) at construction and caches its client, so a pushConfig that changes those would
+   * otherwise keep using the OLD credentials until a full restart. init() validates the new backend
+   * (S3: HeadBucket); the previous backend is only replaced AFTER that succeeds, so a configuration
+   * that cannot authenticate leaves the working backend in place and the caller can reject it.
+   */
+  public async reloadPersistentStorage(): Promise<void> {
+    if (!this.config?.persistentStorage?.enabled) {
+      this.persistentStorage = null
+      return
+    }
+    const next = createPersistentStorage(this, this.db?.buckets)
+    await next.init()
+    // Reconcile quotas on the NEW backend BEFORE it goes live, mirroring startup. `init()` is a no-op
+    // for localfs, so without this the replacement would start with an EMPTY quarantine set: a bucket
+    // that startup could not cap (and quarantined) would silently lose its quarantine across the swap,
+    // and the next owner upload would take the "dir exists → skip" fast path and write UNCAPPED.
+    // reconcileQuotas() re-applies each bucket's cap from its recorded size and re-quarantines any it
+    // cannot cap (localfs), and re-applies RGW quotas (s3) — so write-denial is preserved for every
+    // bucket that cannot be capped. A throw here (e.g. enforced + reconcile could not run) propagates
+    // so the pushConfig caller rolls the swap back rather than going live with an uncapped backend.
+    await next.reconcileQuotas()
+    this.persistentStorage = next
+  }
+
+  /**
+   * Build + validate + reconcile a persistent-storage backend bound to a CANDIDATE config, WITHOUT
+   * making anything live. Returns the ready backend (or null when the candidate disables storage) so
+   * the caller (admin pushConfig) can PUBLISH the config and SWAP the backend together via
+   * activatePersistentStorage. This closes the race where setConfig() publishes the candidate config
+   * before the backend reload finishes: PersistentStorageFactory pricing reads use the LIVE config, so
+   * in that window a concurrent bucket create would price against the candidate while the OLD backend
+   * is still serving — and a later reload failure would strand the mis-priced bucket. Preparing first
+   * means a failed prepare never publishes anything, and there is no live-config-vs-backend gap.
+   * Throws on failure (build / init / reconcile), so the caller rejects before publishing.
+   */
+  public async preparePersistentStorage(
+    candidateConfig: OceanNodeConfig
+  ): Promise<PersistentStorageFactory | null> {
+    if (!candidateConfig?.persistentStorage?.enabled) return null
+    const next = createPersistentStorage(this, this.db?.buckets, candidateConfig)
+    await next.init()
+    // VALIDATION ONLY — deliberately NOT reconcileQuotas() here. reconcileQuotas() mutates shared live
+    // filesystem state (localfs kernel project quotas on the real bucket dirs / S3 RGW quotas), so
+    // applying it pre-commit would change the live caps before the config is saved — and a failed save
+    // would then leave the OLD backend serving buckets capped to the candidate, with no clean rollback.
+    // The quota apply is therefore deferred until AFTER the config is committed and this backend is
+    // activated (admin pushConfig calls reconcileQuotas() on the now-live backend). We still probe the
+    // ONE thing that would make that post-commit reconcile THROW — an unreadable bucket registry — so a
+    // registry failure is rejected before publish, exactly as before. The deferred reconcile then only
+    // applies caps; a per-bucket apply failure QUARANTINES that bucket (fail-closed), it does not throw.
+    await next.dbListAllBuckets()
+    return next
+  }
+
+  /**
+   * Swap in a backend prepared by preparePersistentStorage. MUST be called synchronously right after
+   * setConfig (no await between) so the live config and the live backend change in the same tick. The
+   * caller then applies per-bucket disk quotas by awaiting `next.reconcileQuotas()` — POST-commit, so
+   * no shared filesystem cap is mutated before the config is persisted (see preparePersistentStorage).
+   */
+  public activatePersistentStorage(next: PersistentStorageFactory | null): void {
+    this.persistentStorage = next
+  }
+
+  /**
+   * Build a persistent-storage backend bound to a CANDIDATE config and validate it (S3: init() =
+   * SSRF + HeadBucket/ListBuckets + layout; localfs: folder) WITHOUT making anything live. Used by
+   * admin pushConfig as a pre-commit gate: a configuration whose backend cannot be validated is
+   * rejected before the config is published, so a rejected push never goes live during validation.
+   * Throws on failure. Read-only — it does not reconcile/apply quotas (that happens on the live swap
+   * in reloadPersistentStorage).
+   */
+  public async validatePersistentStorageConfig(
+    candidateConfig: OceanNodeConfig
+  ): Promise<void> {
+    if (!candidateConfig?.persistentStorage?.enabled) return
+    const candidate = createPersistentStorage(this, this.db?.buckets, candidateConfig)
+    await candidate.init()
+  }
+
+  /**
    * Get a Blockchain instance for the given chainId.
    * Delegates to BlockchainRegistry.
    */

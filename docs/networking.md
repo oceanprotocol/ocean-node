@@ -246,6 +246,105 @@ in `src/utils/conversions.ts`.
 Over HTTP, step 2 maps to `GET /getProvidersForString/?input=<content>` (see
 [API.md](API.md)).
 
+## Storage capability discovery (DHT)
+
+A node with [persistent storage](persistentStorage.md) configured advertises what storage it
+offers on the libp2p DHT, so a client (ocean.js / ocean-cli / on-mcp) can discover **which nodes
+sell or give away storage of a given size** — optionally filtered by the payment token and chain —
+without already knowing a peer. This mirrors the compute (`{"c2d":{...}}`) and indexing
+(`{"indexing":{...}}`) announces. The advertised payload is a discovery primitive only (size
+bucket + optional token/chain); the exact price, pack id, size and access list are **not** on the
+DHT — a client reads those from the discovered node's `status` (see client flow below).
+
+### Capability strings (the contract)
+
+The node derives a content id from a **canonical, byte-exact** string and `provide`s it on the
+DHT. A client must build the *identical* string to compute the same content id — if the two ever
+disagree, discovery silently returns zero providers. Three shapes exist:
+
+```
+{"storage":{"free":<bool>}}                                              # bare marker
+{"storage":{"free":<bool>,"size":<GB>}}                                  # Shape A (size-only)
+{"storage":{"free":<bool>,"size":<GB>,"chainId":<id>,"token":"<addr>"}}  # Shape B (+ payment)
+```
+
+Rules (all pinned by a golden-vector test, `src/test/unit/p2p/storageCapability.test.ts`; mirror
+it row-for-row on the client side):
+
+- **Field order is fixed**: `free`, then `size`, then `chainId`, then `token`. Build the string
+  **field by field**, never by `JSON.stringify` of an object, so key ordering can never drift.
+- `free` is `true` for free-tier storage (a free-mode node, or a `price === 0` pack) and `false`
+  for a paid pack. It is a literal `true`/`false`, unquoted.
+- `size` is **whole GB**, bucketed **down to the nearest power of two** (`1, 2, 4, 8, …`). A pack
+  of `sizeGB = 20` announces buckets `1, 2, 4, 8, 16`; a query for any size `1..20` buckets down
+  and matches. A base-10 integer, no quotes, no leading zeros.
+- `chainId` is the EVM chain id as a base-10 integer; `token` is the payment-token address,
+  **lower-cased** (both sides must lower-case identically). The two always appear together, and
+  only alongside a `size`.
+- The wrapper key `"storage"` namespaces and implicitly versions the scheme: a future breaking
+  format change becomes a new wrapper key (e.g. `"storage_v2"`).
+
+The content id is `sha256(string)` wrapped as a **CIDv1 raw** — identical to `cidFromRawString`
+in `src/utils/conversions.ts`, the same as the compute/indexing announces.
+
+### What a node advertises
+
+- **Paid mode** (≥1 pack configured): for every pack, Shape A (`size`-only) for each size bucket up
+  to `sizeGB`, **plus** Shape B (`size` + `chainId` + `token`) for each bucket — but Shape B only
+  for **paid** packs. A `price === 0` (free) pack emits Shape A with `free:true` and **no** Shape B
+  (there is no payment to key on).
+- **Free mode** (no packs): if the node sets a per-bucket size cap
+  (`PERSISTENT_STORAGE_MAX_BUCKET_SIZE`), it announces `free:true` Shape A strings up to that cap
+  (in whole GB, rounded down). A node with **no cap**, or a sub-1GB cap, has no finite size to
+  advertise and announces only the **bare marker** `{"storage":{"free":true}}`.
+- A **pack with a non-integer / sub-1 `sizeGB`**, or one that cannot be serialized (e.g. a blank
+  `feeToken`), is skipped with a one-time warning; the other packs still advertise.
+- A node **without persistent storage configured advertises nothing** for storage.
+
+### When a node advertises
+
+- **On startup** and **re-advertised every 4 h** by the `p2pAnnounceStorage` cron (same cadence as
+  the C2D/indexing announces), so provider records do not expire.
+- **Immediately on an admin `pushConfig`** that changes the `persistentStorage` config, so a pack
+  added, removed or re-tokened at runtime advertises (and cancels withdrawn strings) at once
+  instead of waiting for the next cron tick.
+- A capability that drops out of config while the node is **running** is cancelled
+  (`cancelReprovide`) so it stops being reprovided. As with the indexing announce, a capability
+  removed while the node is **offline** is not cancelled on restart — kad-dht keeps reproviding the
+  node's own records indefinitely — so a stale hit can persist until the p2p-store is cleared.
+  Treat discovery as a coarse prefilter; the `status` round-trip below is the source of truth.
+
+### Discovering and querying nodes (client flow)
+
+1. Build the capability string(s) with an independently written copy of the rule above, and
+   compute `cid = cidFromRawString(content)`:
+   - "I need 20 GB storage" → bucket `20 → 16`. The `free` flag is part of the key, so a
+     `free:false` query never matches a free node (and vice versa) — pick the flag for the kind of
+     node you want:
+     - a **paid** search queries Shape A `{"storage":{"free":false,"size":16}}`;
+     - a **free** search queries the sized key with `free:true` —
+       `{"storage":{"free":true,"size":16}}` (a capped free node advertises its size this way) —
+       **and** unions in the bare marker `{"storage":{"free":true}}` (an unlimited free node has no
+       sized string).
+   - "…and I want to pay with USDC on Base" → query Shape B with that `chainId` + lower-cased
+     `token`.
+2. `findProviders(cid)` → a set of `{ peerId, multiaddrs }`.
+3. Dial a provider and send `status` to **confirm** the real offering: `status.persistentStorage`
+   carries `enabled`, `paid`, the full `pricing` pack catalogue (paid mode), and `freeSizeGB` (free
+   mode). The bucket is a coarse, lossy prefilter — verify exact size, price, token and access list
+   here before trusting a match. **First check `enabled`:** a node whose storage is turned off
+   reports `enabled:false` and offers nothing — a stale DHT record can still point at it, so treat
+   `enabled:false` (or the absence of `enabled`) as "no offering" and stop. Only when `enabled` is
+   true do the rest of the fields mean anything. `freeSizeGB` then disambiguates the two free-mode
+   cases a client cannot otherwise tell apart: it is **present** (a whole-GB cap, possibly `0` for a
+   sub-1GB node) when a per-bucket quota is configured, and **absent** only when the node is
+   **unlimited**. So an enabled, unlimited free node (which advertises only the bare marker) is the
+   one that confirms for any requested size.
+4. Buy/renew a bucket on a confirmed node (see [persistentStorage.md](persistentStorage.md)).
+
+Over HTTP, step 2 maps to `GET /getProvidersForString/?input=<content>` (see
+[API.md](API.md)).
+
 ## All P2P Environment Variables
 
 See [env.md](env.md#p2p) for the full list of P2P configuration options.

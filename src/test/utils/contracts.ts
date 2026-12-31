@@ -94,6 +94,20 @@ export async function deployAccessListContract(
   }
 }
 
+// Revoke a member from an AccessList NFT by burning their token (balanceOf → 0, so the membership
+// check in checkAddressOnAccessList then fails). Used to simulate an on-chain ACL revocation after a
+// bucket has already been granted. Must be called by the access-list owner signer.
+export async function revokeAccessListMember(
+  accessListAddress: string,
+  memberAddress: string,
+  ownerSigner: Signer
+): Promise<void> {
+  const contract = getContract(accessListAddress, AccessList.abi, ownerSigner)
+  const tokenId = await contract.tokenOfOwnerByIndex(memberAddress, 0)
+  const tx = await contract.burn(tokenId)
+  await tx.wait(1)
+}
+
 export async function deployAndGetAccessListConfig(
   owner: Signer,
   provider?: ethers.JsonRpcProvider,

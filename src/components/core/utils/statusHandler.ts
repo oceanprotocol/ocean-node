@@ -13,6 +13,7 @@ import { SupportedNetwork } from '../../../@types/blockchain.js'
 import { humanizeHex } from '../../../utils/humanHash.js'
 import { getPackageVersion } from '../../../utils/version.js'
 import { getNodeOwnerInfo } from '../../../utils/config.js'
+import { bytesToWholeGB } from '../../P2P/storageCapability.js'
 
 function getSupportedStorageTypes(config: OceanNodeConfig): StorageTypes {
   return {
@@ -326,6 +327,38 @@ export async function status(
       nodeStatus.persistentStorage.accessLists = config.persistentStorage.accessLists
     nodeStatus.persistentStorage.allowBucketSharing =
       config.persistentStorage.allowBucketSharing === true
+    // Announce the pack catalogue so clients discover pricing from status (same public data as the
+    // persistentStorageListPacks command). getPricing() is the canonical check: non-null only when
+    // ≥1 pack is configured (paid mode). Guarded: status must never fail if storage is absent.
+    try {
+      const storage = oceanNode.getPersistentStorage()
+      // Authoritative availability signal: null here means the config block is present but storage
+      // is disabled (enabled:false) or uninitialised, so the node offers NO storage. Without this,
+      // a disabled node is byte-identical to an unlimited free one (paid:false, no freeSizeGB) and
+      // the DHT "absent freeSizeGB = unlimited" rule would falsely confirm a stale discovery hit.
+      nodeStatus.persistentStorage.enabled = storage !== null
+      const pricing = storage?.getPricing() ?? null
+      nodeStatus.persistentStorage.paid = pricing !== null
+      if (pricing) nodeStatus.persistentStorage.pricing = pricing
+      // Free mode has no pack catalogue, so a client that discovered a free-storage provider on
+      // the DHT would otherwise have no way to confirm its size from status. The field must
+      // disambiguate the two free-mode sub-cases, which otherwise both look the same to a client:
+      //   - a per-bucket quota IS configured  -> report freeSizeGB = whole GB of that cap. This is
+      //     `0` for a sub-1GB cap (the node can give less than 1 GB) — reported as 0, NOT omitted,
+      //     so a client reads it as "finite cap, 0 GB" and a sized request never matches it.
+      //   - NO quota (truly unlimited)         -> omit the field. Absence is the unlimited signal.
+      // Using the same bytes->GB conversion the DHT free-mode announce uses keeps the two in step.
+      if (storage && !pricing) {
+        const quotaBytes = storage.getPerBucketQuotaBytes()
+        if (quotaBytes > 0) {
+          nodeStatus.persistentStorage.freeSizeGB = bytesToWholeGB(quotaBytes)
+        }
+      }
+    } catch {
+      // storage not initialised (e.g. no DB): mark unavailable (and leave `paid` unset) rather
+      // than failing status, so a client does not read the gap as an unlimited free offering
+      nodeStatus.persistentStorage.enabled = false
+    }
   }
 
   // Detailed cluster data lives only on the per-request response, never on the shared cache.

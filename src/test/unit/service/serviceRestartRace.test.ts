@@ -73,11 +73,18 @@ function makeEngine(): any {
   engine.docker = {
     getNetwork: sinon.stub(),
     getContainer: sinon.stub(),
+    getVolume: sinon.stub(),
     createNetwork: sinon.stub(),
     createContainer: sinon.stub()
   }
   // networks are "already gone" by default (benign 404 on inspect)
   engine.docker.getNetwork.returns({
+    inspect: sinon.stub().rejects(benignError(404)),
+    remove: sinon.stub().resolves(undefined)
+  })
+  // volumes are "already gone" by default (benign 404 on inspect — a fresh cache is created lazily
+  // at container start); remove resolves so a wipeCache restart's cache removal succeeds cleanly.
+  engine.docker.getVolume.returns({
     inspect: sinon.stub().rejects(benignError(404)),
     remove: sinon.stub().resolves(undefined)
   })
@@ -775,7 +782,7 @@ describe('restartService with an output bucket the owner can no longer use', () 
     const container = stubContainer()
     engine.docker.getContainer.returns(container)
     // e.g. bucket sharing was turned off and the bucket belongs to someone else
-    engine.serviceOutputMounts = sinon
+    engine.serviceBucketMounts = sinon
       .stub()
       .rejects(new PersistentStorageAccessDeniedError())
 

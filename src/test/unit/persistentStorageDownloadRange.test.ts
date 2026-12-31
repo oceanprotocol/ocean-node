@@ -24,15 +24,70 @@ class InMemoryBucketRegistry implements BucketRegistry {
     bucketId: string,
     owner: string,
     accessListJson: string,
+    writeAccessListJson: string | null,
     createdAt: number,
-    label: string | null
+    label: string | null,
+    maxSizeBytes: number | null = null,
+    projectId: number | null = null,
+    realBucketName: string | null = null,
+    sizeGB: number | null = null
   ): Promise<void> {
     const existing = this.rows.get(bucketId)
     if (existing) {
+      // Contract: a conflict updates only the access list; size is fixed at creation.
       existing.accessListJson = accessListJson
+      existing.writeAccessListJson = writeAccessListJson
       return
     }
-    this.rows.set(bucketId, { bucketId, owner, accessListJson, createdAt, label })
+    this.rows.set(bucketId, {
+      bucketId,
+      owner,
+      accessListJson,
+      writeAccessListJson,
+      createdAt,
+      label,
+      maxSizeBytes,
+      projectId,
+      realBucketName,
+      sizeGB,
+      expiresAt: null,
+      paymentJson: null
+    })
+  }
+
+  // eslint-disable-next-line require-await
+  async updateBucketBilling(
+    bucketId: string,
+    owner: string,
+    expiresAt: number | null,
+    paymentJson: string | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row || row.owner !== owner) return false
+    row.expiresAt = expiresAt
+    row.paymentJson = paymentJson
+    return true
+  }
+
+  // eslint-disable-next-line require-await
+  async listExpiredBuckets(cutoffMs: number): Promise<BucketRow[]> {
+    return [...this.rows.values()]
+      .filter((r) => r.expiresAt !== null && r.expiresAt < cutoffMs)
+      .sort((a, b) => (a.expiresAt ?? 0) - (b.expiresAt ?? 0))
+  }
+
+  // eslint-disable-next-line require-await
+  async listUnpaidBuckets(
+    createdBeforeSeconds: number,
+    minSizeGB: number
+  ): Promise<BucketRow[]> {
+    return [...this.rows.values()].filter(
+      (r) =>
+        r.expiresAt === null &&
+        r.sizeGB !== null &&
+        r.sizeGB > minSizeGB &&
+        r.createdAt < createdBeforeSeconds
+    )
   }
 
   // eslint-disable-next-line require-await
@@ -45,6 +100,20 @@ class InMemoryBucketRegistry implements BucketRegistry {
     return [...this.rows.values()]
       .filter((r) => r.owner === owner)
       .sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  // eslint-disable-next-line require-await
+  async listAllBuckets(): Promise<BucketRow[]> {
+    return [...this.rows.values()].sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  // eslint-disable-next-line require-await
+  async getMaxProjectId(): Promise<number> {
+    let max = 0
+    for (const r of this.rows.values()) {
+      if (typeof r.projectId === 'number' && r.projectId > max) max = r.projectId
+    }
+    return max
   }
 
   // eslint-disable-next-line require-await
@@ -61,6 +130,34 @@ class InMemoryBucketRegistry implements BucketRegistry {
     const row = this.rows.get(bucketId)
     if (!row || row.owner !== owner) return false
     row.label = label
+    return true
+  }
+
+  updateBucketAccessLists(
+    bucketId: string,
+    owner: string,
+    accessListJson: string,
+    writeAccessListJson: string | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row || row.owner !== owner) return Promise.resolve(false)
+    row.accessListJson = accessListJson
+    row.writeAccessListJson = writeAccessListJson
+    return Promise.resolve(true)
+  }
+
+  // eslint-disable-next-line require-await
+  async updateBucketQuota(
+    bucketId: string,
+    owner: string | null,
+    maxSizeBytes: number | null,
+    projectId: number | null
+  ): Promise<boolean> {
+    const row = this.rows.get(bucketId)
+    if (!row) return false
+    if (owner && row.owner !== owner) return false
+    row.maxSizeBytes = maxSizeBytes
+    row.projectId = projectId
     return true
   }
 }
@@ -194,5 +291,64 @@ describe('PersistentStorageDownloadFileHandler Range/offset support', () => {
     } as any)
     expect(res.status.httpStatus).to.not.be.oneOf([200, 206, 416])
     expect(res.stream).to.equal(null)
+  })
+
+  // S3-backed behaviour (#21): unlike localfs — where getReadableStreamWithInfo returns the size and
+  // the handler's own offset>=size check yields 416 — the S3 backend learns the object size only from
+  // the ranged GetObject, which THROWS InvalidRange ("not satisfiable") for an offset at/past EOF,
+  // BEFORE the handler's size check. The handler must map that thrown error to 416, not 500. Drive the
+  // handler over a storage stub that reproduces the S3 throw.
+  it('maps an S3-style InvalidRange throw (offset at/past EOF) to 416, not 500', async () => {
+    const size = content.length
+    const s3Storage: any = {
+      getReadableStreamWithInfo: (
+        _b: string,
+        _f: string,
+        _o: string,
+        offset?: number
+      ) => {
+        if (typeof offset === 'number' && offset >= size) {
+          // exactly what PersistentStorageS3 throws for an unsatisfiable range
+          const e: any = new Error('Requested range not satisfiable')
+          e.name = 'InvalidRange'
+          return Promise.reject(e)
+        }
+        return Promise.resolve({
+          stream: Readable.from([content.subarray(offset ?? 0)]),
+          size
+        })
+      }
+    }
+    const s3Node = {
+      getConfig: () => ({ persistentStorage: { enabled: true, type: 's3' } }),
+      getPersistentStorage: () => s3Storage
+    } as unknown as OceanNode
+    const s3Handler = new PersistentStorageDownloadFileHandler(s3Node)
+    s3Handler.verifyParamsAndRateLimits = () =>
+      Promise.resolve({ stream: null, status: { httpStatus: 200, error: null } })
+    s3Handler.validateTokenOrSignature = () =>
+      Promise.resolve({
+        stream: null,
+        status: { httpStatus: 200, error: null },
+        consumerAddress: owner
+      } as any)
+    const req = (offset: number) =>
+      s3Handler.handle({
+        command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_DOWNLOAD_FILE,
+        consumerAddress: owner,
+        signature: '0x',
+        nonce: '1',
+        bucketId,
+        fileName,
+        offset
+      } as any)
+
+    const atEof = await req(size) // offset === size → unsatisfiable (S3 throws)
+    expect(atEof.status.httpStatus, 'offset==size (S3 throw) → 416 not 500').to.equal(416)
+    expect(atEof.stream).to.equal(null)
+    const beyond = await req(size + 10)
+    expect(beyond.status.httpStatus, 'offset>size → 416').to.equal(416)
+    const ok = await req(5) // valid range → 206
+    expect(ok.status.httpStatus, 'valid S3 range → 206').to.equal(206)
   })
 })

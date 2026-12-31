@@ -489,7 +489,7 @@ describe('service logs saved at teardown', () => {
       // With a bucket there is no carry-over, so the old container is removed straight away. The
       // bucket mount itself needs a running node, and is not what this checks.
       const job = makeJob({ containerId: 'old', outputBucketId: 'bucket-1' })
-      engine.serviceOutputMounts = sinon.stub().resolves([])
+      engine.serviceBucketMounts = sinon.stub().resolves([])
 
       await engine.doRestartService(job)
 

@@ -77,6 +77,9 @@ export class ServiceRestartHandler extends CommandHandler {
       const portsValidation = validatePortSpecStructure(command.ports)
       if (portsValidation) return portsValidation
     }
+    // Optional, backwards-compatible: wipeCache must be a boolean when present.
+    if (command.wipeCache !== undefined && typeof command.wipeCache !== 'boolean')
+      return buildInvalidRequestMessage('"wipeCache" must be a boolean')
     return commandValidation
   }
 
@@ -272,7 +275,8 @@ export class ServiceRestartHandler extends CommandHandler {
         task.metadata,
         normalizedPorts?.exposedPorts,
         normalizedPorts?.requestedHostPorts,
-        dropTls ? [] : task.secureTls
+        dropTls ? [] : task.secureTls,
+        task.wipeCache === true
       )
       CORE_LOGGER.info(`Service ${task.serviceId} restarted by ${task.consumerAddress}`)
       return {

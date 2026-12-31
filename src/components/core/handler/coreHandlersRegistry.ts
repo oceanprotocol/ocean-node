@@ -69,6 +69,11 @@ import {
   PersistentStorageUpdateBucketHandler,
   PersistentStorageUploadFileHandler
 } from './persistentStorage.js'
+import {
+  PersistentStorageInitializePaymentHandler,
+  PersistentStoragePayBucketHandler,
+  PersistentStorageListPacksHandler
+} from './persistentStoragePayment.js'
 import { GetAccessListHandler, SearchAccessListHandler } from './accessListHandler.js'
 import { EscrowEventsHandler } from './escrowHandler.js'
 import { SubsidyEventsHandler, SubsidyProvidersHandler } from './subsidyHandler.js'
@@ -287,6 +292,18 @@ export class CoreHandlersRegistry {
     this.registerCoreHandler(
       PROTOCOL_COMMANDS.PERSISTENT_STORAGE_DOWNLOAD_FILE,
       new PersistentStorageDownloadFileHandler(node)
+    )
+    this.registerCoreHandler(
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT,
+      new PersistentStorageInitializePaymentHandler(node)
+    )
+    this.registerCoreHandler(
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_PAY_BUCKET,
+      new PersistentStoragePayBucketHandler(node)
+    )
+    this.registerCoreHandler(
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_LIST_PACKS,
+      new PersistentStorageListPacksHandler(node)
     )
     this.registerCoreHandler(
       PROTOCOL_COMMANDS.GET_ACCESS_LIST,

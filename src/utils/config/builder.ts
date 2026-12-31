@@ -20,7 +20,10 @@ import { create256Hash } from '../crypt.js'
 import { dbConfigurationProblem } from '../database.js'
 import { CONFIG_LOGGER } from '../logging/common.js'
 import { redactUrls, safeStringify } from '../logging/redact.js'
-import { OceanNodeConfigSchema } from './schemas.js'
+import {
+  OceanNodeConfigSchema,
+  PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES
+} from './schemas.js'
 import { booleanFromString } from './transforms.js'
 import { ENV_TO_CONFIG_MAPPING } from './constants.js'
 import { isPolicyServerConfigured } from '../config.js'
@@ -290,6 +293,9 @@ const CONFIG_SECRET_KEYS = new Set([
   // S3 persistent-storage credentials (schemas.ts persistentStorage options)
   'accessKeyId',
   'secretAccessKey',
+  // RGW admin credentials for the S3 realBucket layout (schemas.ts persistentStorage options)
+  'adminAccessKeyId',
+  'adminSecretAccessKey',
   // docker registry auth: base64(user:pass) (schemas.ts dockerRegistrysAuth.*.auth)
   'auth',
   // env vars the operator injects into every C2D container - may carry API keys/tokens under
@@ -566,7 +572,26 @@ export function restoreRedactedConfigValues<T>(incoming: T, reference: unknown):
 }
 
 export function buildMergedConfig(): OceanNodeConfig {
-  const baseConfig = loadConfigFromFile()
+  return buildConfigFromBaseConfig(loadConfigFromFile(), true)
+}
+
+// Build the effective, normalized config from an IN-MEMORY base-config object — the same
+// transformation getConfiguration/buildMergedConfig apply to the on-disk file + env overrides — but
+// WITHOUT publishing anything: it neither reads nor writes the config file, does not update the
+// getConfiguration() cache (previousConfiguration), and does not re-register the P2P budget config.
+// pushConfig uses this to validate a PROPOSED configuration (e.g. the Docker volume-plugin gate)
+// before committing it, so a rejected push leaves the on-disk file, the live config, the cache and
+// the P2P budget registration all untouched — nothing to roll back.
+export function buildEffectiveConfigFromBase(
+  baseConfig: OceanNodeConfig
+): OceanNodeConfig {
+  return buildConfigFromBaseConfig(baseConfig, false)
+}
+
+function buildConfigFromBaseConfig(
+  baseConfig: OceanNodeConfig,
+  registerBudget: boolean
+): OceanNodeConfig {
   const privateKey = process.env.PRIVATE_KEY
   if (!privateKey || privateKey.length !== 66) {
     CONFIG_LOGGER.error(
@@ -609,6 +634,81 @@ export function buildMergedConfig(): OceanNodeConfig {
     delete config.PERSISTENT_STORAGE_ALLOW_BUCKET_SHARING
   }
 
+  // PERSISTENT_STORAGE_QUOTA_ENFORCED overrides persistentStorage.quotaEnforced (bool).
+  // Parse strictly and case-insensitively: the shared booleanFromString only matches lowercase
+  // `true`/`1`/`yes`, so `TRUE` would resolve to false and SILENTLY DISABLE an enforced config —
+  // a fail-open for a security control. An unrecognized value must not override the configured
+  // value either; log it and keep whatever the config file set.
+  if (config.PERSISTENT_STORAGE_QUOTA_ENFORCED !== undefined) {
+    if (config.persistentStorage) {
+      const raw = String(config.PERSISTENT_STORAGE_QUOTA_ENFORCED).trim().toLowerCase()
+      if (['true', '1', 'yes'].includes(raw)) {
+        config.persistentStorage.quotaEnforced = true
+      } else if (['false', '0', 'no'].includes(raw)) {
+        config.persistentStorage.quotaEnforced = false
+      } else if (raw !== '') {
+        CONFIG_LOGGER.error(
+          `PERSISTENT_STORAGE_QUOTA_ENFORCED="${config.PERSISTENT_STORAGE_QUOTA_ENFORCED}" is not a ` +
+            `recognized boolean; keeping the configured value (${config.persistentStorage.quotaEnforced === true})`
+        )
+      }
+    }
+    delete config.PERSISTENT_STORAGE_QUOTA_ENFORCED
+  }
+
+  // PERSISTENT_STORAGE_MAX_BUCKET_SIZE overrides persistentStorage.maxBucketSizeBytes (bytes).
+  if (config.PERSISTENT_STORAGE_MAX_BUCKET_SIZE !== undefined) {
+    if (config.persistentStorage) {
+      const raw = config.PERSISTENT_STORAGE_MAX_BUCKET_SIZE
+      // An empty / whitespace-only override counts as "unset" and must NOT clobber a configured
+      // value: Number('') is 0, which would silently drop a positive maxBucketSizeBytes to 0 (no
+      // quota). An explicit '0' stays valid so an operator can deliberately disable the quota.
+      if (typeof raw !== 'string' || raw.trim() !== '') {
+        const parsed = Number(raw)
+        // Require a nonnegative safe integer (bytes). Do NOT floor: this runs after schema
+        // validation, so flooring a fractional value like 0.5 would silently become 0 (no quota)
+        // and reconcile would then clear existing kernel caps. Reject it and keep the config value.
+        // A positive value must also clear the minimum (see PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES):
+        // this override bypasses the schema refine, and a sub-512-byte limit rounds down to
+        // "unlimited" on XFS — reject it rather than silently leave buckets uncapped.
+        if (
+          Number.isSafeInteger(parsed) &&
+          parsed >= 0 &&
+          (parsed === 0 || parsed >= PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES)
+        ) {
+          config.persistentStorage.maxBucketSizeBytes = parsed
+        } else {
+          CONFIG_LOGGER.error(
+            `PERSISTENT_STORAGE_MAX_BUCKET_SIZE="${raw}" is not 0 or a byte count >= ` +
+              `${PERSISTENT_STORAGE_MIN_BUCKET_SIZE_BYTES} (1 MiB); keeping the configured value`
+          )
+        }
+      }
+    }
+    delete config.PERSISTENT_STORAGE_MAX_BUCKET_SIZE
+  }
+
+  // realBucket mode (S3/Ceph) exists to hard-cap each bucket, so it needs a positive effective
+  // maxBucketSizeBytes — else createNewBucket would provision UNCAPPED buckets (fail-open). This is
+  // checked HERE, after the PERSISTENT_STORAGE_MAX_BUCKET_SIZE override above, so an env-supplied quota
+  // counts: the schema refinement cannot see it (it runs on the parsed JSON before the override). The
+  // backend constructor re-checks it as defence in depth.
+  if (
+    config.persistentStorage?.enabled &&
+    (config.persistentStorage.options as any)?.mode === 'realBucket' &&
+    !(
+      typeof config.persistentStorage.maxBucketSizeBytes === 'number' &&
+      config.persistentStorage.maxBucketSizeBytes > 0
+    )
+  ) {
+    CONFIG_LOGGER.error(
+      'persistentStorage.maxBucketSizeBytes must be a positive byte count when options.mode is ' +
+        "'realBucket' (the per-bucket hard quota, settable via PERSISTENT_STORAGE or " +
+        'PERSISTENT_STORAGE_MAX_BUCKET_SIZE); otherwise buckets would be created uncapped'
+    )
+    throw new Error('Configuration validation failed')
+  }
+
   // Post-processing transformations
   if (!config.indexingNetworks) {
     config.indexingNetworks = config.supportedNetworks
@@ -638,8 +738,12 @@ export function buildMergedConfig(): OceanNodeConfig {
   config.isPSConfigured = isPolicyServerConfigured()
 
   // Let the P2P budget getters fall back to values set only in config.json (env still wins).
-  // Runs on every (re)build, so a forced reload re-registers the fresh p2pConfig.
-  registerP2PBudgetConfig(config.p2pConfig as Record<string, unknown> | null)
+  // Runs on every publishing (re)build, so a forced reload re-registers the fresh p2pConfig. Skipped
+  // for a non-publishing preview build (buildEffectiveConfigFromBase) so that validating a PROPOSED
+  // config does not mutate the live P2P budget registration.
+  if (registerBudget) {
+    registerP2PBudgetConfig(config.p2pConfig as Record<string, unknown> | null)
+  }
 
   return config as OceanNodeConfig
 }
@@ -690,6 +794,125 @@ function maskConfigSecrets(value: any, key: string = ''): any {
     return '[*** HIDDEN CONTENT ***]'
   }
   return typeof value === 'string' ? redactUrls(value) : value
+}
+
+// Placeholder written in place of a redacted secret in admin config echoes.
+export const HIDDEN_SECRET_PLACEHOLDER = '[*** HIDDEN CONTENT ***]'
+
+const PERSISTENT_STORAGE_SECRET_KEYS = [
+  'secretAccessKey',
+  'accessKeyId',
+  'adminSecretAccessKey',
+  'adminAccessKeyId'
+] as const
+
+// Parse the string forms of `persistentStorage` that PersistentStorageConfigSchema accepts (a plain
+// JSON object string, a double-encoded JSON string, and a single-quoted variant), to an object.
+// Returns undefined when the value is not one of those.
+function parsePersistentStorageString(val: string): any | undefined {
+  const tryParse = (s: string): any => {
+    try {
+      return JSON.parse(s)
+    } catch {
+      return undefined
+    }
+  }
+  const parsed = tryParse(val)
+  if (parsed !== undefined) {
+    // double-encoded JSON (e.g. "\"{...}\"") parses first to a string, then to the object
+    if (typeof parsed === 'string') {
+      const twice = tryParse(parsed)
+      return twice && typeof twice === 'object' ? twice : undefined
+    }
+    return typeof parsed === 'object' ? parsed : undefined
+  }
+  // single-quoted JSON (a common docker-compose/shell mistake the schema also tolerates)
+  const normalized = tryParse(val.replace(/'/g, '"'))
+  return normalized && typeof normalized === 'object' ? normalized : undefined
+}
+
+// `persistentStorage` may be an object (config file) or a JSON string (the env-var form the schema
+// also accepts, which can be saved back verbatim by pushConfig). This resolves its `options` to a
+// mutable object either way and returns a `writeBack` that re-serializes a string form after
+// mutation, so the secret helpers below cover both shapes (an object is mutated in place).
+function accessPersistentStorageOptions(
+  config: any
+): { options: any; writeBack: () => void } | null {
+  const ps = config?.persistentStorage
+  if (ps && typeof ps === 'object') {
+    return { options: ps.options, writeBack: () => {} }
+  }
+  if (typeof ps === 'string') {
+    const parsed = parsePersistentStorageString(ps)
+    if (!parsed || typeof parsed !== 'object') return null
+    return {
+      options: parsed.options,
+      writeBack: () => (config.persistentStorage = JSON.stringify(parsed))
+    }
+  }
+  return null
+}
+
+// Redact persistent-storage S3 credentials in place. Used by the admin config-read/write
+// endpoints, which echo the config back to the caller and must not leak long-lived secrets
+// (parity with the privateKey redaction). Safe to call on any config shape, including the
+// JSON-string form of `persistentStorage` (parsed, redacted, and re-serialized).
+export function redactPersistentStorageSecrets(config: any): void {
+  const access = accessPersistentStorageOptions(config)
+  const options = access?.options
+  if (!options || typeof options !== 'object') return
+  let changed = false
+  for (const key of PERSISTENT_STORAGE_SECRET_KEYS) {
+    if (options[key]) {
+      options[key] = HIDDEN_SECRET_PLACEHOLDER
+      changed = true
+    }
+  }
+  if (changed) access.writeBack()
+}
+
+// Undo an echoed redaction before a config is persisted. pushConfig may receive back a config that
+// a client first read via fetchConfig, where the S3 credentials were masked with
+// HIDDEN_SECRET_PLACEHOLDER — writing that placeholder would clobber the real credential (and the
+// handler would then echo it back masked, hiding the corruption). For each secret still equal to
+// the placeholder, restore the real value from `source` (the current on-disk config). A credential
+// the caller actually changed is not the placeholder, so it passes through unchanged. Both
+// `target` and `source` may carry `persistentStorage` as an object or a JSON string.
+export function restorePersistentStorageSecrets(target: any, source: any): void {
+  const tAccess = accessPersistentStorageOptions(target)
+  const sAccess = accessPersistentStorageOptions(source)
+  const t = tAccess?.options
+  const s = sAccess?.options
+  if (!t || typeof t !== 'object' || !s || typeof s !== 'object') return
+  let changed = false
+  for (const key of PERSISTENT_STORAGE_SECRET_KEYS) {
+    // Only restore from a usable source credential. If the source value is missing or is itself the
+    // placeholder, leave the placeholder in place so hasUnresolvedPersistentStorageSecret rejects the
+    // push, instead of overwriting the credential with `undefined`/the mask — a poison value the
+    // guard would NOT catch (it matches only the placeholder, not undefined).
+    if (
+      t[key] === HIDDEN_SECRET_PLACEHOLDER &&
+      s[key] &&
+      s[key] !== HIDDEN_SECRET_PLACEHOLDER
+    ) {
+      t[key] = s[key]
+      changed = true
+    }
+  }
+  if (changed) tAccess.writeBack()
+}
+
+// Whether any persistent-storage S3 secret is still the redaction placeholder — i.e. an echoed
+// config whose masked credential could not be restored (no stored value to restore from, e.g. S3
+// configured only through the PERSISTENT_STORAGE env var). Saving such a value would write the
+// placeholder as the credential, so pushConfig rejects it rather than persist a poison value.
+// Handles the object and JSON-string forms of `persistentStorage`.
+export function hasUnresolvedPersistentStorageSecret(config: any): boolean {
+  const options = accessPersistentStorageOptions(config)?.options
+  if (!options || typeof options !== 'object') return false
+  return PERSISTENT_STORAGE_SECRET_KEYS.some(
+    (key) => options[key] === HIDDEN_SECRET_PLACEHOLDER
+  )
 }
 
 export async function printCurrentConfig() {
